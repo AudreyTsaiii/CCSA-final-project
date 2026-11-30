@@ -2,22 +2,24 @@
 # Service project discovery shared by lint.sh and test.sh. Source after lib.sh.
 #
 # Conventions (AGENTS.md §6):
-#   Node project   = services/<name>/package.json with `lint` and `test` npm scripts,
-#                    package-lock.json committed (CI uses `npm ci`).
-#   Python project = a pyproject.toml under services/ (max depth 3) managed by uv,
+#   Node project   = services/<name>/package.json or tools/<name>/package.json with `lint`
+#                    and `test` npm scripts, package-lock.json committed (CI uses `npm ci`).
+#   Python project = a pyproject.toml under services/ or tools/ (max depth 3) managed by uv,
 #                    uv.lock committed, ruff + pytest as dev dependencies.
 
 # Both print paths relative to REPO_ROOT; callers run from REPO_ROOT.
 node_projects() {
   local pj
-  for pj in "$REPO_ROOT"/services/*/package.json; do
+  for pj in "$REPO_ROOT"/services/*/package.json "$REPO_ROOT"/tools/*/package.json; do
     [[ -e $pj ]] && dirname "${pj#"$REPO_ROOT"/}"
   done
   return 0
 }
 
 python_projects() {
-  (cd "$REPO_ROOT" && find services -maxdepth 3 -name pyproject.toml -not -path '*/node_modules/*' \
+  local roots=(services)
+  [[ -d $REPO_ROOT/tools ]] && roots+=(tools)
+  (cd "$REPO_ROOT" && find "${roots[@]}" -maxdepth 3 -name pyproject.toml -not -path '*/node_modules/*' \
     -printf '%h\n' 2>/dev/null | sort)
 }
 

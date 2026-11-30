@@ -22,6 +22,10 @@ values-secret*.yaml
 # Load test output
 loadtest/results/*.json
 
+# Demo results: commit official runs only (evidence for docs/goals.md); rehearsals stay local
+results/demos/**/*-unofficial.json
+results/demos/probe-last.json
+
 # OS / editor
 .DS_Store
 .idea/

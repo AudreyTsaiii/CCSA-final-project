@@ -34,7 +34,7 @@ info "== tools"
 if docker info >/dev/null 2>&1; then
   ok "docker reachable ($(docker version --format '{{.Server.Version}}'))"
 else
-  f "docker not reachable as $(id -un): join the docker group and re-login (or run via: sg docker -c '...')"
+  f "docker not reachable for this user: join the docker group and re-login (or run via: sg docker -c '...')"
 fi
 
 for t in k3d k6 git; do
@@ -186,7 +186,8 @@ info "== R4 other heavy workloads (measurement noise)"
 if command -v VBoxManage >/dev/null; then
   nvm_running=$(VBoxManage list runningvms 2>/dev/null | grep -c . || true)
   if ((nvm_running > 0)); then
-    measure_warn "$nvm_running VirtualBox VM(s) running as $(id -un): CPU/disk contention skews latency and HPA numbers"
+    # No user name in the message: it ends up in demo result files committed to a public repo.
+    measure_warn "$nvm_running VirtualBox VM(s) running: CPU/disk contention skews latency and HPA numbers"
   else
     ok "no VirtualBox VMs running"
   fi

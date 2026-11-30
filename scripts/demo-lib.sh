@@ -1,0 +1,191 @@
+# shellcheck shell=bash
+# Framework for scripts/demo-<n>.sh (P3-4). Source it, then:
+#   demo_begin <n> "<title>"          preflight (R4), context, result file setup
+#   demo_metric <key> <value> [unit]  record a measured number
+#   demo_check <name> <true|false> "<detail>"
+#   demo_end                          print the summary, write the JSON, exit 0 iff all checks pass
+# Helpers: now, elapsed, wait_for, deployments_ready, rebalance, probe_start/probe_stop,
+#          sampler_start/sampler_stop, prom_query.
+#
+# Official vs rehearsal (R4): a run is official only if `scripts/preflight.sh --measure`
+# passes. DEMO_UNOFFICIAL=1 runs anyway and marks the result unofficial (never use it for
+# docs/goals.md). Results: results/demos/demo-<n>/<UTC time>-{official,unofficial}.json.
+# Env: ENV=dev|prod (default dev), DEMO_UNOFFICIAL=1, DEMO_NODE=<node> (demos 7, 10).
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+source "$REPO_ROOT/scripts/projects.sh"
+
+DEMO_ENV=${ENV:-dev}
+DEMO_NS="drawguess-$DEMO_ENV"
+DEMO_TMP=$(mktemp -d)
+DEMO_BG_PIDS=()
+_demo_cleanup() {
+  local pid
+  # `|| true`: under set -e a failing command in the EXIT trap would become the exit code
+  # (a helper that already finished made every passing demo exit 1).
+  for pid in "${DEMO_BG_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+  rm -rf "$DEMO_TMP"
+}
+trap _demo_cleanup EXIT
+
+now() { date +%s.%N; }
+elapsed() { printf '%.1f' "$(echo "$(now) - $1" | bc)"; } # seconds since $1, 1 decimal
+
+# wait_for <timeout_s> <command...>: poll every 0.5 s until the command succeeds; 1 on timeout.
+wait_for() {
+  local timeout=$1 end
+  shift
+  end=$(( $(date +%s) + timeout ))
+  until "$@"; do
+    [ "$(date +%s)" -ge "$end" ] && return 1
+    sleep 0.5
+  done
+}
+
+# True when every Deployment in the namespace has readyReplicas == spec.replicas.
+deployments_ready() {
+  kc -n "$DEMO_NS" get deploy -o jsonpath='{range .items[*]}{.status.readyReplicas} {.spec.replicas}{"\n"}{end}' |
+    awk '$1 != $2 { bad = 1 } END { exit bad }'
+}
+
+# Spread pods over the zones again (Kubernetes never moves pods back by itself).
+rebalance() {
+  local d
+  kc -n "$DEMO_NS" rollout restart deploy >/dev/null
+  for d in $(kc -n "$DEMO_NS" get deploy -o name); do
+    kc -n "$DEMO_NS" rollout status "$d" --timeout=180s >/dev/null
+  done
+}
+
+demo_begin() {
+  DEMO_N=$1 DEMO_TITLE=$2
+  DEMO_T0=$(now)
+  DEMO_STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+  : > "$DEMO_TMP/metrics.tsv"
+  : > "$DEMO_TMP/checks.tsv"
+  info "=== demo $DEMO_N: $DEMO_TITLE  ($DEMO_NS)"
+
+  k3d cluster get "$CLUSTER_NAME" >/dev/null 2>&1 || die "cluster $CLUSTER_NAME is not running: make cluster-up"
+  kc -n "$DEMO_NS" get deploy drawguess-game-server >/dev/null 2>&1 || die "DrawGuess is not deployed in $DEMO_NS: make build deploy ENV=$DEMO_ENV"
+
+  DEMO_OFFICIAL=true
+  DEMO_PREFLIGHT=pass
+  if ! "$REPO_ROOT/scripts/preflight.sh" --measure > "$DEMO_TMP/preflight.txt" 2>&1; then
+    DEMO_PREFLIGHT=$(grep '^.*FAIL' "$DEMO_TMP/preflight.txt" | sed 's/\x1b\[[0-9;]*m//g; s/^FAIL //' | paste -sd ';' -)
+    if [[ ${DEMO_UNOFFICIAL:-0} != 1 ]]; then
+      cat "$DEMO_TMP/preflight.txt" >&2
+      die "preflight --measure failed: numbers would not be trustworthy (R4). Fix it, or rehearse with DEMO_UNOFFICIAL=1"
+    fi
+    DEMO_OFFICIAL=false
+    warn "UNOFFICIAL run (DEMO_UNOFFICIAL=1): $DEMO_PREFLIGHT"
+  fi
+  DEMO_LOAD_START=$(cut -d' ' -f1 /proc/loadavg)
+  DEMO_IMAGE=$(kc -n "$DEMO_NS" get deploy drawguess-game-server -o jsonpath='{.spec.template.spec.containers[0].image}')
+}
+
+demo_metric() {
+  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "$DEMO_TMP/metrics.tsv"
+  info "  $1 = $2 ${3:-}"
+}
+
+demo_check() {
+  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "$DEMO_TMP/checks.tsv"
+  if [[ $2 == true ]]; then ok "$1 ${3:+($3)}"; else fail "$1 ${3:+($3)}"; fi
+}
+
+demo_end() {
+  local load_end out
+  load_end=$(cut -d' ' -f1 /proc/loadavg)
+  mkdir -p "$REPO_ROOT/results/demos/demo-$DEMO_N"
+  out="$REPO_ROOT/results/demos/demo-$DEMO_N/$DEMO_STAMP-$([[ $DEMO_OFFICIAL == true ]] && echo official || echo unofficial).json"
+  python3 - "$DEMO_TMP" "$out" <<EOF
+import json, sys, csv
+tmp, out = sys.argv[1], sys.argv[2]
+def rows(name):
+    with open(f"{tmp}/{name}") as f:
+        return [r for r in csv.reader(f, delimiter="\t") if r]
+def num(v):
+    try: return float(v) if "." in v else int(v)
+    except ValueError: return v
+result = {
+    "demo": $DEMO_N, "title": "$DEMO_TITLE", "startedAt": "$DEMO_STAMP",
+    "official": "$DEMO_OFFICIAL" == "true", "preflight": "$DEMO_PREFLIGHT",
+    "namespace": "$DEMO_NS", "commit": "$(git_sha)", "image": "$DEMO_IMAGE",
+    "hostLoad": {"start": float("$DEMO_LOAD_START"), "end": float("$load_end")},
+    "durationS": round(float("$(elapsed "$DEMO_T0")"), 1),
+    "metrics": {k: {"value": num(v), "unit": u} for k, v, u in rows("metrics.tsv")},
+    "checks": [{"name": n, "pass": p == "true", "detail": d} for n, p, d in rows("checks.tsv")],
+}
+json.dump(result, open(out, "w"), indent=2)
+EOF
+  local failed
+  failed=$(awk -F'\t' '$2 != "true"' "$DEMO_TMP/checks.tsv" | wc -l)
+  info "=== demo $DEMO_N: $(( $(wc -l < "$DEMO_TMP/checks.tsv") - failed )) of $(wc -l < "$DEMO_TMP/checks.tsv") checks passed; host load $DEMO_LOAD_START -> $load_end; $([[ $DEMO_OFFICIAL == true ]] && echo official || echo UNOFFICIAL)"
+  info "    result: ${out#"$REPO_ROOT"/}"
+  ((failed == 0))
+}
+
+# --- player probe (tools/probe) ---------------------------------------------------------
+# probe_start <clients> <max seconds>: simulated players through the Ingress, in background.
+probe_start() {
+  require_tool node
+  npm_install "$REPO_ROOT/tools/probe" >/dev/null
+  local host=localhost
+  [[ $DEMO_ENV == prod ]] && host=prod.localhost
+  node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients "$1" --duration "$2" \
+    > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" &
+  DEMO_PROBE_PID=$!
+  DEMO_BG_PIDS+=("$DEMO_PROBE_PID")
+}
+# probe_stop: end the probe, record its numbers and the reconnect check (G2: < 5 s).
+probe_stop() {
+  kill -TERM "$DEMO_PROBE_PID" 2>/dev/null
+  wait "$DEMO_PROBE_PID" 2>/dev/null
+  cp "$DEMO_TMP/probe.json" "$REPO_ROOT/results/demos/probe-last.json" 2>/dev/null || true
+  local s
+  s=$(python3 -c "
+import json; s = json.load(open('$DEMO_TMP/probe.json'))
+print(s['clients'], s['affectedClients'], s['outages'], s['unrecovered'], s['reconnectMs']['max'] or 0, s['reconnectMs']['p95'] or 0, s['gapMs']['max'] or 0, ','.join(f'{k}:{v}' for k, v in s['reasons'].items()) or '-')")
+  read -r p_clients p_affected p_outages p_unrec p_max p_p95 p_gap p_reasons <<< "$s"
+  demo_metric probe_clients "$p_clients"
+  demo_metric probe_affected_clients "$p_affected"
+  demo_metric probe_outages "$p_outages"
+  demo_metric probe_outage_reasons "$p_reasons"
+  demo_metric reconnect_max_ms "$p_max" ms
+  demo_metric reconnect_p95_ms "$p_p95" ms
+  demo_metric player_gap_max_ms "$p_gap" ms
+  demo_check "every affected player reconnected" "$([[ $p_unrec == 0 ]] && echo true || echo false)" "$p_unrec unrecovered"
+  demo_check "players reconnect < 5 s" "$([[ $p_max -lt 5000 ]] && echo true || echo false)" "max ${p_max} ms after detecting the failure"
+}
+
+# --- availability sampler ---------------------------------------------------------------
+# sampler_start: record the minimum ready count per Deployment every 0.5 s.
+sampler_start() {
+  ( declare -A min=()
+    while [ ! -e "$DEMO_TMP/sampler.stop" ]; do
+      while read -r name ready; do
+        ready=${ready:-0}
+        if [[ -z ${min[$name]:-} || $ready -lt ${min[$name]} ]]; then min[$name]=$ready; fi
+      done < <(kc -n "$DEMO_NS" get deploy -o jsonpath='{range .items[*]}{.metadata.name} {.status.readyReplicas}{"\n"}{end}')
+      sleep 0.5
+    done
+    for name in "${!min[@]}"; do printf '%s %s\n' "$name" "${min[$name]}"; done > "$DEMO_TMP/sampler.txt"
+  ) &
+  DEMO_SAMPLER_PID=$!
+  DEMO_BG_PIDS+=("$DEMO_SAMPLER_PID")
+}
+sampler_stop() { touch "$DEMO_TMP/sampler.stop"; wait "$DEMO_SAMPLER_PID" 2>/dev/null; }
+sampler_min() { awk -v n="$1" '$1 == n { print $2 }' "$DEMO_TMP/sampler.txt"; } # sampler_min <deployment>
+
+# --- Prometheus -------------------------------------------------------------------------
+# prom_query '<PromQL>': first value of an instant query, or "none"; "unavailable" without monitoring.
+prom_query() {
+  if [[ -z ${DEMO_PROM_PID:-} ]]; then
+    kc -n monitoring get svc kps-prometheus >/dev/null 2>&1 || { echo unavailable; return; }
+    kc -n monitoring port-forward --address 127.0.0.1 svc/kps-prometheus 19090:9090 >/dev/null 2>&1 &
+    DEMO_PROM_PID=$!
+    DEMO_BG_PIDS+=("$DEMO_PROM_PID")
+    wait_for 20 curl -fs http://127.0.0.1:19090/-/ready >/dev/null || { echo unavailable; return; }
+  fi
+  curl -s --get http://127.0.0.1:19090/api/v1/query --data-urlencode "query=$1" |
+    python3 -c "import sys, json; r = json.load(sys.stdin)['data']['result']; print(r[0]['value'][1] if r else 'none')"
+}

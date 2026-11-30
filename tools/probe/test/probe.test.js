@@ -1,0 +1,124 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import net from 'node:net';
+import { backoffMs, runClient, summarize, RULES } from '../src/probe.js';
+
+const STUB = new URL('../../../services/stub/src/server.js', import.meta.url).pathname;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function freePort() {
+  const srv = net.createServer().listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  const { port } = srv.address();
+  srv.close();
+  return port;
+}
+
+// Start the stub (an echoing WebSocket server) on a fixed port.
+async function startStub(port) {
+  const proc = spawn(process.execPath, [STUB], {
+    env: { ...process.env, PORT: String(port), SHUTDOWN_DELAY_MS: '300' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  await new Promise((resolve) => proc.stdout.on('data', (d) => { if (String(d).includes('"listening"')) resolve(); }));
+  return proc;
+}
+const stopStub = async (proc) => { if (proc.exitCode === null) { proc.kill('SIGTERM'); await once(proc, 'exit'); } };
+
+// A TCP proxy that can "freeze": existing connections stay open but carry no data,
+// like a path through a dead k3d node (D15). New connections pass normally.
+async function startProxy(targetPort) {
+  const pairs = new Set();
+  let frozen = false;
+  const server = net.createServer((client) => {
+    const upstream = net.connect(targetPort, '127.0.0.1');
+    const pair = { client, upstream, frozen: false };
+    pairs.add(pair);
+    client.on('data', (d) => { if (!pair.frozen) upstream.write(d); });
+    upstream.on('data', (d) => { if (!pair.frozen) client.write(d); });
+    const end = () => { client.destroy(); upstream.destroy(); pairs.delete(pair); };
+    client.on('close', end); upstream.on('close', end); client.on('error', end); upstream.on('error', end);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    port: server.address().port,
+    freezeExisting() { frozen = true; for (const p of pairs) p.frozen = true; },
+    close() { for (const p of pairs) { p.client.destroy(); p.upstream.destroy(); } server.close(); },
+    get frozen() { return frozen; },
+  };
+}
+
+test('backoff grows x2 from 250 ms, caps at 5 s, with +-50 % jitter', () => {
+  assert.equal(backoffMs(0, () => 0.5), 250);
+  assert.equal(backoffMs(3, () => 0.5), 2000);
+  assert.equal(backoffMs(10, () => 0.5), RULES.backoffCapMs);
+  assert.equal(backoffMs(0, () => 0), 125);
+  assert.equal(backoffMs(0, () => 0.999), 375); // 250 x 1.499, rounded
+});
+
+test('steady connection: no outages', async (t) => {
+  const port = await freePort();
+  const stub = await startStub(port);
+  t.after(() => stopStub(stub));
+  const endAt = Date.now() + 3000;
+  const results = await Promise.all([0, 1, 2].map((index) => runClient({ url: `ws://127.0.0.1:${port}/ws`, room: 'r', index, endAt })));
+  const s = summarize(results, { url: 'x', clients: 3, duration: 3 });
+  assert.equal(s.outages, 0);
+});
+
+test('graceful restart: clients follow `reconnect` and are back quickly', async (t) => {
+  const port = await freePort();
+  let stub = await startStub(port);
+  t.after(() => stopStub(stub));
+  const endAt = Date.now() + 8000;
+  const running = Promise.all([0, 1, 2].map((index) => runClient({ url: `ws://127.0.0.1:${port}/ws`, room: 'r', index, endAt })));
+  await sleep(1500);
+  await stopStub(stub); // stub sends {"type":"reconnect"} to every client, then exits
+  stub = await startStub(port);
+  const s = summarize(await running, { url: 'x', clients: 3, duration: 8 });
+  assert.equal(s.affectedClients, 3);
+  assert.equal(s.unrecovered, 0);
+  assert.ok(s.reasons['server-reconnect'] >= 3, JSON.stringify(s.reasons));
+  assert.ok(s.reconnectMs.max < 3000, `max reconnect ${s.reconnectMs.max} ms`);
+});
+
+test('silent path (D15): detected after ~5 s of silence, then reconnected', async (t) => {
+  const port = await freePort();
+  const stub = await startStub(port);
+  const proxy = await startProxy(port);
+  t.after(async () => { proxy.close(); await stopStub(stub); });
+  const endAt = Date.now() + 11000;
+  const running = Promise.all([0, 1].map((index) => runClient({ url: `ws://127.0.0.1:${proxy.port}/ws`, room: 'r', index, endAt })));
+  await sleep(2000);
+  proxy.freezeExisting();
+  const s = summarize(await running, { url: 'x', clients: 2, duration: 11 });
+  assert.equal(s.affectedClients, 2);
+  assert.equal(s.reasons.silent, 2, JSON.stringify(s.reasons));
+  for (const o of s.detail) {
+    const silentFor = o.detectedAt - o.lastMessageAt;
+    assert.ok(silentFor >= RULES.silenceMs - 1100 && silentFor <= RULES.silenceMs + 1500, `detected after ${silentFor} ms of silence`);
+    assert.ok(o.reconnectMs !== null && o.reconnectMs < 2000, `reconnect ${o.reconnectMs} ms`);
+  }
+});
+
+test('CLI: SIGTERM ends the run early and still prints the summary', async (t) => {
+  const port = await freePort();
+  const stub = await startStub(port);
+  t.after(() => stopStub(stub));
+  const cli = new URL('../src/probe.js', import.meta.url).pathname;
+  const proc = spawn(process.execPath, [cli, '--url', `ws://127.0.0.1:${port}/ws`, '--clients', '4', '--duration', '120'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let out = '';
+  proc.stdout.on('data', (d) => { out += d; });
+  await sleep(2000);
+  const t0 = Date.now();
+  proc.kill('SIGTERM');
+  const [code] = await once(proc, 'exit');
+  assert.equal(code, 0);
+  assert.ok(Date.now() - t0 < 2000, 'stopped promptly');
+  const s = JSON.parse(out);
+  assert.equal(s.clients, 4);
+  assert.equal(s.outages, 0);
+});

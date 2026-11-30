@@ -292,6 +292,14 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - D13: demos 7 and 10 drain or stop **agent** nodes only; Redis and PostgreSQL live on the server node (single point of failure, ADR-004).
   - Demo 10 on k3d: while a node is down, k3d's load balancer retries it every 10 s (`fail_timeout`), so an occasional new connection takes ~2 s; a cloud load balancer's health check would not. Say so when presenting the numbers.
   - Acceptance: all 10 scenarios run end-to-end on a fresh cluster.
+  - Progress (C, 2026-11-30; not ticked until all 10 exist):
+    - **Framework** `scripts/demo-lib.sh`: `demo_begin` runs `preflight --measure`; `DEMO_UNOFFICIAL=1` rehearses anyway and marks the result unofficial. Also `demo_metric` / `demo_check` / `demo_end`, and a JSON result per run in `results/demos/demo-<n>/` (official runs are committed, rehearsals are git-ignored).
+    - Framework helpers: a ready-count sampler, Prometheus queries, `rebalance`.
+    - **Player probe** `tools/probe`: 30 WebSocket clients following the I1 client rules, measuring each outage's reconnect time and player-visible gap (5 tests, including a silently frozen path for D15).
+    - **`make preload`** (`SAVE=1` records the image list in `deploy/k3d/preload-images.txt`, 17 images). It takes ~5.5 min and costs disk: `k3d image import` stores a copy on **every** node. On the lab host that was ~16 GB across 4 nodes (freed by `cluster-down`) plus 3.2 GB in local Docker. Run it on demo day only; app-only demo 1 is already covered by the docker.io cache.
+    - **Demo 7** (rehearsal, stub): drains in 9.1 s / 8.1 s; minimum Ready frontend 1, game-server 2, ai-inference 1 (all ≥ PDB); 10 affected players back in ≤ 497 ms. 7/7 checks.
+    - **Demo 10** (rehearsal, stub): NotReady at 48.3 s; all Deployments full again at **66.7 s** (< 90 s); AI circuit stayed 0. Of 14 affected players, 10 saw a close and 4 a silent path (D15). Reconnect ≤ 2.7 s after detection; the player-visible gap was ≤ 7.5 s, because detection takes 5 s. 5/5 checks.
+  - Human note: G2's "reconnect < 5 s" is measured from detecting the failure. On a silently dead path the player sees up to ~5 s more (the heartbeat timeout). Present both numbers; a 4 s silence timeout would shorten it at the risk of false reconnects.
 
 **IC3 — integration checkpoint:** all 10 demos pass on a fresh cluster on the measurement machine; recording numbers starts.
 

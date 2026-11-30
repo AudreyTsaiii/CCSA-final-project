@@ -1,0 +1,18 @@
+# Images the demo cluster runs, for `make preload` (R2). Regenerate: make preload SAVE=1
+docker.io/grafana/grafana:13.3.1-distroless
+docker.io/rancher/mirrored-pause:3.10.2
+postgres:18.7-alpine3.24
+quay.io/kiwigrid/k8s-sidecar:2.14.3
+quay.io/prometheus/alertmanager:v0.35.0
+quay.io/prometheus/node-exporter:v1.12.1-distroless
+quay.io/prometheus-operator/prometheus-config-reloader:v0.95.2
+quay.io/prometheus-operator/prometheus-operator:v0.95.2
+quay.io/prometheus/prometheus:v3.16.0-distroless
+rancher/klipper-helm:v0.13.3-build20261021
+rancher/klipper-lb:v0.4.17
+rancher/local-path-provisioner:v0.0.37
+rancher/mirrored-coredns-coredns:1.14.7
+rancher/mirrored-library-traefik:3.7.15
+rancher/mirrored-metrics-server:v0.9.0
+redis:8.10.3-alpine3.23
+registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0

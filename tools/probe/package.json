@@ -1,0 +1,20 @@
+{
+  "name": "drawguess-probe",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Player probe for demo scripts: WebSocket clients following the I1 client rules, measuring outages.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "drawguess-probe": "src/probe.js"
+  },
+  "scripts": {
+    "lint": "node --check src/probe.js && node --check test/probe.test.js",
+    "test": "node --test --test-timeout=60000"
+  },
+  "dependencies": {
+    "ws": "8.23.0"
+  }
+}

@@ -16,3 +16,17 @@ Each scenario is run with the Grafana dashboard visible and at least two browser
 | 10 | Node failure | `docker stop` one k3d agent node mid-round (it disappears without a drain), later `docker start` it | Node lifecycle, `tolerationSeconds`, N+1 spare capacity (ADR-008) | Node `NotReady`, its pods replaced on other zones; guesses slow down slightly but never stop | Replacements Ready < 90 s after the stop; no AI circuit open; affected players reconnect < 5 s | G2 |
 
 Record every run: date, commit SHA, numbers, and a screenshot path, in the results table of `goals.md`.
+
+## Running a demo
+
+```bash
+make preflight-measure        # must pass for numbers that count (R4)
+make demo-7                   # official run: aborts if preflight --measure fails
+DEMO_UNOFFICIAL=1 make demo-7 # rehearsal on a busy machine; the result is marked unofficial
+```
+
+- Every script uses `scripts/demo-lib.sh`. It prints each measured number and each check (PASS/FAIL), restores the cluster (uncordon, restart nodes, rebalance), and exits 0 only if every check passed.
+- Each run writes `results/demos/demo-<n>/<UTC time>-official.json` (or `-unofficial.json`): commit, image, host load at start and end, metrics, checks. Commit the official ones as evidence; rehearsals are git-ignored.
+- `tools/probe` plays 30 simulated players through the Ingress for the duration of the action, following the client rules in `docs/phase-0.5-design.md` §2. It reports every outage's reconnect time (from detecting the failure) and the player-visible gap.
+- Before a live demo on a fresh cluster: `make preload` (all images into all nodes; see the roadmap P3-4 note on its disk cost).
+- Demos 7 and 10 act on agent nodes only (D13); pick one with `DEMO_NODE=k3d-drawguess-agent-1`.

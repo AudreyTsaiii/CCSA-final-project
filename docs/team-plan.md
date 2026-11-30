@@ -6,7 +6,7 @@ Three people, three lanes. Each lane owns a component **and** its operation on K
 |---|---|---|
 | **A — game-server** | `services/game-server/`, `tools/fake-ai/`, leads `contracts/` | 2 kill a pod · 4 rolling update · 8 bad release + rollback |
 | **B — AI + frontend** | `services/ai-inference/` (+ `training/`), `services/frontend/`, `tools/mock-ws/`, dummy model | 3 AI outage · 6 AI from zero · 9 alerting |
-| **C — platform** | `deploy/`, `loadtest/`, `scripts/`, `Makefile`, `.github/`, `services/stub/` | 1 one-command deploy · 5 load test · 7 node drain · 10 node failure |
+| **C — platform** | `deploy/`, `loadtest/`, `scripts/` (incl. the demo framework `demo-lib.sh`), `Makefile`, `.github/`, `services/stub/`, `tools/probe/`, `results/` | 1 one-command deploy · 5 load test · 7 node drain · 10 node failure |
 
 Why this split: A is the critical path (P1-2, P2-3) and does nothing else. B's training mostly waits on compute, which leaves time for the frontend. C's work (stateful services, chart, KEDA install, monitoring, k6) does not need application code thanks to the stub image.
 
