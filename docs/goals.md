@@ -48,7 +48,7 @@ The game is small; autoscaling is here to prove the system *adapts*, and to cont
 | G2 | node failure: replacements Ready | < 90 s, AI circuit stays closed | | |
 | G3 | rounds interrupted during rolling update | 0 | | |
 | G3 | min available pods during drain | ≥ PDB | | |
-| G4 | game-server replicas at 200 players | > 2 | | |
+| G4 | game-server replicas at 200 players | > 3 (the HPA minimum, ADR-009) | | |
 | G4 | stroke fan-out p99 at 200 players | < 150 ms | | |
 | G4 | AI cold start from 0 | measure | | |
 | G5 | alert latency | < 60 s | | |

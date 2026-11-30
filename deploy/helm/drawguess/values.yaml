@@ -77,6 +77,9 @@ gameServer:
     # Stub only (remove when switching to the real image): moving placeholder metrics and
     # POST /fake for dashboards and alert tests (services/stub/README.md).
     FAKE_METRICS: "1"
+    # Stub only: 0.5 ms of CPU per received message, standing in for the real server's
+    # per-stroke work, so the load test (P3-3, demo 5) can drive the HPA.
+    FAKE_WORK_US: "500"
   # Connection settings injected from the stateful services: REDIS_URL, PG*.
   needsRedis: true
   needsPostgres: true

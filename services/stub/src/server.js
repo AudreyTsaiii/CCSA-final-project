@@ -32,6 +32,9 @@ const cfg = {
   // Synthetic, moving metric values so dashboards and alerts can be built before the
   // real services exist; POST /fake sets the AI circuit and queue gauges.
   fakeMetrics: env.FAKE_METRICS === '1',
+  // Busy CPU per received WebSocket message, on the main thread like a real server's
+  // parse/validate/Redis/fan-out work, so a load test can drive the HPA (P3-3). 0 = off.
+  fakeWorkUs: int(env.FAKE_WORK_US, 0),
 };
 const pod = os.hostname();
 const startedAt = Date.now();
@@ -192,6 +195,10 @@ server.on('upgrade', (req, socket, head) => {
     ws.on('close', () => clients.delete(ws));
     ws.on('message', (data, isBinary) => {
       const t0 = process.hrtime.bigint();
+      if (cfg.fakeWorkUs > 0) {
+        const until = t0 + BigInt(cfg.fakeWorkUs) * 1000n;
+        while (process.hrtime.bigint() < until);
+      }
       ws.send(data, { binary: isBinary }, () => {
         const measured = Number(process.hrtime.bigint() - t0) / 1e9;
         observe(fanout, fake.fanoutMs !== null ? fake.fanoutMs / 1000 : measured);

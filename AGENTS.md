@@ -103,7 +103,7 @@ Agents should create and keep these Makefile targets working. Their implementati
 | `make keda` | Install KEDA |
 | `make lint` | shellcheck, Makefile contract, every service's linter, `helm lint` + `helm template` (CI runs this) |
 | `make test` | Unit tests for all services (CI runs this) |
-| `make loadtest PLAYERS=200` | Run the k6 scenario against the cluster |
+| `make loadtest PLAYERS=200` | Run the k6 scenario against the cluster (`loadtest/README.md`; `RATE_LIMIT_AVERAGE=N` raises the `/ws` limit for one run) |
 | `make demo-<n>` | Run demo scenario *n* from `docs/demo-scenarios.md` (`DEMO_UNOFFICIAL=1` to rehearse when `preflight-measure` fails); writes `results/demos/` |
 | `make preload` | Copy every image the demo needs into all nodes (`SAVE=1` records the list); costs a copy per node |
 

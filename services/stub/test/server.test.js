@@ -222,3 +222,20 @@ test('FAKE_METRICS: /fake?fanoutMs records echoes as that latency', async (t) =>
   assert.match(text, /^drawguess_stroke_fanout_seconds_bucket\{le="0.25"\} 4$/m);
   c.ws.close();
 });
+
+test('FAKE_WORK_US adds per-message work, counted in the fan-out latency', async (t) => {
+  const s = await start({ COMPONENT: 'game-server', FAKE_WORK_US: '20000' }); // 20 ms per message
+  t.after(() => stop(s));
+  const c = openWs(s.port);
+  await c.opened;
+  const t0 = Date.now();
+  for (let i = 0; i < 3; i++) c.ws.send(JSON.stringify({ type: 'stroke', i }));
+  while (c.messages.length < 4) await sleep(10); // hello + 3 echoes
+  assert.ok(Date.now() - t0 >= 55, `3 messages x 20 ms took ${Date.now() - t0} ms`);
+  const text = await (await s.get('/metrics')).text();
+  assert.match(text, /^drawguess_stroke_fanout_seconds_bucket\{le="0.01"\} 0$/m, 'every observation >= 20 ms');
+  assert.match(text, /^drawguess_stroke_fanout_seconds_count 3$/m);
+  const sum = Number(text.match(/^drawguess_stroke_fanout_seconds_sum (\S+)$/m)[1]);
+  assert.ok(sum >= 0.06, `sum ${sum} s for 3 x 20 ms`);
+  c.ws.close();
+});

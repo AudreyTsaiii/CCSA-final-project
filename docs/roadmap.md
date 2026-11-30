@@ -278,12 +278,21 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - With no fake inputs, only `Watchdog` fires.
   - Human note: PodCrashLooping stays firing until the last restart leaves its 5-minute window, even after the pod is deleted (observed ~5 min).
 
-- [ ] **P3-3 Load test** · Owner: C · Needs: P0.5-2 (mock), later P2-2 with the real game-server
+- [x] **P3-3 Load test** · Owner: C · Needs: P0.5-2 (mock), later P2-2 with the real game-server
   - k6 script in `loadtest/` that joins rooms of 4–6 virtual players who send strokes at a realistic rate. Develop against the mock WebSocket server.
   - Demo pitfall (D2): all virtual players come from one source IP, so the per-IP `/ws` rate limit throttles the load test instead of the app being measured. Run with a load-test values override that raises the limit (and say so in the results).
   - D14: the limit applies per k3d node, so the total allowed connection rate is about (number of nodes) × `ingress.rateLimit.average`; size the override from k6's connection-open rate (an unpaced loop hit the limit at ~500 opens/s).
   - k6 runs on the same host as the cluster (R4): record its CPU use and run `make preflight-measure` first.
   - Acceptance: demo scenario 5 passes; k6 summary saved to `loadtest/results/` shows 0 failed WebSocket connects and 0 HTTP 429.
+  - Done (details in `loadtest/README.md`):
+    - `loadtest/drawguess.js`: rooms of 4–6, draw bursts averaging ~4 strokes/s per player, `cid`-matched round trip, `ping`/`reconnect` handling.
+    - It uses legacy `k6/ws`, because `k6/websockets` reports only "bad handshake" and would hide 429s.
+    - `make loadtest PLAYERS=N` records k6's CPU and memory; `RATE_LIMIT_AVERAGE` raises the limit for one run and restores it.
+    - The stub gained `FAKE_WORK_US` (0.5 ms per message in the chart) so the stub load can drive the HPA (15 stub tests).
+  - Verified with demo 5 (rehearsal, stub, 200 players, normal rate limit):
+    - k6: 200 sessions, **0 failed, 0 HTTP 429**; 115,919 strokes at 703/s, all acknowledged.
+    - Client round trip p50 4 / p95 14 / p99 22 ms. k6 used 37 % of one CPU, 103 MB.
+  - Human note: re-run at IC2 against the real game-server (it fans each stroke out to the whole room, so it is heavier than the stub). The stub numbers prove the pipeline, not the capacity.
 
 - [ ] **P3-4 Demo scripts** · Owner: C (framework, demos 1, 5, 7, 10); A (demos 2, 4, 8); B (demos 3, 6, 9)
   - `scripts/demo-1.sh` … `demo-10.sh` + `make demo-<n>`; each prints the measured numbers. Write each script against the stub first; it must pass with the real services.
@@ -298,6 +307,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - **Player probe** `tools/probe`: 30 WebSocket clients following the I1 client rules, measuring each outage's reconnect time and player-visible gap (5 tests, including a silently frozen path for D15).
     - **`make preload`** (`SAVE=1` records the image list in `deploy/k3d/preload-images.txt`, 17 images). It takes ~5.5 min and costs disk: `k3d image import` stores a copy on **every** node. On the lab host that was ~16 GB across 4 nodes (freed by `cluster-down`) plus 3.2 GB in local Docker. Run it on demo day only; app-only demo 1 is already covered by the docker.io cache.
     - **Demo 7** (rehearsal, stub): drains in 9.1 s / 8.1 s; minimum Ready frontend 1, game-server 2, ai-inference 1 (all ≥ PDB); 10 affected players back in ≤ 497 ms. 7/7 checks.
+    - **Demo 5** (rehearsal, stub, 200 players): HPA 3 → **8** (its maximum), first scale-out 66 s after the start (30 s ramp + metrics lag). Server-side fan-out p99 **≤ 5 ms** (the first bucket; bucket resolution); client round trip p99 22 ms; 0 failed connects, 0 HTTP 429. Back to 3 replicas 91.1 s after the load stopped (60 s window + metrics lag). 5/5 checks. Reaching the maximum means the stub load saturates 8 replicas; size the real capacity at IC2.
     - **Demo 10** (rehearsal, stub): NotReady at 48.3 s; all Deployments full again at **66.7 s** (< 90 s); AI circuit stayed 0. Of 14 affected players, 10 saw a close and 4 a silent path (D15). Reconnect ≤ 2.7 s after detection; the player-visible gap was ≤ 7.5 s, because detection takes 5 s. 5/5 checks.
   - Human note: G2's "reconnect < 5 s" is measured from detecting the failure. On a silently dead path the player sees up to ~5 s more (the heartbeat timeout). Present both numbers; a 4 s silence timeout would shorten it at the risk of false reconnects.
 

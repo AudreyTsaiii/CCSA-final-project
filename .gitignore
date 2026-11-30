@@ -20,7 +20,8 @@ services/ai-inference/training/data/
 values-secret*.yaml
 
 # Load test output
-loadtest/results/*.json
+loadtest/results/*
+!loadtest/results/.gitkeep
 
 # Demo results: commit official runs only (evidence for docs/goals.md); rehearsals stay local
 results/demos/**/*-unofficial.json

@@ -29,6 +29,7 @@ Build: `make stub-image` → `drawguess/stub:<short sha>` (or `<sha>-dirty-<cont
 | `READY_DELAY_MS` | `0` | readiness becomes 200 only after this delay (slow start) |
 | `FAIL_READY` | unset | `1` = never ready (bad release) |
 | `CRASH_AFTER_MS` | `0` | > 0: exit 1 after this delay (crash loop, `PodCrashLooping` alert) |
+| `FAKE_WORK_US` | `0` | Busy CPU per received WebSocket message on the main thread, in µs. It stands in for the real server's per-stroke work so a load test drives the HPA, and it is counted in the fan-out latency. The chart sets 500 for the game-server stub |
 | `FAKE_METRICS` | unset | `1` = moving placeholder values. Rooms = connections / 4; ai-inference observes ~10 synthetic inferences/s (15–45 ms). Also enables `POST /fake`. On by default in the chart for the stub |
 | `SHUTDOWN_DELAY_MS` | `2000` | after SIGTERM: readiness 503, WebSocket clients get `{"type":"reconnect"}`, then exit after this delay |
 

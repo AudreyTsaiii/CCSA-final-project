@@ -1,0 +1,129 @@
+// DrawGuess load test (P3-3, demo 5). Rooms of 4-6 virtual players draw together over
+// WebSocket, following the I1 protocol (docs/phase-0.5-design.md §2):
+//   join -> strokes in bursts (2 s drawing at 10 strokes/s, 3 s pause; ~4 strokes/s per
+//   player on average) -> each stroke is acknowledged by its echo (stub) or broadcast
+//   (real game-server), matched by `cid`, which gives the client-side round trip.
+// Uses the legacy k6/ws module because it exposes the handshake status, so 429s from the
+// Ingress rate limit (D2/D14) are counted separately from other failures.
+//
+// Run through `make loadtest PLAYERS=200` (scripts/loadtest.sh). Env:
+//   BASE_URL (ws://localhost:8080/ws), PLAYERS (200), RAMP_S (30), HOLD_S (120), SUMMARY_FILE.
+import ws from 'k6/ws';
+import { Counter, Trend } from 'k6/metrics';
+import { sleep } from 'k6';
+
+const BASE_URL = __ENV.BASE_URL || 'ws://localhost:8080/ws';
+const PLAYERS = Number(__ENV.PLAYERS || 200);
+const RAMP_S = Number(__ENV.RAMP_S || 30);
+const HOLD_S = Number(__ENV.HOLD_S || 120);
+const DRAW_MS = 2000;
+const PAUSE_MS = 3000;
+const STROKE_EVERY_MS = 100;
+
+const connectFailed = new Counter('ws_connect_failed');
+const rateLimited = new Counter('http_429');
+const reconnects = new Counter('ws_reconnects');
+const strokesSent = new Counter('strokes_sent');
+const strokesAcked = new Counter('strokes_acked');
+const strokeRtt = new Trend('stroke_rtt', true);
+
+export const options = {
+  scenarios: {
+    players: {
+      executor: 'ramping-vus',
+      startVUs: 0,
+      stages: [
+        { duration: `${RAMP_S}s`, target: PLAYERS },
+        { duration: `${HOLD_S}s`, target: PLAYERS },
+        { duration: '10s', target: 0 },
+      ],
+      gracefulRampDown: '5s',
+    },
+  },
+  thresholds: {
+    ws_connect_failed: ['count==0'],
+    http_429: ['count==0'],
+    // Client-side round trip incl. network and queueing; G4's target is the server-side
+    // fan-out p99 (Prometheus), checked by demo 5.
+    stroke_rtt: ['p(99)<150'],
+  },
+  summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)', 'max'],
+};
+
+// Rooms of 4, 5, 6, 4, 5, 6 ... players: VU n (1-based) -> its room.
+function roomOf(vu) {
+  const sizes = [4, 5, 6];
+  let first = 1;
+  for (let r = 0; ; r++) {
+    const size = sizes[r % 3];
+    if (vu < first + size) return `load-${r}`;
+    first += size;
+  }
+}
+
+const playerId = `k6-${__VU}-${Math.random().toString(36).slice(2, 10)}`;
+let session = 0;
+
+export default function () {
+  session += 1;
+  if (session > 1) {
+    reconnects.add(1);
+    sleep(Math.random() * 0.5); // 0-500 ms after a `reconnect` or a drop
+  }
+  const room = roomOf(__VU);
+  const pending = {}; // cid -> send time
+  let n = 0;
+
+  const res = ws.connect(BASE_URL, {}, (socket) => {
+    socket.on('open', () => {
+      socket.send(JSON.stringify({ type: 'join', proto: 1, room, name: `p${__VU}`, playerId }));
+      const offset = Math.random() * (DRAW_MS + PAUSE_MS); // players are not in lockstep
+      const start = Date.now();
+      socket.setInterval(() => {
+        const phase = (Date.now() - start + offset) % (DRAW_MS + PAUSE_MS);
+        if (phase >= DRAW_MS) return;
+        n += 1;
+        const cid = `${playerId}:${n}`;
+        const points = [];
+        for (let i = 0; i < 5 + (n % 11); i++) points.push([Math.random(), Math.random()]);
+        pending[cid] = Date.now();
+        socket.send(JSON.stringify({ type: 'stroke', cid, points, color: '#1f77b4', width: 4 }));
+        strokesSent.add(1);
+      }, STROKE_EVERY_MS);
+    });
+    socket.on('message', (data) => {
+      let msg;
+      try { msg = JSON.parse(data); } catch (e) { return; }
+      if (msg.type === 'stroke' && msg.cid && pending[msg.cid] !== undefined) {
+        strokeRtt.add(Date.now() - pending[msg.cid]);
+        strokesAcked.add(1);
+        delete pending[msg.cid];
+      } else if (msg.type === 'ping') {
+        socket.send(JSON.stringify({ type: 'pong', t: msg.t }));
+      } else if (msg.type === 'reconnect') {
+        socket.close(); // the next iteration reconnects
+      }
+    });
+    // Stay until the end of the test; k6 ends the VU on ramp-down.
+    socket.setTimeout(() => socket.close(), (RAMP_S + HOLD_S + 15) * 1000);
+  });
+
+  if (!res || res.status !== 101) {
+    connectFailed.add(1);
+    if (res && res.status === 429) rateLimited.add(1);
+    sleep(1);
+  }
+}
+
+export function handleSummary(data) {
+  const m = (name, stat) => (data.metrics[name] && data.metrics[name].values[stat]) || 0;
+  const lines = [
+    `players ${PLAYERS} (ramp ${RAMP_S}s, hold ${HOLD_S}s) against ${BASE_URL}`,
+    `ws sessions ${m('ws_sessions', 'count')}, connect failures ${m('ws_connect_failed', 'count')}, HTTP 429 ${m('http_429', 'count')}, reconnects ${m('ws_reconnects', 'count')}`,
+    `strokes sent ${m('strokes_sent', 'count')}, acknowledged ${m('strokes_acked', 'count')} (${m('strokes_sent', 'rate').toFixed(0)}/s)`,
+    `stroke round trip ms: p50 ${m('stroke_rtt', 'p(50)').toFixed(1)}, p95 ${m('stroke_rtt', 'p(95)').toFixed(1)}, p99 ${m('stroke_rtt', 'p(99)').toFixed(1)}, max ${m('stroke_rtt', 'max').toFixed(1)}`,
+  ];
+  const out = { stdout: `${lines.join('\n')}\n` };
+  if (__ENV.SUMMARY_FILE) out[__ENV.SUMMARY_FILE] = JSON.stringify(data, null, 2);
+  return out;
+}
