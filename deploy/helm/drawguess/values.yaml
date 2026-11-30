@@ -109,6 +109,9 @@ monitoring:
   serviceMonitor:
     enabled: true
     interval: 10s
+  # P3-2: PrometheusRule with the alerts from rules/drawguess.rules.yaml.
+  rules:
+    enabled: true
 
 ingress:
   enabled: true

@@ -1,0 +1,133 @@
+# promtool unit tests for deploy/helm/drawguess/rules/drawguess.rules.yaml (P3-2).
+# Run by `make lint`. Series use the rule file's literal namespace placeholder; a second
+# namespace checks that dev and prod never trigger each other's alerts.
+rule_files:
+  - ../../helm/drawguess/rules/drawguess.rules.yaml
+evaluation_interval: 10s
+
+tests:
+  - name: AIUnavailable fires after 30 s of an open circuit, only for its own namespace
+    interval: 10s
+    input_series:
+      # One game-server pod sees the circuit open from t=20s; another never does.
+      - series: 'drawguess_ai_circuit_open{namespace="__NAMESPACE__", pod="gs-1"}'
+        values: '0 0 1x20'
+      - series: 'drawguess_ai_circuit_open{namespace="__NAMESPACE__", pod="gs-2"}'
+        values: '0x22'
+      - series: 'drawguess_ai_circuit_open{namespace="other-env", pod="gs-9"}'
+        values: '1x22'
+    alert_rule_test:
+      - eval_time: 40s # open for 20 s: pending, not firing
+        alertname: AIUnavailable
+        exp_alerts: []
+      - eval_time: 50s # open for 30 s: firing
+        alertname: AIUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: __NAMESPACE__}
+            exp_annotations:
+              summary: AI unavailable in __NAMESPACE__; round timers are paused
+              runbook: docs/runbook.md "AI unavailable"
+
+  - name: AIUnavailable resolves when the circuit closes
+    interval: 10s
+    input_series:
+      - series: 'drawguess_ai_circuit_open{namespace="__NAMESPACE__", pod="gs-1"}'
+        values: '1x6 0x6'
+    alert_rule_test:
+      - eval_time: 50s
+        alertname: AIUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: __NAMESPACE__}
+            exp_annotations:
+              summary: AI unavailable in __NAMESPACE__; round timers are paused
+              runbook: docs/runbook.md "AI unavailable"
+      - eval_time: 80s
+        alertname: AIUnavailable
+        exp_alerts: []
+
+  - name: AIQueueBacklog needs more than 20 pending for a full minute
+    interval: 10s
+    input_series:
+      - series: 'drawguess_ai_queue_pending{namespace="__NAMESPACE__", pod="ai-1"}'
+        values: '30x12'
+      - series: 'drawguess_ai_queue_pending{namespace="__NAMESPACE__", pod="ai-2"}'
+        values: '5x12'
+    alert_rule_test:
+      - eval_time: 50s
+        alertname: AIQueueBacklog
+        exp_alerts: []
+      - eval_time: 70s
+        alertname: AIQueueBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: __NAMESPACE__}
+            exp_annotations:
+              summary: AI queue backlog above 20 in __NAMESPACE__
+              runbook: docs/runbook.md "AI queue backlog"
+
+  - name: AIQueueBacklog stays quiet at exactly 20
+    interval: 10s
+    input_series:
+      - series: 'drawguess_ai_queue_pending{namespace="__NAMESPACE__", pod="ai-1"}'
+        values: '20x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AIQueueBacklog
+        exp_alerts: []
+
+  - name: HighFanoutLatency fires when p99 stays above 150 ms for 2 minutes
+    interval: 10s
+    input_series:
+      # 10 observations per 10 s, all between 0.15 and 0.25 s: p99 ~ 0.25 > 0.15.
+      - series: 'drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__", pod="gs-1", le="0.1"}'
+        values: '0x40'
+      - series: 'drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__", pod="gs-1", le="0.15"}'
+        values: '0x40'
+      - series: 'drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__", pod="gs-1", le="0.25"}'
+        values: '0+10x40'
+      - series: 'drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__", pod="gs-1", le="+Inf"}'
+        values: '0+10x40'
+    alert_rule_test:
+      - eval_time: 1m # condition true for < 2 min
+        alertname: HighFanoutLatency
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: HighFanoutLatency
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: __NAMESPACE__}
+            exp_annotations:
+              summary: Stroke fan-out p99 above 150 ms in __NAMESPACE__
+              runbook: docs/runbook.md "High stroke latency"
+
+  - name: HighFanoutLatency stays quiet for fast fan-out
+    interval: 10s
+    input_series:
+      # Every observation at or below 5 ms.
+      - series: 'drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__", pod="gs-1", le="0.005"}'
+        values: '0+10x40'
+      - series: 'drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__", pod="gs-1", le="0.15"}'
+        values: '0+10x40'
+      - series: 'drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__", pod="gs-1", le="+Inf"}'
+        values: '0+10x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HighFanoutLatency
+        exp_alerts: []
+
+  - name: PodCrashLooping fires on the restarting container only
+    interval: 15s
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="__NAMESPACE__", pod="crasher-1", container="stub"}'
+        values: '0 0 1 1 2 2 3 3 4 4'
+      - series: 'kube_pod_container_status_restarts_total{namespace="__NAMESPACE__", pod="steady-1", container="stub"}'
+        values: '3x9'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: PodCrashLooping
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: PodCrashLooping
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: __NAMESPACE__, pod: crasher-1, container: stub}
+            exp_annotations:
+              summary: crasher-1 (stub) keeps restarting
+              runbook: docs/runbook.md "AI unavailable" / "Bad release"

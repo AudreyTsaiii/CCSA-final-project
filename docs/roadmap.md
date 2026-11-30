@@ -264,10 +264,19 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - Order: `make monitoring` before `make deploy`; otherwise run `make deploy` again so the ServiceMonitors are created.
     - When switching a component to its real image, remove `FAKE_METRICS` from its values `env`.
 
-- [ ] **P3-2 Alerts** · Owner: C (rule thresholds with B) · Needs: P3-1
+- [x] **P3-2 Alerts** · Owner: C (rule thresholds with B) · Needs: P3-1
   - PrometheusRules from `goals.md` G5.
   - Test every rule before the real services exist: `scripts/stub-fake.sh game-server 'circuit=1'` (AIUnavailable), `scripts/stub-fake.sh ai-inference 'queue=30'` (AIQueueBacklog), `CRASH_AFTER_MS` (PodCrashLooping). Measure "fires" as the Prometheus alert state `firing`; Alertmanager's `group_wait` (default 30 s) delays only the notification. Set it to ≤ 10 s if the demo shows notifications.
   - Acceptance: demo scenario 9 passes; `PodCrashLooping` fires for the stub with `CRASH_AFTER_MS`.
+  - Done (details in `deploy/monitoring/README.md`):
+    - Rules in `deploy/helm/drawguess/rules/drawguess.rules.yaml`, deployed per environment as PrometheusRule `drawguess-alerts`, scoped to the release namespace: AIUnavailable, AIQueueBacklog, HighFanoutLatency, and our own PodCrashLooping (2 restarts within 5 min; the stack's own waits 15 min).
+    - `make lint` runs `promtool check rules` and 7 rule unit tests (thresholds, `for` durations, resolve, namespace isolation). A mutation check confirmed they fail when `for` is shortened, `>` becomes `>=`, or the namespace filter is dropped.
+    - The stub gained `fanoutMs` for HighFanoutLatency tests (14 tests).
+  - Verified on k3d (stub inputs via `scripts/stub-fake.sh`; numbers are a preview, official ones are recorded in P3-5 on the measurement machine):
+    - **AIUnavailable** fired 36.9 / 39.6 / 39.5 / 40.0 / 40.2 s after the circuit opened (median 39.6 s) and reached Alertmanager every time. It resolved ~19.5 s after the circuit closed. The real system adds up to 5 s of circuit-breaker delay: about 45 s, under demo 9's 60 s.
+    - AIQueueBacklog fired after 69.9 s, HighFanoutLatency after 129.8 s, PodCrashLooping after 39.4 s; all reached Alertmanager.
+    - With no fake inputs, only `Watchdog` fires.
+  - Human note: PodCrashLooping stays firing until the last restart leaves its 5-minute window, even after the pod is deleted (observed ~5 min).
 
 - [ ] **P3-3 Load test** · Owner: C · Needs: P0.5-2 (mock), later P2-2 with the real game-server
   - k6 script in `loadtest/` that joins rooms of 4–6 virtual players who send strokes at a realistic rate. Develop against the mock WebSocket server.

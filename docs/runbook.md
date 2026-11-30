@@ -36,6 +36,16 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 ## High stroke latency (`HighFanoutLatency`)
 - **Check:** game-server CPU and HPA status; Redis latency (`redis-cli --latency`).
 - **Fix:** raise HPA `maxReplicas` or the CPU request; check Redis resource limits.
+- **Verify:** fan-out p99 on the DrawGuess dashboard back below the 150 ms line; the alert resolves.
+
+## A container keeps restarting (`PodCrashLooping`)
+- **Check:** the alert's `pod` / `container` labels; `kubectl -n <ns> describe pod <pod>` (last state, exit code, OOMKilled); `kubectl -n <ns> logs <pod> --previous`.
+- **Fix:** if it started with a release, see "Bad release"; if OOMKilled, raise the memory limit in values; if a dependency is missing, check Redis/PostgreSQL.
+- **Verify:** no restarts for 5 minutes; the alert resolves. (kube-prometheus-stack's own `KubePodCrashLooping` fires only after 15 minutes; ours fires after 2 restarts within 5 minutes.)
+
+## Test an alert before the real services exist
+- The stub (with `FAKE_METRICS=1`) fakes each alert's input: `scripts/stub-fake.sh game-server 'circuit=1'` (AIUnavailable), `scripts/stub-fake.sh ai-inference 'queue=30'` (AIQueueBacklog), `scripts/stub-fake.sh game-server 'fanoutMs=200'` plus WebSocket traffic (HighFanoutLatency), a Deployment of the stub with `CRASH_AFTER_MS=3000` (PodCrashLooping). Reset with `circuit=0`, `queue=0`, `fanoutMs=auto`.
+- Rule logic is unit-tested offline by `make lint` (promtool, `deploy/monitoring/rules-tests/`).
 
 ## Bad release
 - **Check:** `helm history drawguess -n <ns>`; readiness failures in `kubectl describe pod`.

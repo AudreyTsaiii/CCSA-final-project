@@ -1,0 +1,15 @@
+{{- /*
+  P3-2: alert rules from rules/drawguess.rules.yaml, scoped to this release's namespace.
+  Rendered only when the PrometheusRule CRD exists (`make monitoring` installs it).
+*/ -}}
+{{- if and .Values.monitoring.rules.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule") }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "drawguess.fullname" . }}-alerts
+  labels:
+    {{- include "drawguess.labels" (dict "ctx" $ "component" "alerts") | nindent 4 }}
+spec:
+{{- /* The file's own comments and "groups:" become the spec. */}}
+{{ .Files.Get "rules/drawguess.rules.yaml" | replace "__NAMESPACE__" .Release.Namespace | indent 2 }}
+{{- end }}

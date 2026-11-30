@@ -15,7 +15,7 @@ Build: `make stub-image` → `drawguess/stub:<short sha>` (or `<sha>-dirty-<cont
 | `GET /readyz` | 200 when ready; 503 while starting, with `FAIL_READY=1`, or while shutting down |
 | `GET /metrics` | `drawguess_stub_info`, request counts, and the `docs/architecture.md` §8 metric names for `COMPONENT`. `drawguess_ws_connections` is the real count. `drawguess_stroke_fanout_seconds` records every echoed message. Histogram buckets: `0.005 … 0.15 … 2.5` (the contract) |
 | `GET /internal/rooms` | game-server only: `{"activeRooms": n}` (I5, for KEDA). n = the `rooms` override, else connections / 4 with `FAKE_METRICS`, else 0 |
-| `POST /fake?circuit=0\|1&queue=N&reconnects=N&rooms=N\|auto` | `FAKE_METRICS=1` only. Sets `drawguess_ai_circuit_open` and `drawguess_ai_queue_pending`, adds to `drawguess_reconnects_total`, and overrides the active-room count. Values are per pod: use `scripts/stub-fake.sh <component> '<query>'` to set every pod |
+| `POST /fake?circuit=0\|1&queue=N&reconnects=N&rooms=N\|auto&fanoutMs=N\|auto` | `FAKE_METRICS=1` only. Sets `drawguess_ai_circuit_open` and `drawguess_ai_queue_pending`, adds to `drawguess_reconnects_total`, overrides the active-room count, and records every echoed message as `fanoutMs` of fan-out latency. Values are per pod: use `scripts/stub-fake.sh <component> '<query>'` to set every pod |
 | `GET /` | `{component, version, pod, ready}`, handy to watch a rolling update |
 | `GET /burn?ms=N` | burns CPU for N ms (≤ 5000) in a worker thread, at most 4 at once (else 429); drives HPA without a load test |
 | `WS /ws` | sends `{"type":"hello","pod","version"}`, then echoes every message |

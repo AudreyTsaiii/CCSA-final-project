@@ -208,3 +208,17 @@ test('I5: /internal/rooms follows connections, /fake?rooms overrides it', async 
   assert.equal((await fe.get('/internal/rooms')).status, 404, 'only the game-server serves I5');
   for (const c of conns) c.ws.close();
 });
+
+test('FAKE_METRICS: /fake?fanoutMs records echoes as that latency', async (t) => {
+  const gs = await start({ COMPONENT: 'game-server', FAKE_METRICS: '1' });
+  t.after(() => stop(gs));
+  await fetch(`${gs.base}/fake?fanoutMs=200`, { method: 'POST' });
+  const c = openWs(gs.port);
+  await c.opened;
+  for (let i = 0; i < 4; i++) c.ws.send(JSON.stringify({ type: 'stroke', i }));
+  await sleep(150);
+  const text = await (await gs.get('/metrics')).text();
+  assert.match(text, /^drawguess_stroke_fanout_seconds_bucket\{le="0.15"\} 0$/m, 'nothing at or below 150 ms');
+  assert.match(text, /^drawguess_stroke_fanout_seconds_bucket\{le="0.25"\} 4$/m);
+  c.ws.close();
+});

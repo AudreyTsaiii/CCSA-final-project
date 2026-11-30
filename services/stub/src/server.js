@@ -67,7 +67,7 @@ function observe(h, seconds) {
 }
 const fanout = newHistogram(); // observed on every echoed WebSocket message
 const inference = newHistogram(); // synthetic, FAKE_METRICS only
-const fake = { circuitOpen: 0, queuePending: 0, processed: 0, reconnects: 0, rooms: null };
+const fake = { circuitOpen: 0, queuePending: 0, processed: 0, reconnects: 0, rooms: null, fanoutMs: null };
 
 // I5 (docs/phase-0.5-design.md §6): active rooms. A /fake?rooms=N override wins; otherwise
 // one room per 4 connected sockets with FAKE_METRICS, else 0.
@@ -167,6 +167,8 @@ const server = http.createServer((req, res) => {
       if (q.has('reconnects')) fake.reconnects += Math.max(0, int(q.get('reconnects'), 0));
       // rooms=N overrides the active-room count (I5, KEDA tests); rooms=auto goes back to connections / 4.
       if (q.has('rooms')) fake.rooms = q.get('rooms') === 'auto' ? null : Math.max(0, int(q.get('rooms'), 0));
+      // fanoutMs=N records every echoed message as N ms of fan-out latency (HighFanoutLatency tests).
+      if (q.has('fanoutMs')) fake.fanoutMs = q.get('fanoutMs') === 'auto' ? null : Math.max(0, int(q.get('fanoutMs'), 0));
       log('info', 'fake metrics set', { ...fake });
       return send(res, 200, { pod, ...fake });
     }
@@ -190,7 +192,10 @@ server.on('upgrade', (req, socket, head) => {
     ws.on('close', () => clients.delete(ws));
     ws.on('message', (data, isBinary) => {
       const t0 = process.hrtime.bigint();
-      ws.send(data, { binary: isBinary }, () => observe(fanout, Number(process.hrtime.bigint() - t0) / 1e9));
+      ws.send(data, { binary: isBinary }, () => {
+        const measured = Number(process.hrtime.bigint() - t0) / 1e9;
+        observe(fanout, fake.fanoutMs !== null ? fake.fanoutMs / 1000 : measured);
+      });
     });
     ws.send(JSON.stringify({ type: 'hello', pod, version: cfg.version }));
   });

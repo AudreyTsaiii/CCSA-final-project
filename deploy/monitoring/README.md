@@ -21,6 +21,25 @@ Settings and why:
 - **node-exporter**: the `hwmon` and `thermal_zone` collectors are disabled. On the lab host they took ~25 s per scrape, so every scrape timed out and `TargetDown` fired.
 - **Selectors**: Prometheus picks up ServiceMonitors, PodMonitors and PrometheusRules from every namespace, not only those labelled with the `kps` release.
 
+## Alert rules (P3-2)
+
+The rules live in the app chart, `deploy/helm/drawguess/rules/drawguess.rules.yaml`, and are deployed per environment as PrometheusRule `drawguess-alerts`, scoped to the release namespace:
+
+| Alert | Condition | For | Severity |
+|---|---|---|---|
+| `AIUnavailable` | `max(drawguess_ai_circuit_open) == 1` | 30 s | critical |
+| `AIQueueBacklog` | `max(drawguess_ai_queue_pending) > 20` | 1 m | warning |
+| `HighFanoutLatency` | fan-out p99 (1 m rate) > 0.15 s | 2 m | warning |
+| `PodCrashLooping` | `increase(kube_pod_container_status_restarts_total[5m]) >= 2` | — | warning |
+
+`make lint` runs `promtool check rules` and the unit tests in `rules-tests/drawguess.rules.test.yaml` (in the `quay.io/prometheus/prometheus:v3.16.0` image, the version kube-prometheus-stack runs). The tests check each threshold, each `for` duration, that alerts resolve, and that one namespace never fires another's alert. To try an alert live, see the runbook ("Test an alert before the real services exist").
+
+Measured on k3d with the stub (P3-2): AIUnavailable fired in a median of 39.6 s (36.9–40.2 s over 5 runs) and resolved ~19.5 s after the circuit closed. AIQueueBacklog took 69.9 s, HighFanoutLatency 129.8 s, PodCrashLooping 39.4 s. PodCrashLooping clears only when the last restart leaves its 5-minute window.
+
+"Fires" means the Prometheus alert state `firing`; Alertmanager holds the alert from then on. No receiver is configured, so nothing is sent anywhere; `group_wait` would only delay notifications.
+
+## Dashboard
+
 The `DrawGuess` dashboard (uid `drawguess`, environment selector `drawguess-dev` / `drawguess-prod`) shows every `docs/architecture.md` §8 metric:
 
 - players: connections, rooms, reconnects, interrupted rounds;

@@ -49,17 +49,32 @@ if [[ -f $chart/Chart.yaml ]]; then
   values=("$chart"/values-*.yaml)
   shopt -u nullglob
   # image.tag is required (make deploy passes the git SHA); any value renders the chart.
-  # `helm template --api-versions` also renders the ServiceMonitors, as on a cluster with
-  # monitoring (`helm lint` has no such flag).
+  # `helm template --api-versions` also renders the ServiceMonitors and PrometheusRule, as on
+  # a cluster with monitoring (`helm lint` has no such flag).
   hc lint "$chart" --set image.tag=lint
   for v in "${values[@]}"; do
     hc lint "$chart" -f "$v" --set image.tag=lint
     hc template drawguess "$chart" -f "$v" --set image.tag=lint \
-      --api-versions monitoring.coreos.com/v1/ServiceMonitor >/dev/null
+      --api-versions monitoring.coreos.com/v1/ServiceMonitor \
+      --api-versions monitoring.coreos.com/v1/PrometheusRule >/dev/null
     ok "helm lint + template with $v"
   done
 else
   info "== helm chart: $chart/Chart.yaml not there yet (P2-1), skipped"
+fi
+
+# P3-2: alert rules are checked and unit-tested with promtool, from the same Prometheus
+# image version that kube-prometheus-stack runs (keep in sync with deploy/monitoring).
+PROMTOOL_IMAGE=quay.io/prometheus/prometheus:v3.16.0
+rules=$chart/rules/drawguess.rules.yaml
+rule_tests=deploy/monitoring/rules-tests/drawguess.rules.test.yaml
+if [[ -f $rules ]]; then
+  info "== alert rules (promtool)"
+  require_tool docker
+  promtool=(docker run --rm -v "$REPO_ROOT":/w:ro -w /w --entrypoint /bin/promtool "$PROMTOOL_IMAGE")
+  "${promtool[@]}" check rules "$rules" >/dev/null
+  "${promtool[@]}" test rules "$rule_tests" >/dev/null
+  ok "promtool: rules valid, $(grep -c '^  - name:' "$rule_tests") rule test(s) pass"
 fi
 
 shopt -s nullglob

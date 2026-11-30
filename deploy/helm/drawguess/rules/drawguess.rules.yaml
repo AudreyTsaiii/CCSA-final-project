@@ -1,0 +1,52 @@
+# DrawGuess alert rules (P3-2, docs/goals.md G5). Plain Prometheus rule-file format, used
+# twice: the chart embeds it in a PrometheusRule (templates/prometheusrule.yaml) with
+# the namespace placeholder replaced by the release namespace, and `make lint` unit-tests it with
+# promtool (deploy/monitoring/rules-tests/). Edit here only.
+#
+# Latency budget for demo 9 (< 60 s, D7): circuit breaker 5 s + scrape 10 s + rule
+# evaluation 10 s + `for: 30s` = 55 s worst case.
+groups:
+  - name: drawguess.alerts
+    rules:
+      - alert: AIUnavailable
+        expr: max(drawguess_ai_circuit_open{namespace="__NAMESPACE__"}) == 1
+        for: 30s
+        labels:
+          severity: critical
+          namespace: __NAMESPACE__
+        annotations:
+          summary: AI unavailable in __NAMESPACE__; round timers are paused
+          runbook: docs/runbook.md "AI unavailable"
+
+      - alert: AIQueueBacklog
+        expr: max(drawguess_ai_queue_pending{namespace="__NAMESPACE__"}) > 20
+        for: 1m
+        labels:
+          severity: warning
+          namespace: __NAMESPACE__
+        annotations:
+          summary: AI queue backlog above 20 in __NAMESPACE__
+          runbook: docs/runbook.md "AI queue backlog"
+
+      - alert: HighFanoutLatency
+        expr: >-
+          histogram_quantile(0.99,
+            sum by (le) (rate(drawguess_stroke_fanout_seconds_bucket{namespace="__NAMESPACE__"}[1m]))
+          ) > 0.15
+        for: 2m
+        labels:
+          severity: warning
+          namespace: __NAMESPACE__
+        annotations:
+          summary: Stroke fan-out p99 above 150 ms in __NAMESPACE__
+          runbook: docs/runbook.md "High stroke latency"
+
+      # kube-prometheus-stack's KubePodCrashLooping waits 15 minutes; this one fires as soon
+      # as a container has restarted twice within 5 minutes, so demo 9 can show it live.
+      - alert: PodCrashLooping
+        expr: increase(kube_pod_container_status_restarts_total{namespace="__NAMESPACE__"}[5m]) >= 2
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.pod }} ({{ $labels.container }}) keeps restarting'
+          runbook: docs/runbook.md "AI unavailable" / "Bad release"
