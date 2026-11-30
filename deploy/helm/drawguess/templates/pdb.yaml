@@ -1,0 +1,31 @@
+{{- /*
+  P2-7: one PodDisruptionBudget per app component. PDBs limit voluntary disruptions only
+  (drain, eviction); crashes and node failures are handled by spare capacity and D9.
+  D1 guard: a minAvailable equal to or above the component's minimum replica count lets no
+  pod be evicted, so `kubectl drain` would wait forever. Refuse to render that.
+*/ -}}
+{{- range $key, $name := dict "frontend" "frontend" "gameServer" "game-server" "aiInference" "ai-inference" }}
+{{- $c := index $.Values $key }}
+{{- if and $c.enabled $c.pdb }}
+{{- $min := $c.replicas }}
+{{- if and $c.autoscaling $c.autoscaling.enabled }}{{ $min = $c.autoscaling.minReplicas }}{{ end }}
+{{- if and (gt (int $min) 0) (ge (int $c.pdb.minAvailable) (int $min)) }}
+{{- fail (printf "D1: %s pdb.minAvailable=%v must be below its minimum replicas (%v), or kubectl drain can never evict a pod" $name $c.pdb.minAvailable $min) }}
+{{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "drawguess.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "drawguess.labels" (dict "ctx" $ "component" $name) | nindent 4 }}
+spec:
+  minAvailable: {{ $c.pdb.minAvailable }}
+  # A pod that is not Ready (e.g. crash-looping) may always be evicted: it serves nothing,
+  # and protecting it would block a drain indefinitely.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "drawguess.selectorLabels" (dict "ctx" $ "component" $name) | nindent 6 }}
+{{- end }}
+{{- end }}

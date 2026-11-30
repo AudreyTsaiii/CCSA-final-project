@@ -15,13 +15,15 @@ make build deploy ENV=prod    # namespace drawguess-prod, http://prod.localhost:
 
 | Setting | Value | Why |
 |---|---|---|
-| Replicas | frontend 2, game-server 3, ai-inference 2 | game-server 3 for D1 (HPA/PDB come in P2-6a/P2-7) |
+| Replicas | frontend 2, game-server 3 (HPA min), ai-inference 2 (KEDA later) | game-server 3 for D1 |
 | Env | ConfigMap `drawguess-config` + `PORT`, `VERSION` (= image tag), `POD_NAME`, `COMPONENT`; `REDIS_URL` (game-server, ai-inference); libpq `PG*` incl. `PGPASSWORD` from the Secret (game-server) | names to be fixed in `contracts/services.md` |
 | Security | uid/gid 1000, `runAsNonRoot`, read-only root filesystem (`/tmp` emptyDir), all capabilities dropped, no service-account token | AGENTS.md rules 6, 8 |
 | Probes | startup + liveness `/healthz` (liveness 10 s period, 2 s timeout, 3 failures), readiness `/readyz` | load alone must not restart a pod (P0-5 lesson) |
 | Rollout | `maxUnavailable: 0`, `maxSurge: 1`, `preStop` sleep 5 s, grace 30 s | 0 failures in a rolling update under load |
 | Spread | zone, `maxSkew: 1`, `DoNotSchedule`, `nodeTaintsPolicy: Honor`, `matchLabelKeys: [pod-template-hash]` | D1; without `matchLabelKeys` a rollout left 2 of 3 game-servers on one node |
 | Node failure | tolerate `not-ready` / `unreachable` for `app.nodeFailureTolerationSeconds` (15) | D9: replacements in ~60 s instead of ~340 s |
+| Autoscaling | game-server HPA 3–8 on CPU 60 %, scale-in window 60 s (dev) / 300 s (prod); replicas rendered from the live object | P2-6a; a fixed or missing `replicas` fights the HPA on `helm upgrade` |
+| Disruption budgets | frontend 1, game-server 2, ai-inference 1; `unhealthyPodEvictionPolicy: AlwaysAllow`; rendering fails if a PDB would block every eviction | P2-7, ADR-009 |
 
 Ingress (Traefik): `drawguess` (`/` → frontend) and `drawguess-ws` (`/ws` → game-server). Both use the `drawguess-retry` middleware and the `drawguess-transport` ServersTransport (`dialTimeout: 1s`), so a dead pod costs a connection about one second instead of hanging (D15). `/ws` also has `drawguess-ws-ratelimit`. Traefik sees one source IP per k3d node (D14), so the limit is shared by everyone behind that node. Dev answers on any host; prod on `prod.localhost`.
 

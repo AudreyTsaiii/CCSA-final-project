@@ -8,6 +8,12 @@
 {{- $component := .name -}}
 {{- $name := printf "%s-%s" (include "drawguess.fullname" $ctx) $component -}}
 {{- $tag := required "image.tag is required: `make deploy` sets it to the git SHA used by `make build`" $ctx.Values.image.tag -}}
+{{- $hpa := and $c.autoscaling $c.autoscaling.enabled -}}
+{{- /* With an HPA, render the replica count that is live right now (or minReplicas on first
+       install). A fixed number would reset the HPA's count on every `helm upgrade` (e.g. 8 -> 3
+       mid load test); omitting the field is worse: Helm then deletes it from the live object
+       and the Deployment drops to 1 replica (seen on k3d). */ -}}
+{{- $existing := lookup "apps/v1" "Deployment" $ctx.Release.Namespace $name -}}
 {{- if $c.enabled }}
 apiVersion: v1
 kind: Service
@@ -33,7 +39,13 @@ metadata:
   labels:
     {{- include "drawguess.labels" (dict "ctx" $ctx "component" $component) | nindent 4 }}
 spec:
+  {{- if not $hpa }}
   replicas: {{ $c.replicas }}
+  {{- else if and $existing $existing.spec $existing.spec.replicas }}
+  replicas: {{ $existing.spec.replicas }}
+  {{- else }}
+  replicas: {{ $c.autoscaling.minReplicas }}
+  {{- end }}
   revisionHistoryLimit: 5
   strategy:
     type: RollingUpdate

@@ -1,0 +1,33 @@
+{{- /* P2-6a: CPU-based HPA for every component with autoscaling.enabled (game-server).
+       ai-inference is scaled by KEDA instead (P2-6b, ADR-008). */ -}}
+{{- range $key, $name := dict "frontend" "frontend" "gameServer" "game-server" }}
+{{- $c := index $.Values $key }}
+{{- if and $c.enabled $c.autoscaling $c.autoscaling.enabled }}
+{{- $a := $c.autoscaling }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "drawguess.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "drawguess.labels" (dict "ctx" $ "component" $name) | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "drawguess.fullname" $ }}-{{ $name }}
+  minReplicas: {{ $a.minReplicas }}
+  maxReplicas: {{ $a.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $a.targetCPUUtilizationPercentage }}
+  behavior:
+    scaleDown:
+      # D3: the default 300 s makes demo 5's scale-in take five minutes.
+      stabilizationWindowSeconds: {{ $a.scaleDownStabilizationSeconds }}
+{{- end }}
+{{- end }}

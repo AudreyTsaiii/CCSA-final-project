@@ -42,9 +42,14 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - **Fix:** `helm rollback drawguess <previous-revision> -n <ns>`.
 - **Verify:** all pods Ready; error rate back to baseline.
 
+## Scale-in looks slow (HPA)
+- **Check:** `kubectl -n <ns> get hpa drawguess-game-server` and `describe` it. CPU usually reads low only 30–40 s after the load stops (metrics-server window). Scale-in then waits `scaleDownStabilizationSeconds`: 60 s in dev, 300 s in prod.
+- **Fix:** nothing, if the numbers match. For a demo, use dev values.
+- **Verify:** replicas return to `minReplicas` (3).
+
 ## Node maintenance
 1. `kubectl cordon <node>`
-2. `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data` (PDBs pace evictions)
+2. `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data` (PDBs pace evictions). Messages like `Cannot evict pod as it would violate the pod's disruption budget … will retry` are normal while a replacement becomes Ready. A drain that never finishes means a replacement cannot become Ready: check `kubectl get pods` for `Pending` or not-Ready pods.
 3. Do the maintenance, then `kubectl uncordon <node>`.
 
 ## Deploy or update

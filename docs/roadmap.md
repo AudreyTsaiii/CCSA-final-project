@@ -192,10 +192,14 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Demo pitfall (D10): before processing a claimed entry, check its delivery count (`XPENDING`). Past 2 deliveries, move it to the `ai:dead` stream and `XACK` it, so one bad snapshot cannot take down every worker in turn. Set a memory limit so a bad input kills one pod, not the node.
   - Acceptance: demo scenario 3 passes (with P2-5a); killing one of two AI pods mid-round delays guesses by ≤ 3 s; an injected snapshot that crashes the worker ends up in `ai:dead` after 2 attempts while other rooms keep getting guesses.
 
-- [ ] **P2-6a game-server HPA** · Owner: C · Needs: P2-2
+- [x] **P2-6a game-server HPA** · Owner: C · Needs: P2-2
   - HPA on CPU for game-server (stub `/burn` drives it before the real server exists).
   - Demo pitfall (D3, demo 5): HPA waits 300 s by default before scaling in. Make `behavior.scaleDown.stabilizationWindowSeconds` a values setting (demo: 60 s).
   - Acceptance: `kubectl get hpa` healthy; load scales out and, after it stops, back in within the configured window.
+  - Done: HPA 3–8 on 60 % CPU, `scaleDown.stabilizationWindowSeconds` 60 in dev, 300 in prod.
+    - With an HPA the chart renders the **live** replica count (or `minReplicas` on first install). A fixed count resets the HPA on every `helm upgrade`. Omitting the field is worse: Helm deletes it, and the Deployment dropped to 1 replica on k3d.
+  - Verified on k3d (in-cluster load on the stub's `/burn`): 3 → 7 replicas in ~20 s, 8 (max) at ~40 s, no restarts. After the load, CPU read 1 % about 40 s later (metrics lag), and replicas were back at 3 about 50 s after that. Scaled to 5, the count survived two `make deploy` runs.
+  - Human note for demo 5: scale-in after the load stops ≈ metrics lag (~30–40 s) + the window. Report both values.
 
 - [ ] **P2-6b AI autoscaling with KEDA** · Owner: B · Needs: P2-1, P1-3 · Design: ADR-008
   - Install KEDA (`make keda`); ScaledObject for ai-inference with `play` (min 2) and `idle` (min 0) profiles, max 6.
@@ -210,11 +214,16 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Record the HPA / KEDA timing values next to the demo 5 / 6 numbers in `goals.md`.
   - Acceptance: `kubectl get scaledobject` healthy; more rooms scale AI pods up before a backlog forms; enqueuing 50 snapshots scales them up; they scale down after the load stops.
 
-- [ ] **P2-7 PodDisruptionBudgets** · Owner: C · Needs: P2-2
+- [x] **P2-7 PodDisruptionBudgets** · Owner: C · Needs: P2-2
   - PDBs per `architecture.md` §7.
   - Demo pitfall (D1, demo 7): as designed, game-server PDB `minAvailable: 2` with HPA `minReplicas: 2` lets **no** pod be evicted, so `kubectl drain` waits forever. Fix: game-server `minReplicas: 3` (recommended), or PDB `maxUnavailable: 1`; update `architecture.md` §7 and add an ADR. Same check for every PDB against its minimum replicas.
   - PDBs protect only against voluntary disruptions (drain, rollout); crashes and node failures are covered by N+1 capacity and D9.
   - Acceptance: demo scenario 7 passes; draining any agent node completes in < 2 min while available pods never drop below the PDB.
+  - Done (ADR-009): PDBs frontend 1, game-server 2, ai-inference 1, with `unhealthyPodEvictionPolicy: AlwaysAllow`, so a crash-looping pod cannot block a drain. The chart **refuses to render** a PDB whose `minAvailable` is not below the component's minimum replicas (D1 guard).
+  - Verified on k3d:
+    - Each agent drained in turn: 8–9 s each; minimum Ready seen: frontend 1, game-server 2, ai-inference 1.
+    - PDB pacing: game-server Ready delayed to 20 s, two agents drained 2 s apart. The second drain was refused 4 times ("would violate the pod's disruption budget") and finished after 30 s; game-server never dropped below 2.
+  - The demo-7 script itself (`scripts/demo-7.sh`) is part of P3-4.
 
 **IC2 — integration checkpoint:** the real images run in k3d; all pods Ready; a round is playable through the Ingress.
 

@@ -43,3 +43,8 @@ Short records of decisions and their trade-offs. Add a new entry instead of sile
 - Scaling only on lag reacts after players already see late guesses, plus the cold start; the rooms trigger adds capacity as rooms open.
 - With one spare, a single crash costs no capacity. Two simultaneous crashes degrade gracefully: coalescing bounds the backlog to the number of rooms, so guesses slow down (e.g. 1 s → ~1.3 s per room) instead of piling up.
 **Cost:** one extra replica during play; the rooms trigger needs a room-count source (a game-server endpoint, or Prometheus). Node failure is not covered by the triggers: dead pods still count as replicas, so D9 (`tolerationSeconds` 15 s) is required. Losing a whole zone keeps full capacity only with `ceil(need × 3/2)` replicas (stretch S-7).
+
+## ADR-009 game-server runs at least 3 replicas; PDBs must leave room to evict
+**Decision:** game-server's HPA minimum is 3 with a PDB of `minAvailable: 2`. frontend (2 replicas) and ai-inference (≥ 2 in `play`) have `minAvailable: 1`. The chart refuses to render any PDB whose `minAvailable` is not below the component's minimum replica count, and every PDB sets `unhealthyPodEvictionPolicy: AlwaysAllow`.
+**Why:** the original design (HPA min 2, PDB 2) allowed zero evictions, so `kubectl drain` would wait forever (D1). With 3 replicas, one per zone, a whole zone can be drained while 2 keep serving. The render-time guard stops the same mistake from coming back through a values change. `AlwaysAllow` keeps a crash-looping pod from blocking maintenance: it serves nothing anyway.
+**Cost:** one more game-server replica at idle. A drain still waits whenever the replacement is slow to become Ready; that pacing is intended, and was measured on k3d (second drain held for ~20 s).

@@ -45,6 +45,8 @@ frontend:
   image:
     repository: drawguess/stub
   replicas: 2
+  pdb:
+    minAvailable: 1
   port: 8080
   env:
     COMPONENT: frontend
@@ -56,8 +58,19 @@ gameServer:
   enabled: true
   image:
     repository: drawguess/stub
-  # 3 so one zone can be drained with a PDB of 2 (D1; P2-7 adds the PDB, P2-6a the HPA).
+  # Used only when autoscaling is disabled.
   replicas: 3
+  # P2-6a: HPA on CPU. minReplicas 3 so one zone can be drained with a PDB of 2 (D1, ADR-009).
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 60
+    # D3: HPA waits 300 s by default before scaling in; 60 s keeps demo 5 short.
+    scaleDownStabilizationSeconds: 60
+  # P2-7: never fewer than 2 available during voluntary disruptions (drain, rollout).
+  pdb:
+    minAvailable: 2
   port: 8080
   env:
     COMPONENT: game-server
@@ -73,6 +86,10 @@ aiInference:
   image:
     repository: drawguess/stub
   replicas: 2
+  # KEDA (P2-6b) takes over the replica count; the PDB stays at 1 (0 replicas in the idle
+  # profile is fine: a PDB with no pods blocks nothing).
+  pdb:
+    minAvailable: 1
   port: 8080
   env:
     COMPONENT: ai-inference
