@@ -12,6 +12,8 @@ make tools                    # k3d, kubectl, helm, k6, uv, shellcheck, actionli
 nvm install                   # Node 24 from .nvmrc (install nvm first: https://github.com/nvm-sh/nvm)
 uv python install 3.12
 make preflight                # fix every FAIL; if inotify fails: make host-sysctl (sudo, once)
+make dev-deps                 # local Redis 127.0.0.1:16379 + PostgreSQL 127.0.0.1:15432 for development and tests
+eval "$(make -s dev-env)"      # REDIS_URL and PG* for them
 ```
 
 Docker Engine must be usable without sudo (`docker ps` works; user in the `docker` group, then log out and in).

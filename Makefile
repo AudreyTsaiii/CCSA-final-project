@@ -8,7 +8,7 @@ ENV     ?= dev
 PLAYERS ?= 200
 EXPOSE  ?= 0
 
-.PHONY: help tools preflight preflight-measure host-sysctl \
+.PHONY: help tools preflight preflight-measure host-sysctl dev-deps dev-deps-down dev-env \
         cluster-up cluster-down cache-down build stub-image deploy monitoring grafana keda lint test loadtest \
         demo-1 demo-2 demo-3 demo-4 demo-5 demo-6 demo-7 demo-8 demo-9 demo-10
 
@@ -31,6 +31,16 @@ preflight-measure: ## Same, but other heavy workloads are failures (run before r
 
 host-sysctl: ## Raise inotify limits for k3d (asks for sudo; once per host)
 	sudo scripts/host-sysctl.sh
+
+##@ Local development
+dev-deps: ## Start local Redis (127.0.0.1:16379) and PostgreSQL (127.0.0.1:15432)
+	@scripts/dev-deps.sh up
+
+dev-deps-down: ## Remove the local Redis/PostgreSQL and their data
+	@scripts/dev-deps.sh down
+
+dev-env: ## Print REDIS_URL / PG* exports for the local dependencies (use with eval)
+	@scripts/dev-deps.sh env
 
 ##@ Cluster
 cluster-up: ## Create the k3d cluster (EXPOSE=1 binds ingress on 0.0.0.0 for the live demo)

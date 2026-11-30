@@ -191,3 +191,20 @@ test('FAKE_METRICS: /fake sets circuit and queue; rooms follow connections', asy
   assert.match(aiText, /^drawguess_ai_inference_seconds_bucket\{le="0.05"\} [1-9]\d*$/m);
   for (const c of conns) c.ws.close();
 });
+
+test('I5: /internal/rooms follows connections, /fake?rooms overrides it', async (t) => {
+  const gs = await start({ COMPONENT: 'game-server', FAKE_METRICS: '1' });
+  const fe = await start({ COMPONENT: 'frontend', FAKE_METRICS: '1' });
+  t.after(() => Promise.all([stop(gs), stop(fe)]));
+  const rooms = async () => (await (await gs.get('/internal/rooms')).json()).activeRooms;
+  assert.equal(await rooms(), 0);
+  const conns = await Promise.all([1, 2, 3, 4, 5, 6].map(async () => { const c = openWs(gs.port); await c.opened; return c; }));
+  assert.equal(await rooms(), 2, '6 connections -> 2 rooms');
+  await fetch(`${gs.base}/fake?rooms=40`, { method: 'POST' });
+  assert.equal(await rooms(), 40);
+  assert.match(await (await gs.get('/metrics')).text(), /^drawguess_rooms_active 40$/m, 'gauge follows the override');
+  await fetch(`${gs.base}/fake?rooms=auto`, { method: 'POST' });
+  assert.equal(await rooms(), 2);
+  assert.equal((await fe.get('/internal/rooms')).status, 404, 'only the game-server serves I5');
+  for (const c of conns) c.ws.close();
+});

@@ -43,7 +43,7 @@ Images from Docker Verified Publishers / sponsored open-source projects (e.g. `r
 **Impact.** A test teardown with `FLUSHDB`, or a migration with `DROP TABLE`, destroys another user's data; or tests pass or fail because of foreign data.
 
 **Mitigation (rule 10 in AGENTS.md).**
-- Local development uses Redis **16379**, PostgreSQL **15432**, Grafana **3001**, and Compose serves the game on **8081**, so Compose and k3d (8080) can run side by side.
+- Local development uses Redis **16379**, PostgreSQL **15432**, Grafana **3001**, and Compose serves the game on **8081**, so Compose and k3d (8080) can run side by side. `make dev-deps` starts exactly these Redis and PostgreSQL instances on loopback (P0.5-5).
 - Tests never flush or drop anything they did not create. They use a unique key prefix or database, and refuse to run against a non-empty target.
 
 ## R4 — other heavy workloads during measurements

@@ -1,0 +1,38 @@
+# Local Redis + PostgreSQL for development and unit tests (P0.5-5, `make dev-deps`).
+# Non-default ports on loopback only (R3: the host may already run its own Redis/PostgreSQL
+# on 6379/5432). Images match the Helm chart (deploy/helm/drawguess/values.yaml); keep them
+# in sync. The password is a fixed local-only value, not a secret: these ports are bound
+# to 127.0.0.1 and hold throwaway data.
+name: drawguess-dev-deps
+
+services:
+  redis:
+    image: redis:8.10.3-alpine3.23
+    command: [redis-server, --appendonly, "yes", --maxmemory-policy, noeviction]
+    ports: ["127.0.0.1:16379:6379"]
+    volumes: [redis-data:/data]
+    labels: {drawguess.dev: "1"}
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  postgres:
+    image: postgres:18.7-alpine3.24
+    environment:
+      POSTGRES_DB: drawguess
+      POSTGRES_USER: drawguess
+      POSTGRES_PASSWORD: drawguess-dev
+    ports: ["127.0.0.1:15432:5432"]
+    volumes: [pg-data:/var/lib/postgresql]
+    labels: {drawguess.dev: "1"}
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U drawguess -d drawguess]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  redis-data:
+  pg-data:

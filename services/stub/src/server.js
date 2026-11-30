@@ -67,7 +67,14 @@ function observe(h, seconds) {
 }
 const fanout = newHistogram(); // observed on every echoed WebSocket message
 const inference = newHistogram(); // synthetic, FAKE_METRICS only
-const fake = { circuitOpen: 0, queuePending: 0, processed: 0, reconnects: 0 };
+const fake = { circuitOpen: 0, queuePending: 0, processed: 0, reconnects: 0, rooms: null };
+
+// I5 (docs/phase-0.5-design.md §6): active rooms. A /fake?rooms=N override wins; otherwise
+// one room per 4 connected sockets with FAKE_METRICS, else 0.
+function activeRooms() {
+  if (fake.rooms !== null) return fake.rooms;
+  return cfg.fakeMetrics ? Math.ceil(clients.size / 4) : 0;
+}
 
 if (cfg.fakeMetrics && cfg.component === 'ai-inference') {
   // About 10 snapshots/s at 15-45 ms each.
@@ -99,7 +106,7 @@ function metrics() {
   ];
   if (cfg.component === 'game-server') {
     // FAKE_METRICS: one room per 4 connected sockets.
-    const rooms = cfg.fakeMetrics ? Math.ceil(clients.size / 4) : 0;
+    const rooms = activeRooms();
     lines.push(
       ...gauge('drawguess_ws_connections', 'Open WebSocket connections.', clients.size),
       ...gauge('drawguess_rooms_active', 'Active rooms (stub: connections / 4 with FAKE_METRICS, else 0).', rooms),
@@ -146,6 +153,10 @@ const server = http.createServer((req, res) => {
       worker.once('exit', () => { activeBurns -= 1; });
       return undefined;
     }
+    case '/internal/rooms':
+      // I5: what KEDA's metrics-api trigger reads. Only the game-server serves it.
+      if (cfg.component !== 'game-server') return send(res, 404, { error: 'not found' });
+      return send(res, 200, { activeRooms: activeRooms() });
     case '/fake': {
       // FAKE_METRICS only: POST /fake?circuit=1&queue=30&reconnects=5 sets gauges/adds to counters.
       if (!cfg.fakeMetrics) return send(res, 404, { error: 'FAKE_METRICS is off' });
@@ -154,6 +165,8 @@ const server = http.createServer((req, res) => {
       if (q.has('circuit')) fake.circuitOpen = q.get('circuit') === '1' ? 1 : 0;
       if (q.has('queue')) fake.queuePending = Math.max(0, int(q.get('queue'), 0));
       if (q.has('reconnects')) fake.reconnects += Math.max(0, int(q.get('reconnects'), 0));
+      // rooms=N overrides the active-room count (I5, KEDA tests); rooms=auto goes back to connections / 4.
+      if (q.has('rooms')) fake.rooms = q.get('rooms') === 'auto' ? null : Math.max(0, int(q.get('rooms'), 0));
       log('info', 'fake metrics set', { ...fake });
       return send(res, 200, { pod, ...fake });
     }

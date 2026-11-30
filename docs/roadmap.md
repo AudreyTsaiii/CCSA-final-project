@@ -95,13 +95,16 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
   - Used by: the AI worker (P1-3) until training (P1-1) produces the real model. The real model must pass the same contract test.
   - Acceptance: ONNX Runtime loads it and returns 50 scores for a 28×28 input.
 
-- [ ] **P0.5-5 Local dev dependencies** (`make dev-deps`) · Owner: C · Needs: —
+- [x] **P0.5-5 Local dev dependencies** (`make dev-deps`) · Owner: C · Needs: —
   - Redis 8 on `127.0.0.1:16379` and PostgreSQL 18 on `127.0.0.1:15432` (R3), the same images as the chart; `make dev-env` prints the matching `REDIS_URL` / `PG*` exports; `make dev-deps-down` removes them with their data.
   - Acceptance: after `make dev-deps`, Redis answers `PING` and PostgreSQL accepts the printed credentials on those ports; the host's own 6379/5432 are untouched; `make dev-deps-down` removes only these containers and volumes.
+  - Done: compose project `drawguess-dev-deps` (`deploy/dev/docker-compose.deps.yml`, same images as the chart). Verified: both ports bound to 127.0.0.1 only; `+PONG`; `psql` with the `make dev-env` credentials connected to PostgreSQL 18.7; the host's 6379/5432 still answered; a second `make dev-deps` was a no-op; `dev-deps-down` left 0 containers / 0 volumes of the project and touched nothing else.
 
-- [ ] **P0.5-6 Stub: I5 room count** · Owner: C · Needs: P0-5
+- [x] **P0.5-6 Stub: I5 room count** · Owner: C · Needs: P0-5
   - `GET /internal/rooms` → `{"activeRooms": n}` (connections / 4 with `FAKE_METRICS`); `POST /fake?rooms=N` overrides it and the `drawguess_rooms_active` gauge, so KEDA's rooms trigger (P2-6b) can be tested before the real game-server.
   - Acceptance: unit tests cover both; through the chart, `GET http://drawguess-game-server/internal/rooms` answers inside the cluster; the Ingress does not route `/internal` to the game-server.
+  - Done: 13 stub tests pass. In the cluster: `{"activeRooms":0}`; through the Ingress the frontend answers 404.
+    - Each stub pod keeps its own fake values, so `scripts/stub-fake.sh <component> '<query>'` POSTs `/fake` to **every** pod. After `rooms=40`, all 6 in-cluster requests returned 40. Use it for KEDA (P2-6b) and alert (P3-2) tests.
 
 - Cancelled: per-user cluster names/ports. Everyone develops on their own machine, so there is no shared Docker daemon (`docs/team-plan.md`).
 
@@ -217,6 +220,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - **stream lag** (reactive safety net): `ceil(lag / 5)`.
   - Demo pitfall (D8): use the redis-streams scaler's lag metric (`lagCount`, needs Redis ≥ 7), **not** `pendingEntriesCount`. Verify: enqueue 50 snapshots with no workers running and check the replica count rises.
   - Demo pitfall (D4, demo 6): KEDA checks the queue every `pollingInterval` (default 30 s), which dominates the measured cold start. Set it to 5 s and keep `cooldownPeriod` explicit. Demo 6 reports the cold start broken down: queue seen by KEDA → pod scheduled → model loaded (`/readyz`) → first `ai_guess`; and compares "warm-up on room creation" (rooms trigger) with "warm-up on first snapshot" (lag trigger).
+  - Before the real game-server: drive the rooms trigger with `scripts/stub-fake.sh game-server 'rooms=N'` (the stub serves I5, P0.5-6).
   - Measure **R** (rooms one replica serves at 1 snapshot/s per room) with one worker: add rooms until queue wait rises (needs D12). Record it in ADR-008.
   - `cooldownPeriod` and scale-down stabilization longer than the gap between rounds, so replicas do not flap at every round end.
   - Overload: at `maxReplicaCount` with lag still rising, game-servers raise `SNAPSHOT_INTERVAL_MS` (1 s → 2 s), halving AI load (same idea as pausing the timer).
@@ -262,7 +266,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
 
 - [ ] **P3-2 Alerts** · Owner: C (rule thresholds with B) · Needs: P3-1
   - PrometheusRules from `goals.md` G5.
-  - Test every rule before the real services exist: the stub's `POST /fake?circuit=1` (AIUnavailable) and `?queue=30` (AIQueueBacklog), `CRASH_AFTER_MS` (PodCrashLooping). Measure "fires" as the Prometheus alert state `firing`; Alertmanager's `group_wait` (default 30 s) delays only the notification. Set it to ≤ 10 s if the demo shows notifications.
+  - Test every rule before the real services exist: `scripts/stub-fake.sh game-server 'circuit=1'` (AIUnavailable), `scripts/stub-fake.sh ai-inference 'queue=30'` (AIQueueBacklog), `CRASH_AFTER_MS` (PodCrashLooping). Measure "fires" as the Prometheus alert state `firing`; Alertmanager's `group_wait` (default 30 s) delays only the notification. Set it to ≤ 10 s if the demo shows notifications.
   - Acceptance: demo scenario 9 passes; `PodCrashLooping` fires for the stub with `CRASH_AFTER_MS`.
 
 - [ ] **P3-3 Load test** · Owner: C · Needs: P0.5-2 (mock), later P2-2 with the real game-server

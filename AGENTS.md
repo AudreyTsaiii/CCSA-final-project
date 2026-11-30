@@ -93,6 +93,7 @@ Agents should create and keep these Makefile targets working. Their implementati
 | `make help` | List all targets |
 | `make preflight` / `make preflight-measure` | Host checks R1–R6; the `-measure` variant fails on other heavy workloads (run before recording numbers) |
 | `make host-sysctl` | Raise inotify limits (sudo, once per host) |
+| `make dev-deps` / `make dev-deps-down` / `make dev-env` | Local Redis `127.0.0.1:16379` + PostgreSQL `127.0.0.1:15432` for development and tests (rule 10); print their `REDIS_URL` / `PG*` |
 | `make cluster-up` / `make cluster-down` | Create / delete the k3d cluster from `deploy/k3d/cluster.yaml`; `EXPOSE=1` binds the ingress on `0.0.0.0` (live demo only) |
 | `make cache-down` | Remove the Docker Hub pull-through cache (kept across `cluster-down` on purpose) |
 | `make build` | Build all images tagged with the short git SHA and import them into k3d |
