@@ -98,6 +98,8 @@ All room keys get a TTL (e.g. 2 h) refreshed on activity so abandoned rooms disa
 
 ## 8. Metrics (Prometheus names)
 
+Histograms use the buckets `0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2.5` s (0.15 so G4's 150 ms target is a bucket boundary). Dashboard: `deploy/monitoring/dashboards/drawguess.json`.
+
 | Metric | Type | Service |
 |---|---|---|
 | `drawguess_ws_connections` | gauge | game-server |

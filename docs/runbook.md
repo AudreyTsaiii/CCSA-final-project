@@ -42,6 +42,15 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - **Fix:** `helm rollback drawguess <previous-revision> -n <ns>`.
 - **Verify:** all pods Ready; error rate back to baseline.
 
+## Open Grafana / Prometheus
+- `make grafana`: `http://localhost:3001`, login printed (Secret `monitoring/grafana-admin`); dashboard **DrawGuess**.
+- Prometheus: `kubectl -n monitoring port-forward svc/kps-prometheus 19090:9090`, then `http://localhost:19090` (targets, alerts, ad-hoc queries).
+
+## `TargetDown` / a target is down
+- **Check:** Prometheus → Status → Targets, `lastError`. A timeout means the exporter is slow, not unreachable: time it from a pod (`wget -T 30 http://<node-ip>:9100/metrics`) and read `node_scrape_collector_duration_seconds`.
+- **Fix:** disable the slow collector in `deploy/monitoring/values.yaml` (hwmon/thermal_zone already are); for app targets, check the pod is Ready and `/metrics` answers.
+- **Verify:** the target is `up` and the alert clears.
+
 ## Scale-in looks slow (HPA)
 - **Check:** `kubectl -n <ns> get hpa drawguess-game-server` and `describe` it. CPU usually reads low only 30–40 s after the load stops (metrics-server window). Scale-in then waits `scaleDownStabilizationSeconds`: 60 s in dev, 300 s in prod.
 - **Fix:** nothing, if the numbers match. For a demo, use dev values.

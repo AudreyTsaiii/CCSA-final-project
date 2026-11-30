@@ -53,6 +53,7 @@ make preflight         # host checks (docs/host-environment.md); fix any FAIL fi
 make cluster-up        # 4-node local k3d cluster with simulated zones
 make keda monitoring   # KEDA + Prometheus/Grafana
 make build deploy ENV=dev
+make grafana           # dashboards at http://localhost:3001
 ```
 
 Setup for Linux and Windows (WSL2): [`docs/dev-setup.md`](docs/dev-setup.md) (`make tools` installs the pinned toolchain). Prerequisites: Docker, k3d ≥ 5.9, kubectl 1.36–1.38 (the cluster runs k3s 1.37), Helm 3, k6, Node.js 24 (`nvm use` reads `.nvmrc`), Python 3.12. None needs root; on a shared host, read [`docs/host-environment.md`](docs/host-environment.md) first.

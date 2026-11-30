@@ -13,7 +13,8 @@ Build: `make stub-image` → `drawguess/stub:<short sha>` (or `<sha>-dirty-<cont
 |---|---|
 | `GET /healthz` | 200 while the process lives (liveness) |
 | `GET /readyz` | 200 when ready; 503 while starting, with `FAIL_READY=1`, or while shutting down |
-| `GET /metrics` | `drawguess_stub_info`, request counts, and the `docs/architecture.md` §8 metric names for `COMPONENT` (placeholder values; `drawguess_ws_connections` is the real count) |
+| `GET /metrics` | `drawguess_stub_info`, request counts, and the `docs/architecture.md` §8 metric names for `COMPONENT`. `drawguess_ws_connections` is the real count. `drawguess_stroke_fanout_seconds` records every echoed message. Histogram buckets: `0.005 … 0.15 … 2.5` (the contract) |
+| `POST /fake?circuit=0\|1&queue=N&reconnects=N` | `FAKE_METRICS=1` only: set `drawguess_ai_circuit_open` / `drawguess_ai_queue_pending`, add to `drawguess_reconnects_total`. For alert tests (P3-2) |
 | `GET /` | `{component, version, pod, ready}`, handy to watch a rolling update |
 | `GET /burn?ms=N` | burns CPU for N ms (≤ 5000) in a worker thread, at most 4 at once (else 429); drives HPA without a load test |
 | `WS /ws` | sends `{"type":"hello","pod","version"}`, then echoes every message |
@@ -27,6 +28,7 @@ Build: `make stub-image` → `drawguess/stub:<short sha>` (or `<sha>-dirty-<cont
 | `READY_DELAY_MS` | `0` | readiness becomes 200 only after this delay (slow start) |
 | `FAIL_READY` | unset | `1` = never ready (bad release) |
 | `CRASH_AFTER_MS` | `0` | > 0: exit 1 after this delay (crash loop, `PodCrashLooping` alert) |
+| `FAKE_METRICS` | unset | `1` = moving placeholder values. Rooms = connections / 4; ai-inference observes ~10 synthetic inferences/s (15–45 ms). Also enables `POST /fake`. On by default in the chart for the stub |
 | `SHUTDOWN_DELAY_MS` | `2000` | after SIGTERM: readiness 503, WebSocket clients get `{"type":"reconnect"}`, then exit after this delay |
 
 Logs are one JSON object per line (AGENTS.md rule 9). The image runs as uid 1000.

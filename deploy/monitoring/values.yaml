@@ -1,0 +1,85 @@
+# kube-prometheus-stack values for the k3d demo cluster. Installed by `make monitoring`
+# (scripts/monitoring.sh) as release "kps" in namespace "monitoring"; chart version is
+# pinned there. Every resource is named kps-*.
+fullnameOverride: kps
+
+# k3s runs scheduler, controller-manager, etcd and kube-proxy inside the k3s binary and
+# does not expose their metrics. Scraping them only produces permanent "...Down" alerts,
+# which would bury AIUnavailable in demo 9.
+kubeEtcd: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeControllerManager: {enabled: false}
+kubeProxy: {enabled: false}
+defaultRules:
+  rules:
+    etcd: false
+    kubeControllerManager: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeProxy: false
+    windows: false
+
+prometheus:
+  prometheusSpec:
+    # D7: worst-case alert delay = circuit breaker 5 s + scrape + evaluation + `for: 30s`.
+    # Our ServiceMonitors scrape every 10 s (app chart); rules are evaluated every 10 s,
+    # so the worst case is 5 + 10 + 10 + 30 = 55 s, below demo 9's 60 s.
+    scrapeInterval: 15s
+    evaluationInterval: 10s
+    retention: 2d
+    # Pick up ServiceMonitors / PodMonitors / PrometheusRules from every namespace
+    # (the app chart's, P3-2's rules), not only those labelled with this release.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    resources:
+      requests: {cpu: 100m, memory: 400Mi}
+      limits: {memory: 1536Mi}
+
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 128Mi}
+
+grafana:
+  # R5: credentials come from a Secret created by scripts/monitoring.sh with a random
+  # password, never the chart default. Reach Grafana with `make grafana` (port-forward
+  # to localhost:3001); it is not exposed through the Ingress.
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  ingress:
+    enabled: false
+  defaultDashboardsTimezone: browser
+  # Dashboards: every ConfigMap labelled grafana_dashboard=1 (ours: drawguess-dashboards).
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 512Mi}
+
+# On the lab host the hwmon and thermal_zone collectors take ~25 s each (four exporters
+# reading the same host's sensors), so every node-exporter scrape timed out and TargetDown
+# fired. Neither is needed here. The first two args repeat the chart defaults, because
+# setting extraArgs replaces the list.
+prometheus-node-exporter:
+  extraArgs:
+    - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)
+    - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
+    - --no-collector.hwmon
+    - --no-collector.thermal_zone
+
+kube-state-metrics:
+  resources:
+    requests: {cpu: 10m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
+prometheusOperator:
+  resources:
+    requests: {cpu: 20m, memory: 64Mi}
+    limits: {memory: 256Mi}

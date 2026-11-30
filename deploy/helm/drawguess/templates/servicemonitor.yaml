@@ -1,0 +1,34 @@
+{{- /*
+  P3-1: Prometheus scrapes the components that expose /metrics (architecture §8).
+  Rendered only when the ServiceMonitor CRD exists (installed by `make monitoring`),
+  so the chart still deploys on a cluster without monitoring.
+*/ -}}
+{{- if and .Values.monitoring.serviceMonitor.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}
+{{- range $key, $name := dict "gameServer" "game-server" "aiInference" "ai-inference" }}
+{{- $c := index $.Values $key }}
+{{- if $c.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "drawguess.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "drawguess.labels" (dict "ctx" $ "component" $name) | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "drawguess.selectorLabels" (dict "ctx" $ "component" $name) | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      # D7: 10 s keeps the worst-case alert delay at 55 s (deploy/monitoring/values.yaml).
+      interval: {{ $.Values.monitoring.serviceMonitor.interval }}
+      relabelings:
+        # Keep the pod name and the environment's namespace on every series.
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: pod
+        - sourceLabels: [__meta_kubernetes_namespace]
+          targetLabel: namespace
+{{- end }}
+{{- end }}
+{{- end }}

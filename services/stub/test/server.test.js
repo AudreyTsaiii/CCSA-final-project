@@ -152,3 +152,42 @@ test('/burn does not starve probes, and is capped at 4 concurrent', async (t) =>
   assert.equal((await s.get('/burn?ms=10')).status, 429, 'fifth concurrent burn rejected');
   for (const r of await Promise.all(burns)) assert.equal(r.status, 200);
 });
+
+test('fan-out histogram has the 0.15 s bucket and counts echoed messages', async (t) => {
+  const s = await start({ COMPONENT: 'game-server' });
+  t.after(() => stop(s));
+  const c = openWs(s.port);
+  await c.opened;
+  for (let i = 0; i < 3; i++) c.ws.send(JSON.stringify({ type: 'stroke', i }));
+  await sleep(150);
+  const text = await (await s.get('/metrics')).text();
+  assert.match(text, /^drawguess_stroke_fanout_seconds_bucket\{le="0.15"\} 3$/m);
+  assert.match(text, /^drawguess_stroke_fanout_seconds_count 3$/m);
+  c.ws.close();
+});
+
+test('/fake is off unless FAKE_METRICS=1', async (t) => {
+  const s = await start({ COMPONENT: 'game-server' });
+  t.after(() => stop(s));
+  assert.equal((await fetch(`${s.base}/fake?circuit=1`, { method: 'POST' })).status, 404);
+});
+
+test('FAKE_METRICS: /fake sets circuit and queue; rooms follow connections', async (t) => {
+  const gs = await start({ COMPONENT: 'game-server', FAKE_METRICS: '1' });
+  const ai = await start({ COMPONENT: 'ai-inference', FAKE_METRICS: '1' });
+  t.after(() => Promise.all([stop(gs), stop(ai)]));
+  assert.equal((await gs.get('/fake?circuit=1')).status, 405, 'GET rejected');
+  assert.equal((await fetch(`${gs.base}/fake?circuit=1&reconnects=2`, { method: 'POST' })).status, 200);
+  assert.equal((await fetch(`${ai.base}/fake?queue=30`, { method: 'POST' })).status, 200);
+  const conns = await Promise.all([1, 2, 3, 4, 5].map(async () => { const c = openWs(gs.port); await c.opened; return c; }));
+  const gsText = await (await gs.get('/metrics')).text();
+  assert.match(gsText, /^drawguess_ai_circuit_open 1$/m);
+  assert.match(gsText, /^drawguess_reconnects_total 2$/m);
+  assert.match(gsText, /^drawguess_rooms_active 2$/m, '5 connections -> 2 rooms');
+  await sleep(1100);
+  const aiText = await (await ai.get('/metrics')).text();
+  assert.match(aiText, /^drawguess_ai_queue_pending 30$/m);
+  assert.match(aiText, /^drawguess_ai_snapshots_processed_total [1-9]\d*$/m);
+  assert.match(aiText, /^drawguess_ai_inference_seconds_bucket\{le="0.05"\} [1-9]\d*$/m);
+  for (const c of conns) c.ws.close();
+});

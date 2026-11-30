@@ -74,6 +74,9 @@ gameServer:
   port: 8080
   env:
     COMPONENT: game-server
+    # Stub only (remove when switching to the real image): moving placeholder metrics and
+    # POST /fake for dashboards and alert tests (services/stub/README.md).
+    FAKE_METRICS: "1"
   # Connection settings injected from the stateful services: REDIS_URL, PG*.
   needsRedis: true
   needsPostgres: true
@@ -93,11 +96,19 @@ aiInference:
   port: 8080
   env:
     COMPONENT: ai-inference
+    # Stub only (remove when switching to the real image).
+    FAKE_METRICS: "1"
   needsRedis: true
   needsPostgres: false
   resources:
     requests: {cpu: 250m, memory: 256Mi}
     limits: {cpu: 1000m, memory: 512Mi}
+
+# P3-1: ServiceMonitors for game-server and ai-inference (needs `make monitoring` first).
+monitoring:
+  serviceMonitor:
+    enabled: true
+    interval: 10s
 
 ingress:
   enabled: true

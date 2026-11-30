@@ -75,6 +75,7 @@ After this phase nobody waits for another lane: every lane develops against the 
     - `ai-stream.schema.json`: the `ai:snapshots` entry `{room, round, seq}` and the `ai_guess` payload;
     - `model.md`: the ONNX input/output contract (input name, shape `[1,1,28,28]` float32, normalization, output = 50 scores in `categories.txt` order);
     - `services.md`: per service, the env vars, port, `/healthz` `/readyz` `/metrics` behaviour and metric names. Start from what the chart already injects (P2-2): `PORT` (8080), `VERSION`, `POD_NAME`, `COMPONENT`, `LOG_LEVEL`, `SNAPSHOT_INTERVAL_MS`, `REDIS_URL`, and libpq's `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD`. Pods run as uid 1000 with a read-only root filesystem (only `/tmp` writable);
+    - histogram buckets for `drawguess_stroke_fanout_seconds` and `drawguess_ai_inference_seconds`: `0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2.5`. 0.15 is a boundary so G4's "p99 < 150 ms" reads exactly; the stub and the dashboard already use these;
     - `fixtures/*.jsonl`: example sessions (join, strokes, reconnect with `lastSeq`, `ai_guess`, `ai_status`, `round_end`).
   - Rule: changing anything in `contracts/` needs the other two lanes' approval (`docs/team-plan.md`).
   - Acceptance: `make lint` validates every fixture against its schema and fails on an invalid one.
@@ -229,14 +230,31 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
 
 ## Phase 3 — Operations & evidence
 
-- [ ] **P3-1 Monitoring stack** · Owner: C (A and B provide their metrics) · Needs: P2-2
+- [x] **P3-1 Monitoring stack** · Owner: C (A and B provide their metrics) · Needs: P2-2
   - `make monitoring` installs kube-prometheus-stack; ServiceMonitors; Grafana dashboard JSON committed in `deploy/monitoring/dashboards/`. Build the dashboard against the stub's placeholder metrics first.
   - R5: Grafana admin password from a Secret (never the chart default `prom-operator`); Grafana not routed through the Ingress, reached via `kubectl port-forward` on `localhost:3001`.
   - Demo pitfall (D7, demo 9): the alert delay adds up as circuit-breaker 5 s + scrape interval (default 30 s) + rule evaluation interval + `for: 30s`. Set scrape and evaluation intervals ≤ 15 s, or the < 60 s target is not reachable.
   - Acceptance: dashboard shows all metrics from `architecture.md` §8 with live data.
+  - Done (details in `deploy/monitoring/README.md`):
+    - `make monitoring` installs kube-prometheus-stack 93.4.1 as release `kps` in namespace `monitoring`. k3s's unexposed control-plane targets and their rules are off, so they raise no false alerts.
+    - D7: our ServiceMonitors scrape every 10 s and rules are evaluated every 10 s. Worst-case `AIUnavailable` delay: 5 + 10 + 10 + 30 = 55 s.
+    - R5: the Grafana password is random in Secret `monitoring/grafana-admin`; no Ingress; `make grafana` port-forwards to `127.0.0.1:3001`.
+    - Dashboard `DrawGuess` (14 panels, `deploy/monitoring/dashboards/drawguess.json`) with an environment selector.
+    - The app chart adds ServiceMonitors only when their CRD exists. The stub gained real histograms, `FAKE_METRICS=1` (moving placeholder values) and `POST /fake` (circuit, queue, reconnects).
+  - Verified on k3d:
+    - 5 drawguess targets up at 10 s; all 9 §8 metrics have live data; all **17/17** dashboard queries return data through Grafana's query API (fan-out p99 4.95 ms, AI inference p99 49.6 ms with the stub).
+    - The default login `admin/prom-operator` is rejected (401).
+    - `/fake circuit=1` was visible in Prometheus after 5.9 s.
+    - With the app running, only `Watchdog` fires.
+    - The stack uses about 1.2 GB of memory.
+  - Fixed on the way: node-exporter's `hwmon` and `thermal_zone` collectors took ~25 s per scrape on the lab host, so every scrape timed out and `TargetDown` fired. Both are disabled; scrapes now take 0.05 s.
+  - Human notes:
+    - Order: `make monitoring` before `make deploy`; otherwise run `make deploy` again so the ServiceMonitors are created.
+    - When switching a component to its real image, remove `FAKE_METRICS` from its values `env`.
 
 - [ ] **P3-2 Alerts** · Owner: C (rule thresholds with B) · Needs: P3-1
   - PrometheusRules from `goals.md` G5.
+  - Test every rule before the real services exist: the stub's `POST /fake?circuit=1` (AIUnavailable) and `?queue=30` (AIQueueBacklog), `CRASH_AFTER_MS` (PodCrashLooping). Measure "fires" as the Prometheus alert state `firing`; Alertmanager's `group_wait` (default 30 s) delays only the notification. Set it to ≤ 10 s if the demo shows notifications.
   - Acceptance: demo scenario 9 passes; `PodCrashLooping` fires for the stub with `CRASH_AFTER_MS`.
 
 - [ ] **P3-3 Load test** · Owner: C · Needs: P0.5-2 (mock), later P2-2 with the real game-server

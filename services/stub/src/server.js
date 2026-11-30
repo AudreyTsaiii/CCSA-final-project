@@ -29,6 +29,9 @@ const cfg = {
   failReady: env.FAIL_READY === '1',
   crashAfterMs: int(env.CRASH_AFTER_MS, 0),
   shutdownDelayMs: int(env.SHUTDOWN_DELAY_MS, 2000),
+  // Synthetic, moving metric values so dashboards and alerts can be built before the
+  // real services exist; POST /fake sets the AI circuit and queue gauges.
+  fakeMetrics: env.FAKE_METRICS === '1',
 };
 const pod = os.hostname();
 const startedAt = Date.now();
@@ -50,10 +53,38 @@ function readiness() {
   return { ready: true };
 }
 
-// Placeholder series with the names from docs/architecture.md §8, so dashboards,
-// ServiceMonitors and alert rules can be built before the real services exist.
-const histogram = (name, help) =>
-  [`# HELP ${name} ${help}`, `# TYPE ${name} histogram`, `${name}_bucket{le="+Inf"} 0`, `${name}_sum 0`, `${name}_count 0`];
+// The docs/architecture.md §8 metric names, so dashboards, ServiceMonitors and alert
+// rules can be built before the real services exist. Histogram buckets are part of the
+// contract: 0.15 s is a boundary so "fan-out p99 < 150 ms" (G4) reads exactly.
+const BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2.5];
+function newHistogram() {
+  return { counts: new Array(BUCKETS.length).fill(0), sum: 0, count: 0 };
+}
+function observe(h, seconds) {
+  for (let i = 0; i < BUCKETS.length; i++) if (seconds <= BUCKETS[i]) h.counts[i] += 1;
+  h.sum += seconds;
+  h.count += 1;
+}
+const fanout = newHistogram(); // observed on every echoed WebSocket message
+const inference = newHistogram(); // synthetic, FAKE_METRICS only
+const fake = { circuitOpen: 0, queuePending: 0, processed: 0, reconnects: 0 };
+
+if (cfg.fakeMetrics && cfg.component === 'ai-inference') {
+  // About 10 snapshots/s at 15-45 ms each.
+  setInterval(() => {
+    for (let i = 0; i < 10; i++) observe(inference, 0.015 + Math.random() * 0.03);
+    fake.processed += 10;
+  }, 1000).unref();
+}
+
+const histogramLines = (name, help, h) => [
+  `# HELP ${name} ${help}`,
+  `# TYPE ${name} histogram`,
+  ...BUCKETS.map((le, i) => `${name}_bucket{le="${le}"} ${h.counts[i]}`),
+  `${name}_bucket{le="+Inf"} ${h.count}`,
+  `${name}_sum ${h.sum}`,
+  `${name}_count ${h.count}`,
+];
 const gauge = (name, help, value = 0) => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${value}`];
 const counter = (name, help, value = 0) => [`# HELP ${name} ${help}`, `# TYPE ${name} counter`, `${name} ${value}`];
 
@@ -67,19 +98,21 @@ function metrics() {
     ...[...requests].map(([path, n]) => `drawguess_stub_http_requests_total{path="${path}"} ${n}`),
   ];
   if (cfg.component === 'game-server') {
+    // FAKE_METRICS: one room per 4 connected sockets.
+    const rooms = cfg.fakeMetrics ? Math.ceil(clients.size / 4) : 0;
     lines.push(
       ...gauge('drawguess_ws_connections', 'Open WebSocket connections.', clients.size),
-      ...gauge('drawguess_rooms_active', 'Active rooms (stub: always 0).'),
-      ...histogram('drawguess_stroke_fanout_seconds', 'Stroke receive-to-forward latency (stub: empty).'),
-      ...counter('drawguess_reconnects_total', 'Client reconnects (stub: always 0).'),
+      ...gauge('drawguess_rooms_active', 'Active rooms (stub: connections / 4 with FAKE_METRICS, else 0).', rooms),
+      ...histogramLines('drawguess_stroke_fanout_seconds', 'Receive-to-forward latency of echoed messages.', fanout),
+      ...counter('drawguess_reconnects_total', 'Client reconnects (stub: settable via /fake).', fake.reconnects),
       ...counter('drawguess_rounds_interrupted_total', 'Interrupted rounds (stub: always 0).'),
-      ...gauge('drawguess_ai_circuit_open', 'AI circuit breaker open (stub: always 0).'),
+      ...gauge('drawguess_ai_circuit_open', 'AI circuit breaker open (stub: settable via /fake).', fake.circuitOpen),
     );
   } else if (cfg.component === 'ai-inference') {
     lines.push(
-      ...histogram('drawguess_ai_inference_seconds', 'Inference latency (stub: empty).'),
-      ...counter('drawguess_ai_snapshots_processed_total', 'Snapshots processed (stub: always 0).'),
-      ...gauge('drawguess_ai_queue_pending', 'AI queue backlog (stub: always 0).'),
+      ...histogramLines('drawguess_ai_inference_seconds', 'Inference latency (stub: synthetic with FAKE_METRICS).', inference),
+      ...counter('drawguess_ai_snapshots_processed_total', 'Snapshots processed (stub: synthetic with FAKE_METRICS).', fake.processed),
+      ...gauge('drawguess_ai_queue_pending', 'AI queue backlog (stub: settable via /fake).', fake.queuePending),
     );
   }
   return `${lines.join('\n')}\n`;
@@ -113,6 +146,17 @@ const server = http.createServer((req, res) => {
       worker.once('exit', () => { activeBurns -= 1; });
       return undefined;
     }
+    case '/fake': {
+      // FAKE_METRICS only: POST /fake?circuit=1&queue=30&reconnects=5 sets gauges/adds to counters.
+      if (!cfg.fakeMetrics) return send(res, 404, { error: 'FAKE_METRICS is off' });
+      if (req.method !== 'POST') return send(res, 405, { error: 'use POST' });
+      const q = url.searchParams;
+      if (q.has('circuit')) fake.circuitOpen = q.get('circuit') === '1' ? 1 : 0;
+      if (q.has('queue')) fake.queuePending = Math.max(0, int(q.get('queue'), 0));
+      if (q.has('reconnects')) fake.reconnects += Math.max(0, int(q.get('reconnects'), 0));
+      log('info', 'fake metrics set', { ...fake });
+      return send(res, 200, { pod, ...fake });
+    }
     case '/':
       return send(res, 200, { component: cfg.component, version: cfg.version, pod, ...readiness() });
     default:
@@ -131,7 +175,10 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => {
     clients.add(ws);
     ws.on('close', () => clients.delete(ws));
-    ws.on('message', (data, isBinary) => ws.send(data, { binary: isBinary }));
+    ws.on('message', (data, isBinary) => {
+      const t0 = process.hrtime.bigint();
+      ws.send(data, { binary: isBinary }, () => observe(fanout, Number(process.hrtime.bigint() - t0) / 1e9));
+    });
     ws.send(JSON.stringify({ type: 'hello', pod, version: cfg.version }));
   });
 });

@@ -96,7 +96,8 @@ Agents should create and keep these Makefile targets working. Their implementati
 | `make cache-down` | Remove the Docker Hub pull-through cache (kept across `cluster-down` on purpose) |
 | `make build` | Build all images tagged with the short git SHA and import them into k3d |
 | `make deploy ENV=dev` | `helm upgrade --install` the chart with `values-$(ENV).yaml` |
-| `make monitoring` | Install kube-prometheus-stack + dashboards |
+| `make monitoring` | Install kube-prometheus-stack + dashboards (before `make deploy`, so ServiceMonitors are created) |
+| `make grafana` | Port-forward Grafana to `http://localhost:3001` and print the login |
 | `make keda` | Install KEDA |
 | `make lint` | shellcheck, Makefile contract, every service's linter, `helm lint` + `helm template` (CI runs this) |
 | `make test` | Unit tests for all services (CI runs this) |

@@ -49,10 +49,13 @@ if [[ -f $chart/Chart.yaml ]]; then
   values=("$chart"/values-*.yaml)
   shopt -u nullglob
   # image.tag is required (make deploy passes the git SHA); any value renders the chart.
+  # `helm template --api-versions` also renders the ServiceMonitors, as on a cluster with
+  # monitoring (`helm lint` has no such flag).
   hc lint "$chart" --set image.tag=lint
   for v in "${values[@]}"; do
     hc lint "$chart" -f "$v" --set image.tag=lint
-    hc template drawguess "$chart" -f "$v" --set image.tag=lint >/dev/null
+    hc template drawguess "$chart" -f "$v" --set image.tag=lint \
+      --api-versions monitoring.coreos.com/v1/ServiceMonitor >/dev/null
     ok "helm lint + template with $v"
   done
 else
