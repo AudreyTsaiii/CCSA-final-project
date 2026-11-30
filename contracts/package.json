@@ -1,0 +1,17 @@
+{
+  "name": "drawguess-contracts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Interface contracts between lanes (docs/phase-0.5-design.md): JSON Schemas, fixtures, metric names. `npm run lint` validates every fixture.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "lint": "node validate.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ajv": "8.20.0"
+  }
+}

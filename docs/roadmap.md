@@ -69,16 +69,17 @@ Cross-cutting items are tagged inside the tasks that own them:
 
 Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1–I5 between the lanes. After this phase nobody waits for another lane: every lane develops against the contracts and the fakes, then swaps in the real component. Tools under `tools/` follow the same lint/test convention as services; P0.5-2 adds `tools/*` to `scripts/projects.sh` discovery.
 
-- [ ] **P0.5-1 Contracts** (`contracts/`) · Owner: A (leads), with B and C
+- [x] **P0.5-1 Contracts** (`contracts/`) · Owner: A (leads), with B and C
   - Machine-checkable versions of `docs/phase-0.5-design.md` §2–§6 (I1–I5):
     - `ws-protocol.schema.json`: every client→server and server→client message, including the stroke `cid` (D5);
-    - `ai-stream.schema.json`: the `ai:snapshots` entry `{room, round, seq}` and the `ai_guess` payload;
-    - `model.md`: the ONNX input/output contract (input name, shape `[1,1,28,28]` float32, normalization, output = 50 scores in `categories.txt` order);
+    - `ai-stream.schema.json`: the `ai:snapshots` entry `{room, round, seq, enqueuedAt}` and the `ai_guess` payload;
+    - `model.md`: the ONNX input/output contract (input name, shape `[N,1,28,28]` float32, normalization, output = 50 scores in `categories.txt` order);
     - `services.md`: per service, the env vars, port, `/healthz` `/readyz` `/metrics` behaviour and metric names. Start from what the chart already injects (P2-2): `PORT` (8080), `VERSION`, `POD_NAME`, `COMPONENT`, `LOG_LEVEL`, `SNAPSHOT_INTERVAL_MS`, `REDIS_URL`, and libpq's `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD`. Pods run as uid 1000 with a read-only root filesystem (only `/tmp` writable);
     - histogram buckets for `drawguess_stroke_fanout_seconds` and `drawguess_ai_inference_seconds`: `0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2.5`. 0.15 is a boundary so G4's "p99 < 150 ms" reads exactly; the stub and the dashboard already use these;
     - `fixtures/*.jsonl`: example sessions (join, strokes, reconnect with `lastSeq`, `ai_guess`, `ai_status`, `round_end`).
   - Rule: changing anything in `contracts/` needs the other two lanes' approval (`docs/team-plan.md`).
   - Acceptance: `make lint` validates every fixture against its schema and fails on an invalid one.
+  - Done: `contracts/` is a Node project (`scripts/projects.sh` discovers it), so `make lint` runs `validate.mjs` (valid fixtures pass, every `fixtures/invalid/` line is rejected for the error it names, `fixtures/lenient/` pins the lenient-receiver rule, coverage of every message type, `metrics.json`) and `make test` proves it fails on broken fixtures and schemas. Open questions for B and C are in the PR.
 
 - [ ] **P0.5-2 Mock WebSocket server** (`tools/mock-ws/`) · Owner: B · Needs: P0.5-1
   - Small Node server that speaks the contract protocol: rooms, stroke broadcast with `seq`, `lastSeq` replay, a round timer, a fake `ai_guess` every few seconds, and an admin endpoint that sends `reconnect` to all clients (simulates a pod shutdown).

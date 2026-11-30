@@ -1,0 +1,362 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawguess.local/contracts/ws-protocol.schema.json",
+  "title": "I1 WebSocket protocol (docs/phase-0.5-design.md §2), proto 1",
+  "description": "Strict: every object lists all its fields (additionalProperties false). This is what a sender may send; receivers stay lenient by dispatching on `type` and dropping unknown fields (see contracts/README.md). Look up a message as #/$defs/<dir>_<type>, dir = c2s | s2c.",
+  "oneOf": [
+    { "$ref": "#/$defs/clientMessage" },
+    { "$ref": "#/$defs/serverMessage" }
+  ],
+  "$defs": {
+    "clientMessage": {
+      "oneOf": [
+        { "$ref": "#/$defs/c2s_join" },
+        { "$ref": "#/$defs/c2s_stroke" },
+        { "$ref": "#/$defs/c2s_clear" },
+        { "$ref": "#/$defs/c2s_chat" },
+        { "$ref": "#/$defs/c2s_pong" }
+      ]
+    },
+    "serverMessage": {
+      "oneOf": [
+        { "$ref": "#/$defs/s2c_state" },
+        { "$ref": "#/$defs/s2c_stroke" },
+        { "$ref": "#/$defs/s2c_clear" },
+        { "$ref": "#/$defs/s2c_chat" },
+        { "$ref": "#/$defs/s2c_players" },
+        { "$ref": "#/$defs/s2c_round_start" },
+        { "$ref": "#/$defs/s2c_round_end" },
+        { "$ref": "#/$defs/s2c_ai_guess" },
+        { "$ref": "#/$defs/s2c_ai_status" },
+        { "$ref": "#/$defs/s2c_ping" },
+        { "$ref": "#/$defs/s2c_reconnect" },
+        { "$ref": "#/$defs/s2c_error" }
+      ]
+    },
+
+    "roomId": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$" },
+    "playerId": {
+      "description": "UUID kept by the browser in localStorage.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "cid": {
+      "description": "Client stroke id \"<playerId>:<n>\", unique per player (D5).",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:(0|[1-9][0-9]{0,14})$"
+    },
+    "name": { "type": "string", "minLength": 1, "maxLength": 20 },
+    "seq": {
+      "description": "INCR room:{id}:seq; per room, monotonic, never resets.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "round": { "type": "integer", "minimum": 0 },
+    "ms": { "type": "integer", "minimum": 0 },
+    "word": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "point": {
+      "description": "[x, y], normalized 0..1, x right, y down, square canvas.",
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 }
+      ],
+      "items": false,
+      "minItems": 2
+    },
+    "points": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/point" },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+    "width": {
+      "description": "Pixels on the 512 x 512 reference canvas.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "playerInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["playerId", "name", "score", "connected"],
+      "properties": {
+        "playerId": { "$ref": "#/$defs/playerId" },
+        "name": { "$ref": "#/$defs/name" },
+        "score": { "type": "integer", "minimum": 0 },
+        "connected": { "type": "boolean" }
+      }
+    },
+    "playerList": {
+      "description": "At most 8 players connected at once (room size; the 9th gets error room_full). Whether disconnected players stay listed is an open question, so the list length itself is not capped.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/playerInfo" },
+      "contains": {
+        "type": "object",
+        "properties": { "connected": { "const": true } },
+        "required": ["connected"]
+      },
+      "minContains": 0,
+      "maxContains": 8
+    },
+    "strokeRecord": {
+      "description": "An accepted stroke without `type`: items of state.strokes and of the Redis list room:{id}:strokes (I2).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "cid", "by", "points", "color", "width"],
+      "properties": {
+        "seq": { "$ref": "#/$defs/seq" },
+        "cid": { "$ref": "#/$defs/cid" },
+        "by": { "$ref": "#/$defs/playerId" },
+        "points": { "$ref": "#/$defs/points" },
+        "color": { "$ref": "#/$defs/color" },
+        "width": { "$ref": "#/$defs/width" }
+      }
+    },
+
+    "c2s_join": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "proto", "room", "name", "playerId"],
+      "properties": {
+        "type": { "const": "join" },
+        "proto": { "const": 1 },
+        "room": { "$ref": "#/$defs/roomId" },
+        "name": { "$ref": "#/$defs/name" },
+        "playerId": { "$ref": "#/$defs/playerId" },
+        "lastSeq": {
+          "description": "Only on reconnect: the highest seq the client has seen.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "c2s_stroke": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "cid", "points", "color", "width"],
+      "properties": {
+        "type": { "const": "stroke" },
+        "cid": { "$ref": "#/$defs/cid" },
+        "points": { "$ref": "#/$defs/points" },
+        "color": { "$ref": "#/$defs/color" },
+        "width": { "$ref": "#/$defs/width" }
+      }
+    },
+    "c2s_clear": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "cid"],
+      "properties": {
+        "type": { "const": "clear" },
+        "cid": { "$ref": "#/$defs/cid" }
+      }
+    },
+    "c2s_chat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "chat" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "c2s_pong": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "t"],
+      "properties": {
+        "type": { "const": "pong" },
+        "t": { "$ref": "#/$defs/ms" }
+      }
+    },
+
+    "s2c_state": {
+      "description": "Reply to join. strokes: the current round's strokes after lastSeq, or all of them on a fresh join.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "room", "you", "round", "word", "phase", "timeLeftMs", "paused", "players", "strokes", "seq"],
+      "properties": {
+        "type": { "const": "state" },
+        "room": { "$ref": "#/$defs/roomId" },
+        "you": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["playerId"],
+          "properties": { "playerId": { "$ref": "#/$defs/playerId" } }
+        },
+        "round": { "$ref": "#/$defs/round" },
+        "word": { "$ref": "#/$defs/word" },
+        "phase": { "enum": ["drawing", "between"] },
+        "timeLeftMs": { "$ref": "#/$defs/ms" },
+        "paused": { "type": "boolean" },
+        "players": { "$ref": "#/$defs/playerList" },
+        "strokes": {
+          "type": "array",
+          "maxItems": 2000,
+          "items": { "$ref": "#/$defs/strokeRecord" }
+        },
+        "seq": {
+          "description": "Current value of room:{id}:seq (0 before the first stroke).",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "s2c_stroke": {
+      "description": "Every accepted stroke, including back to its sender (the acknowledgement).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "cid", "by", "points", "color", "width"],
+      "properties": {
+        "type": { "const": "stroke" },
+        "seq": { "$ref": "#/$defs/seq" },
+        "cid": { "$ref": "#/$defs/cid" },
+        "by": { "$ref": "#/$defs/playerId" },
+        "points": { "$ref": "#/$defs/points" },
+        "color": { "$ref": "#/$defs/color" },
+        "width": { "$ref": "#/$defs/width" }
+      }
+    },
+    "s2c_clear": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "cid", "by"],
+      "properties": {
+        "type": { "const": "clear" },
+        "seq": { "$ref": "#/$defs/seq" },
+        "cid": { "$ref": "#/$defs/cid" },
+        "by": { "$ref": "#/$defs/playerId" }
+      }
+    },
+    "s2c_chat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "by", "name", "text", "ts"],
+      "properties": {
+        "type": { "const": "chat" },
+        "by": { "$ref": "#/$defs/playerId" },
+        "name": { "$ref": "#/$defs/name" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "ts": { "$ref": "#/$defs/ms" }
+      }
+    },
+    "s2c_players": {
+      "description": "Sent when anyone joins, leaves or scores.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "players"],
+      "properties": {
+        "type": { "const": "players" },
+        "players": { "$ref": "#/$defs/playerList" }
+      }
+    },
+    "s2c_round_start": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "round", "word", "durationMs"],
+      "properties": {
+        "type": { "const": "round_start" },
+        "round": { "$ref": "#/$defs/round" },
+        "word": { "$ref": "#/$defs/word" },
+        "durationMs": { "$ref": "#/$defs/ms" }
+      }
+    },
+    "s2c_round_end": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "round", "word", "reason", "scores"],
+      "properties": {
+        "type": { "const": "round_end" },
+        "round": { "$ref": "#/$defs/round" },
+        "word": { "$ref": "#/$defs/word" },
+        "reason": { "enum": ["guessed", "timeout"] },
+        "scores": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["playerId", "name", "score", "delta"],
+            "properties": {
+              "playerId": { "$ref": "#/$defs/playerId" },
+              "name": { "$ref": "#/$defs/name" },
+              "score": { "type": "integer", "minimum": 0 },
+              "delta": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "s2c_ai_guess": {
+      "description": "Top 3 guesses, best first; seq = last stroke the guess saw (0: no stroke yet).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "round", "seq", "guesses"],
+      "properties": {
+        "type": { "const": "ai_guess" },
+        "round": { "$ref": "#/$defs/round" },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guesses": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "confidence"],
+            "properties": {
+              "label": { "$ref": "#/$defs/word" },
+              "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "s2c_ai_status": {
+      "description": "available false: show 'AI is busy — timer paused'; the timer is paused (state.paused).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "available"],
+      "properties": {
+        "type": { "const": "ai_status" },
+        "available": { "type": "boolean" }
+      }
+    },
+    "s2c_ping": {
+      "description": "Every 2 s (D15); the client answers pong with the same t.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "t"],
+      "properties": {
+        "type": { "const": "ping" },
+        "t": { "$ref": "#/$defs/ms" }
+      }
+    },
+    "s2c_reconnect": {
+      "description": "The server is shutting down: reconnect after 0-500 ms jitter. The socket is then closed with 1012.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "reason"],
+      "properties": {
+        "type": { "const": "reconnect" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "s2c_error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "code", "message"],
+      "properties": {
+        "type": { "const": "error" },
+        "code": {
+          "enum": ["bad_message", "unsupported_protocol", "not_joined", "room_full", "too_large", "rate_limited"]
+        },
+        "message": { "type": "string", "maxLength": 200 }
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "description": "I4 metric names (docs/architecture.md §8). No labels beyond what Prometheus adds; never `room`. Every histogram uses `histogramBuckets` (seconds; 0.15 so G4's p99 < 150 ms is a bucket boundary).",
+  "histogramBuckets": [0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2.5],
+  "metrics": [
+    { "name": "drawguess_ws_connections", "type": "gauge", "service": "game-server", "help": "Open WebSocket connections on this pod" },
+    { "name": "drawguess_rooms_active", "type": "gauge", "service": "game-server", "help": "Active rooms" },
+    { "name": "drawguess_stroke_fanout_seconds", "type": "histogram", "service": "game-server", "help": "Stroke received to forwarded to the room's clients" },
+    { "name": "drawguess_reconnects_total", "type": "counter", "service": "game-server", "help": "Joins with lastSeq (reconnects)" },
+    { "name": "drawguess_rounds_interrupted_total", "type": "counter", "service": "game-server", "help": "Rounds that did not finish normally; proves 0 dropped games" },
+    { "name": "drawguess_ai_circuit_open", "type": "gauge", "service": "game-server", "help": "1 while the AI circuit is open: ai:last_ok missing or at least 5000 ms old" },
+    { "name": "drawguess_ai_inference_seconds", "type": "histogram", "service": "ai-inference", "help": "Rasterize + model run per snapshot" },
+    { "name": "drawguess_ai_snapshots_processed_total", "type": "counter", "service": "ai-inference", "help": "Snapshots processed (XACKed)" },
+    { "name": "drawguess_ai_queue_pending", "type": "gauge", "service": "ai-inference", "help": "Entries pending in ai:snapshots for the ai-workers group" }
+  ]
+}
