@@ -16,7 +16,7 @@ Production note: in a real deployment Redis and PostgreSQL would be managed clou
 ## 2. Request flow
 
 1. Browser loads static files from `frontend` through the Ingress.
-2. Browser opens `wss://<host>/ws?room=<id>&name=<nick>` → Ingress → any `game-server` pod.
+2. Browser opens `wss://<host>/ws` → Ingress → any `game-server` pod, and sends `join` (room, name, playerId, `lastSeq` on reconnect).
 3. A stroke from a player is appended to Redis (`room:{id}:strokes`) and published on channel `room:{id}`. Every game-server pod subscribed to that channel forwards it to its own connected players in that room.
 4. Every snapshot interval (default 1000 ms, configurable `SNAPSHOT_INTERVAL_MS`) the pod that owns the room's timer tries `SET ai:pending:{room} 1 NX EX 5`. Only if it succeeds does it `XADD ai:snapshots` with `{room, round, seq}`. This guarantees **at most one pending AI request per room**.
 5. An `ai-inference` worker reads from consumer group `ai-workers`, loads the room's strokes from Redis, rasterizes them to 28×28, runs the ONNX model, then publishes `{"type":"ai_guess",...}` on `room:{id}`, `XACK`s the entry and deletes `ai:pending:{room}`.
@@ -26,29 +26,38 @@ Production note: in a real deployment Redis and PostgreSQL would be managed clou
 ### Room ownership (timer)
 Exactly one pod drives each room's timer and snapshot loop. Ownership is a Redis lease: `SET room:{id}:owner <pod> NX PX 3000`, renewed every second. If the owner pod dies, another pod with players in that room acquires the lease within ~3 s. This is what makes game-server pods safely killable.
 
+### Game rules (decided 2026-11-30, `docs/phase-0.5-design.md` §9)
+Rooms of up to 8 players draw the shown word together for 60 s; the AI guesses. If its top guess matches, every connected player scores `10 + seconds left`; on timeout nobody scores. 5 s break, then the next round.
+
 ## 3. WebSocket protocol (JSON messages)
+
+Summary only: the full contract (all fields, limits, error and close codes, client reconnect rules) is `docs/phase-0.5-design.md` §2, and `contracts/ws-protocol.schema.json` once P0.5-1 lands.
 
 Client → server
 
 | type | fields | notes |
 |---|---|---|
-| `join` | `room`, `name`, `lastSeq?` | `lastSeq` present on reconnect → server replays strokes after it |
-| `stroke` | `points: [[x,y],...]`, `color`, `width` | coordinates normalized 0–1 |
-| `clear` | — | clears canvas for everyone |
+| `join` | `proto`, `room`, `name`, `playerId`, `lastSeq?` | `lastSeq` present on reconnect → server replays strokes after it |
+| `stroke` | `cid`, `points: [[x,y],...]`, `color`, `width` | coordinates normalized 0–1; `cid` deduplicates resends (D5) |
+| `clear` | `cid` | clears canvas for everyone |
 | `chat` | `text` | |
+| `pong` | `t` | reply to `ping` |
 
 Server → client
 
 | type | fields |
 |---|---|
-| `state` | `round`, `wordHint`, `timeLeft`, `paused`, `players`, `strokes[]`, `seq` |
-| `stroke` | `seq`, `points`, `color`, `width`, `by` |
-| `ai_guess` | `guesses: [{label, confidence}]` (top 3) |
+| `state` | `room`, `you`, `round`, `word`, `phase`, `timeLeftMs`, `paused`, `players`, `strokes[]`, `seq` |
+| `stroke` / `clear` | `seq`, `cid`, `by`, (`points`, `color`, `width`); echoed to the sender as its acknowledgement |
+| `chat` / `players` | chat line; player list with scores |
+| `ai_guess` | `round`, `seq`, `guesses: [{label, confidence}]` (top 3) |
 | `ai_status` | `available: bool` — drives the "AI busy, timer paused" banner |
-| `round_start` / `round_end` | `round`, `word` (only at end), `scores` |
+| `round_start` / `round_end` | `round`, `word`, `durationMs` / `reason`, `scores` |
+| `ping` | `t`, every 2 s; clients treat 5 s of silence as a dead connection (D15) |
 | `reconnect` | `reason` — sent before graceful shutdown |
+| `error` | `code`, `message` |
 
-Every stroke gets a monotonically increasing `seq` per room (`INCR room:{id}:seq`). Clients store the last seq they saw.
+Every stroke gets a monotonically increasing `seq` per room (`INCR room:{id}:seq`), never reset between rounds. Clients store the last seq they saw.
 
 ## 4. Redis key layout
 
@@ -58,11 +67,13 @@ Every stroke gets a monotonically increasing `seq` per room (`INCR room:{id}:seq
 | `room:{id}:strokes` | list | stroke JSON objects for the current round |
 | `room:{id}:seq` | string (counter) | last stroke seq |
 | `room:{id}:players` | hash | playerId → name, score |
+| `room:{id}:cids` | set | client stroke ids seen this round (dedup, D5) |
+| `rooms:active` | sorted set | room id → last activity ms; source of `GET /internal/rooms` for KEDA (ADR-008) |
 | `room:{id}:owner` | string (lease) | pod that drives the timer |
 | `room:{id}` | Pub/Sub channel | fan-out of strokes, guesses, round events |
 | `ai:snapshots` | stream | AI work queue, consumer group `ai-workers` |
 | `ai:pending:{id}` | string, TTL 5 s | coalescing flag, one pending request per room |
-| `ai:last_ok` | string, TTL | heartbeat refreshed by workers; used by the AI circuit breaker |
+| `ai:last_ok` | string, TTL 10 s | epoch ms, refreshed by every worker each second even when idle; AI available while < 5 s old |
 | `ai:dead` | stream | dead-letter: snapshots that failed 2 deliveries, kept for inspection |
 
 All room keys get a TTL (e.g. 2 h) refreshed on activity so abandoned rooms disappear.

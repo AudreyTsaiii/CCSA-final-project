@@ -22,6 +22,7 @@ When a trade-off appears between "more game features" and "better operability / 
 | `docs/runbook.md` | Operational procedures; keep it updated as features land |
 | `docs/host-environment.md` | Risks R1–R6 of running on a shared host, and which task mitigates each |
 | `docs/team-plan.md` | Lanes A/B/C, directory ownership, contracts and fakes for parallel work, team rules |
+| `docs/phase-0.5-design.md` | The interfaces between lanes (I1 WebSocket protocol, I2 Redis/stream/Pub/Sub, I3 model, I4 service runtime, I5 room count) and the agreed game rules |
 
 ## 3. Fixed technology choices
 

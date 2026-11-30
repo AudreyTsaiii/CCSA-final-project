@@ -67,10 +67,10 @@ Cross-cutting items are tagged inside the tasks that own them:
 
 ## Phase 0.5 — Contracts and fakes (all three, first 1–2 days)
 
-After this phase nobody waits for another lane: every lane develops against the contracts and the fakes, then swaps in the real component. Tools under `tools/` follow the same lint/test convention as services; P0.5-2 adds `tools/*` to `scripts/projects.sh` discovery.
+Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1–I5 between the lanes. After this phase nobody waits for another lane: every lane develops against the contracts and the fakes, then swaps in the real component. Tools under `tools/` follow the same lint/test convention as services; P0.5-2 adds `tools/*` to `scripts/projects.sh` discovery.
 
 - [ ] **P0.5-1 Contracts** (`contracts/`) · Owner: A (leads), with B and C
-  - Machine-checkable versions of `architecture.md` §3–§4 and §8:
+  - Machine-checkable versions of `docs/phase-0.5-design.md` §2–§6 (I1–I5):
     - `ws-protocol.schema.json`: every client→server and server→client message, including the stroke `cid` (D5);
     - `ai-stream.schema.json`: the `ai:snapshots` entry `{room, round, seq}` and the `ai_guess` payload;
     - `model.md`: the ONNX input/output contract (input name, shape `[1,1,28,28]` float32, normalization, output = 50 scores in `categories.txt` order);
@@ -94,6 +94,14 @@ After this phase nobody waits for another lane: every lane develops against the 
   - Script that writes a random-weight `model.onnx` satisfying `contracts/model.md`.
   - Used by: the AI worker (P1-3) until training (P1-1) produces the real model. The real model must pass the same contract test.
   - Acceptance: ONNX Runtime loads it and returns 50 scores for a 28×28 input.
+
+- [ ] **P0.5-5 Local dev dependencies** (`make dev-deps`) · Owner: C · Needs: —
+  - Redis 8 on `127.0.0.1:16379` and PostgreSQL 18 on `127.0.0.1:15432` (R3), the same images as the chart; `make dev-env` prints the matching `REDIS_URL` / `PG*` exports; `make dev-deps-down` removes them with their data.
+  - Acceptance: after `make dev-deps`, Redis answers `PING` and PostgreSQL accepts the printed credentials on those ports; the host's own 6379/5432 are untouched; `make dev-deps-down` removes only these containers and volumes.
+
+- [ ] **P0.5-6 Stub: I5 room count** · Owner: C · Needs: P0-5
+  - `GET /internal/rooms` → `{"activeRooms": n}` (connections / 4 with `FAKE_METRICS`); `POST /fake?rooms=N` overrides it and the `drawguess_rooms_active` gauge, so KEDA's rooms trigger (P2-6b) can be tested before the real game-server.
+  - Acceptance: unit tests cover both; through the chart, `GET http://drawguess-game-server/internal/rooms` answers inside the cluster; the Ingress does not route `/internal` to the game-server.
 
 - Cancelled: per-user cluster names/ports. Everyone develops on their own machine, so there is no shared Docker daemon (`docs/team-plan.md`).
 

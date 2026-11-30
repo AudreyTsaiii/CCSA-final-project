@@ -12,7 +12,7 @@ Why this split: A is the critical path (P1-2, P2-3) and does nothing else. B's t
 
 ## Working in parallel
 
-Nobody waits for another lane. Phase 0.5 produces the contracts and a fake for every cross-lane dependency; each lane develops against them and swaps in the real component later.
+Nobody waits for another lane. Phase 0.5 produces the contracts (designed in `docs/phase-0.5-design.md`) and a fake for every cross-lane dependency; each lane develops against them and swaps in the real component later.
 
 | Instead of waiting for… | develop against | owner of the fake |
 |---|---|---|
