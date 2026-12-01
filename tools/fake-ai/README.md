@@ -6,7 +6,7 @@ For each entry it reads from `ai:snapshots` (consumer group `ai-workers`):
 
 1. Reads only the contract's fields (`room`, `round`, `seq`, `enqueuedAt`; unknown extra fields are ignored, as a lenient receiver should) and checks them against `snapshotEntry`; an invalid entry is logged and `XACK`ed (never crashes).
 2. Reads `round` and `word` from `room:{id}:state`. If `round` is not the entry's round (or the room has no state) the entry is stale: `XACK`, no guess (design §3 step 2). `ai:pending:{id}` is not deleted for a stale entry (§3 says only `XACK`); it expires by itself within 5 s.
-3. Builds `ai_guess`: the top 3, best first; with probability `P_CORRECT` the top guess is the secret word, otherwise none of the three is. Wrong labels come from a built-in list of QuickDraw names (`src/labels.js`) until `services/ai-inference/categories.txt` exists.
+3. Builds `ai_guess`: the top 3, best first; with probability `P_CORRECT` the top guess is the secret word, otherwise none of the three is. Wrong labels come from the game's word list `services/ai-inference/categories.txt` (read by `src/labels.js`; the fake runs from the repository checkout).
 4. Validates the envelope `{"origin":"ai-inference/<POD_NAME>","msg":{…}}` against `aiGuessEnvelope`, `PUBLISH`es it on `room:{id}`, `XACK`s, then `DEL ai:pending:{id}`.
 
 Independently, every second it refreshes `SET ai:last_ok <epoch ms> EX 10`, also when idle.

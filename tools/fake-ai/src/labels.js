@@ -1,6 +1,8 @@
-// Wrong-guess labels until services/ai-inference/categories.txt exists (lane B, I3).
-// QuickDraw category names, so the fake's guesses look like the real worker's.
-export const LABELS = [
-  'airplane', 'apple', 'banana', 'bicycle', 'bird', 'book', 'car', 'cat', 'clock', 'cloud',
-  'cup', 'dog', 'fish', 'flower', 'house', 'key', 'lion', 'moon', 'star', 'tree',
-];
+// Wrong-guess labels: the game's word list = the model's categories (I3,
+// services/ai-inference/categories.txt), so the fake's guesses look like the real worker's.
+import { readFileSync } from 'node:fs';
+
+export const LABELS = readFileSync(new URL('../../../services/ai-inference/categories.txt', import.meta.url), 'utf8')
+  .split('\n')
+  .map((w) => w.trim())
+  .filter(Boolean);

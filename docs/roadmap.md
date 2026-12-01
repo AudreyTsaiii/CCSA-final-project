@@ -123,7 +123,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Download QuickDraw simplified data for the categories in `categories.txt` (~50), train a small CNN on 28×28 rasters, export `model.onnx`.
   - Acceptance: top-1 validation accuracy ≥ 80 %; ONNX file < 5 MB; passes the `contracts/model.md` test; a script prints predictions for 5 sample drawings. The model file is published as a release asset or stored via Git LFS — not as a plain git blob.
 
-- [ ] **P1-2 Game server core** · Owner: A · Needs: P0.5-1, P0.5-3
+- [x] **P1-2 Game server core** · Owner: A · Needs: P0.5-1, P0.5-3
   - WebSocket server implementing the protocol in `architecture.md` §3; rooms, strokes with `seq`, round timer, scoring; Redis keys per §4.
   - R3: default local config uses Redis `16379` / PostgreSQL `15432` (never 6379/5432); test helpers use a unique key prefix and refuse to run against a non-empty Redis/database they did not create.
   - Demo pitfall (D10): cap strokes per round and points per stroke (reject beyond the cap), so no snapshot can grow without bound and crash the AI.
@@ -131,6 +131,9 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Demo pitfall (D14): rate-limit **per connection** (strokes and chat per second, oversized messages) in the server; Traefik cannot tell players apart on k3d.
   - Demo pitfall (D15): send an application-level heartbeat (e.g. `{"type":"ping"}` every 2 s, part of the contract) so clients can detect a dead path; a dead node does not always close the socket.
   - Acceptance: unit tests for room logic and protocol validation; contract tests pass; two `wscat` clients in one room see each other's strokes.
+  - Done (details in `services/game-server/README.md`): Node 24 + TypeScript run directly (type stripping, `tsc --noEmit` in lint), `ws`, `ioredis`, `pg`, `prom-client`. Built on Redis Pub/Sub and a per-room lease from the start; stroke/clear (cid dedupe, 2000 cap, `seq`, list append, publish) and round transitions are single Lua scripts (compare-and-set), so P2-3 is mostly verification. Scores also go to PostgreSQL (`round_scores`, asynchronous). Minimal SIGTERM (reconnect + 1012); the rest is P2-4. Provisional answers to the P0.5-1 open questions are listed in the README.
+  - Verified against local Redis 8.10.3 + PostgreSQL 18.7: 36 tests (11 unit/contract tests also run in CI; 25 integration tests need `REDIS_URL`); after every test, every frame a test client received is checked against `contracts/` and 16 KB, and what the server writes to Redis against `ai-stream.schema.json`. Two clients see each other's strokes (also via the real entry point `node src/main.ts`); with the fake AI (`P_CORRECT=1`) the guess ends the round and both players score 10 + seconds left; the image runs as uid 1000 with a read-only root filesystem.
+  - Human notes: CI has no Redis, so CI runs only the unit and contract tests; run the integration tests locally (`REQUIRE_REDIS=1 npm test`). The image carries copies of `contracts/*.json` and `categories.txt` (build context is the service folder); `npm run lint` fails when they drift.
 
 - [ ] **P1-3 AI worker** · Owner: B · Needs: P0.5-1, P0.5-4
   - Consumer group on `ai:snapshots`, rasterize strokes, ONNX inference, publish `ai_guess`, `XACK`, clear `ai:pending:{room}`, refresh `ai:last_ok`.
