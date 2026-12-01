@@ -86,10 +86,16 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
   - Used by: the frontend (P1-4) and k6 (P3-3) until the real game-server is ready.
   - Acceptance: two `wscat` clients in one room see each other's strokes; every message it sends validates against `ws-protocol.schema.json` in its unit tests.
 
-- [ ] **P0.5-3 Fake AI worker** (`tools/fake-ai/`) · Owner: A · Needs: P0.5-1
+- [x] **P0.5-3 Fake AI worker** (`tools/fake-ai/`) · Owner: A · Needs: P0.5-1
   - Reads `ai:snapshots` in group `ai-workers`, publishes a random `ai_guess` (the secret word with probability `P_CORRECT`), `XACK`s, clears `ai:pending:{room}`, refreshes `ai:last_ok`. Modes via env: `ok`, `slow` (delay), `down` (stops refreshing `ai:last_ok`).
   - Used by: game-server development (P1-2, P2-5a) until the real worker is ready.
   - Acceptance: an enqueued snapshot produces a valid `ai_guess` within 1 s; in `down` mode `ai:last_ok` expires.
+  - Done (details in `tools/fake-ai/README.md`): Node 24 + ioredis; `startFakeAi()` for in-process use (`setMode` at runtime) and a CLI (`MODE`, `P_CORRECT`, `AI_DELAY_MS`, `POD_NAME`, `KEY_PREFIX`). `down` stops the heartbeat and reading, like a dead worker; entries read just as it goes down stay pending and are answered after recovery. Every published envelope is validated against `contracts/`.
+  - Verified against local Redis 8.10.3 (`make dev-deps`), 28 tests × 4 runs: enqueue → valid `ai_guess` in 3.0–3.6 ms; in `down` mode `ai:last_ok` was gone 10.0 s after switching, nothing was published while down, and the waiting snapshot was answered after recovery. Also verified: the group is recreated after Redis loses it; killing the reader connection while it is blocked (`CLIENT KILL`) does not stop it answering, and an entry whose reply was lost is re-read, after a reconnect and after a timed-out read without a disconnect (mutation checks confirmed both tests fail without the re-read); SIGTERM with Redis stopped exits 0 within 20 ms.
+  - Human notes:
+    - CI has no Redis, so CI runs only the unit tests; the integration tests (`REQUIRE_REDIS=1 npm test` with `REDIS_URL`) must be run locally. A Redis service in CI would also help P1-2 / P1-3 (lane C's call).
+    - Run `make dev-deps` again after WSL restarts: the dev containers do not come back on their own.
+    - `make test` failed once on the development laptop (WSL) right after the Redis stop/start check and was not reproduced in 18 later runs; the failing project was not captured. If it happens again, keep the full output.
 
 - [ ] **P0.5-4 Dummy ONNX model** · Owner: B · Needs: P0.5-1
   - Script that writes a random-weight `model.onnx` satisfying `contracts/model.md`.

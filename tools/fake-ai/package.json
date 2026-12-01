@@ -1,0 +1,22 @@
+{
+  "name": "drawguess-fake-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fake AI worker (P0.5-3): speaks the I2 contract (ai:snapshots, ai_guess, ai:last_ok) with modes ok / slow / down, for game-server development.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "drawguess-fake-ai": "src/main.js"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "lint": "node --check src/main.js && node --check src/fake-ai.js && node --check src/guess.js && node --check src/contract.js && node --check src/labels.js && node --check test/unit.test.js && node --check test/redis.test.js",
+    "test": "node --test --test-timeout=60000"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "ioredis": "6.0.0"
+  }
+}
