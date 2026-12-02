@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://drawguess.local/contracts/ws-protocol.schema.json",
-  "title": "I1 WebSocket protocol (docs/phase-0.5-design.md §2), proto 1",
+  "title": "I1 WebSocket protocol (docs/phase-0.5-design.md §2), proto 2 (team mode)",
   "description": "Strict: every object lists all its fields (additionalProperties false). This is what a sender may send; receivers stay lenient by dispatching on `type` and dropping unknown fields (see contracts/README.md). Look up a message as #/$defs/<dir>_<type>, dir = c2s | s2c.",
   "oneOf": [
     { "$ref": "#/$defs/clientMessage" },
@@ -27,6 +27,8 @@
         { "$ref": "#/$defs/s2c_round_start" },
         { "$ref": "#/$defs/s2c_round_end" },
         { "$ref": "#/$defs/s2c_ai_guess" },
+        { "$ref": "#/$defs/s2c_ai_progress" },
+        { "$ref": "#/$defs/s2c_match_end" },
         { "$ref": "#/$defs/s2c_ai_status" },
         { "$ref": "#/$defs/s2c_ping" },
         { "$ref": "#/$defs/s2c_reconnect" },
@@ -77,19 +79,45 @@
       "minimum": 1,
       "maximum": 20
     },
+    "team": {
+      "description": "Team id. Each team draws on its own canvas; names and colours are the client's choice.",
+      "enum": ["a", "b"]
+    },
+    "teamScores": {
+      "description": "Rounds each team has won in the current match (1 point per round).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["a", "b"],
+      "properties": {
+        "a": { "type": "integer", "minimum": 0 },
+        "b": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "matchRound": {
+      "description": "Round number inside the current match, 1..matchRounds. (round is the room-wide counter that never resets.)",
+      "type": "integer",
+      "minimum": 1
+    },
+    "matchRounds": {
+      "description": "Rounds per match (5).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
     "playerInfo": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["playerId", "name", "score", "connected"],
+      "required": ["playerId", "name", "team", "score", "connected"],
       "properties": {
         "playerId": { "$ref": "#/$defs/playerId" },
         "name": { "$ref": "#/$defs/name" },
+        "team": { "$ref": "#/$defs/team" },
         "score": { "type": "integer", "minimum": 0 },
         "connected": { "type": "boolean" }
       }
     },
     "playerList": {
-      "description": "At most 8 players connected at once (room size; the 9th gets error room_full). Whether disconnected players stay listed is an open question, so the list length itself is not capped.",
+      "description": "At most 8 players connected at once (room size; the 9th gets error room_full), at most 4 per team. Whether disconnected players stay listed is an open question, so the list length itself is not capped.",
       "type": "array",
       "items": { "$ref": "#/$defs/playerInfo" },
       "contains": {
@@ -98,15 +126,36 @@
         "required": ["connected"]
       },
       "minContains": 0,
-      "maxContains": 8
+      "maxContains": 8,
+      "allOf": [
+        {
+          "contains": {
+            "type": "object",
+            "properties": { "connected": { "const": true }, "team": { "const": "a" } },
+            "required": ["connected", "team"]
+          },
+          "minContains": 0,
+          "maxContains": 4
+        },
+        {
+          "contains": {
+            "type": "object",
+            "properties": { "connected": { "const": true }, "team": { "const": "b" } },
+            "required": ["connected", "team"]
+          },
+          "minContains": 0,
+          "maxContains": 4
+        }
+      ]
     },
     "strokeRecord": {
-      "description": "An accepted stroke without `type`: items of state.strokes and of the Redis list room:{id}:strokes (I2).",
+      "description": "An accepted stroke without `type`: items of state.strokes and of the Redis list room:{id}:strokes:{team} (I2). team = the canvas it is on (always the drawer's team).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["seq", "cid", "by", "points", "color", "width"],
+      "required": ["seq", "team", "cid", "by", "points", "color", "width"],
       "properties": {
         "seq": { "$ref": "#/$defs/seq" },
+        "team": { "$ref": "#/$defs/team" },
         "cid": { "$ref": "#/$defs/cid" },
         "by": { "$ref": "#/$defs/playerId" },
         "points": { "$ref": "#/$defs/points" },
@@ -121,7 +170,7 @@
       "required": ["type", "proto", "room", "name", "playerId"],
       "properties": {
         "type": { "const": "join" },
-        "proto": { "const": 1 },
+        "proto": { "const": 2 },
         "room": { "$ref": "#/$defs/roomId" },
         "name": { "$ref": "#/$defs/name" },
         "playerId": { "$ref": "#/$defs/playerId" },
@@ -173,25 +222,31 @@
     },
 
     "s2c_state": {
-      "description": "Reply to join. strokes: the current round's strokes after lastSeq, or all of them on a fresh join.",
+      "description": "Reply to join. strokes: the current round's strokes of the player's own team's canvas only (the other canvas is hidden) after lastSeq, or all of them on a fresh join.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "room", "you", "round", "word", "phase", "timeLeftMs", "paused", "players", "strokes", "seq"],
+      "required": ["type", "room", "you", "round", "matchRound", "matchRounds", "word", "phase", "timeLeftMs", "paused", "players", "teamScores", "strokes", "seq"],
       "properties": {
         "type": { "const": "state" },
         "room": { "$ref": "#/$defs/roomId" },
         "you": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["playerId"],
-          "properties": { "playerId": { "$ref": "#/$defs/playerId" } }
+          "required": ["playerId", "team"],
+          "properties": {
+            "playerId": { "$ref": "#/$defs/playerId" },
+            "team": { "$ref": "#/$defs/team" }
+          }
         },
         "round": { "$ref": "#/$defs/round" },
+        "matchRound": { "$ref": "#/$defs/matchRound" },
+        "matchRounds": { "$ref": "#/$defs/matchRounds" },
         "word": { "$ref": "#/$defs/word" },
         "phase": { "enum": ["drawing", "between"] },
         "timeLeftMs": { "$ref": "#/$defs/ms" },
         "paused": { "type": "boolean" },
         "players": { "$ref": "#/$defs/playerList" },
+        "teamScores": { "$ref": "#/$defs/teamScores" },
         "strokes": {
           "type": "array",
           "maxItems": 2000,
@@ -205,13 +260,14 @@
       }
     },
     "s2c_stroke": {
-      "description": "Every accepted stroke, including back to its sender (the acknowledgement).",
+      "description": "Every accepted stroke, to the players of its team only, including back to its sender (the acknowledgement). team = the canvas it is on.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "seq", "cid", "by", "points", "color", "width"],
+      "required": ["type", "seq", "team", "cid", "by", "points", "color", "width"],
       "properties": {
         "type": { "const": "stroke" },
         "seq": { "$ref": "#/$defs/seq" },
+        "team": { "$ref": "#/$defs/team" },
         "cid": { "$ref": "#/$defs/cid" },
         "by": { "$ref": "#/$defs/playerId" },
         "points": { "$ref": "#/$defs/points" },
@@ -220,12 +276,14 @@
       }
     },
     "s2c_clear": {
+      "description": "Clears one canvas, the sender's team's; sent to that team only.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "seq", "cid", "by"],
+      "required": ["type", "seq", "team", "cid", "by"],
       "properties": {
         "type": { "const": "clear" },
         "seq": { "$ref": "#/$defs/seq" },
+        "team": { "$ref": "#/$defs/team" },
         "cid": { "$ref": "#/$defs/cid" },
         "by": { "$ref": "#/$defs/playerId" }
       }
@@ -255,23 +313,29 @@
     "s2c_round_start": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "round", "word", "durationMs"],
+      "description": "durationMs is 30000. matchRound 1 starts a new match: teamScores are back to 0.",
+      "required": ["type", "round", "matchRound", "matchRounds", "word", "durationMs"],
       "properties": {
         "type": { "const": "round_start" },
         "round": { "$ref": "#/$defs/round" },
+        "matchRound": { "$ref": "#/$defs/matchRound" },
+        "matchRounds": { "$ref": "#/$defs/matchRounds" },
         "word": { "$ref": "#/$defs/word" },
         "durationMs": { "$ref": "#/$defs/ms" }
       }
     },
     "s2c_round_end": {
+      "description": "winner: the team whose canvas the AI guessed first (null on timeout: nobody scores). It gets 1 point in teamScores, and each of its players connected at that moment gets 1 in score (delta 1).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "round", "word", "reason", "scores"],
+      "required": ["type", "round", "word", "reason", "winner", "teamScores", "scores"],
       "properties": {
         "type": { "const": "round_end" },
         "round": { "$ref": "#/$defs/round" },
         "word": { "$ref": "#/$defs/word" },
         "reason": { "enum": ["guessed", "timeout"] },
+        "winner": { "anyOf": [{ "$ref": "#/$defs/team" }, { "type": "null" }] },
+        "teamScores": { "$ref": "#/$defs/teamScores" },
         "scores": {
           "type": "array",
           "items": {
@@ -286,16 +350,20 @@
             }
           }
         }
-      }
+      },
+      "if": { "type": "object", "properties": { "reason": { "const": "guessed" } }, "required": ["reason"] },
+      "then": { "type": "object", "properties": { "winner": { "$ref": "#/$defs/team" } } },
+      "else": { "type": "object", "properties": { "winner": { "type": "null" } } }
     },
     "s2c_ai_guess": {
-      "description": "Top 3 guesses, best first; seq = last stroke the guess saw (0: no stroke yet).",
+      "description": "Top 3 guesses for one team's canvas, best first; seq = last stroke the guess saw (0: no stroke yet); target = the model's confidence for the round's word. Sent to that team only; the other team gets ai_progress.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "round", "seq", "guesses"],
+      "required": ["type", "round", "team", "seq", "guesses", "target"],
       "properties": {
         "type": { "const": "ai_guess" },
         "round": { "$ref": "#/$defs/round" },
+        "team": { "$ref": "#/$defs/team" },
         "seq": {
           "type": "integer",
           "minimum": 0
@@ -310,10 +378,34 @@
             "required": ["label", "confidence"],
             "properties": {
               "label": { "$ref": "#/$defs/word" },
-              "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+              "confidence": { "$ref": "#/$defs/confidence" }
             }
           }
-        }
+        },
+        "target": { "$ref": "#/$defs/confidence" }
+      }
+    },
+    "s2c_ai_progress": {
+      "description": "The other team's progress: the AI's confidence for the round's word on canvas `team` (its ai_guess target), without labels or strokes. Sent to the players not in `team`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "round", "team", "confidence"],
+      "properties": {
+        "type": { "const": "ai_progress" },
+        "round": { "$ref": "#/$defs/round" },
+        "team": { "$ref": "#/$defs/team" },
+        "confidence": { "$ref": "#/$defs/confidence" }
+      }
+    },
+    "s2c_match_end": {
+      "description": "After the last round of a match (right after its round_end). winner: the team with more points; null on a tie (no extra round).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "winner", "teamScores"],
+      "properties": {
+        "type": { "const": "match_end" },
+        "winner": { "anyOf": [{ "$ref": "#/$defs/team" }, { "type": "null" }] },
+        "teamScores": { "$ref": "#/$defs/teamScores" }
       }
     },
     "s2c_ai_status": {

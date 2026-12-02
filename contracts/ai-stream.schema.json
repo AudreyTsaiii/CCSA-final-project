@@ -8,13 +8,15 @@
     "roomId": { "$ref": "ws-protocol.schema.json#/$defs/roomId" },
 
     "snapshotEntry": {
-      "description": "XADD ai:snapshots MAXLEN ~ 10000 * room <id> round <n> seq <n> enqueuedAt <ms>. Written by A only after SET ai:pending:{id} 1 NX EX 5 succeeds; read by B (group ai-workers).",
+      "description": "XADD ai:snapshots MAXLEN ~ 10000 * room <id> team <a|b> round <n> word <word> seq <n> enqueuedAt <ms>: one canvas; word lets the worker compute ai_guess.target. Written by A only after SET ai:pending:{id}:{team} 1 NX EX 5 succeeds; read by B (group ai-workers).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["room", "round", "seq", "enqueuedAt"],
+      "required": ["room", "team", "round", "word", "seq", "enqueuedAt"],
       "properties": {
         "room": { "$ref": "#/$defs/roomId" },
+        "team": { "$ref": "ws-protocol.schema.json#/$defs/team" },
         "round": { "$ref": "#/$defs/decimal" },
+        "word": { "$ref": "ws-protocol.schema.json#/$defs/word" },
         "seq": { "$ref": "#/$defs/decimal" },
         "enqueuedAt": { "$ref": "#/$defs/decimal" }
       }
@@ -23,17 +25,19 @@
       "description": "XADD ai:dead: the snapshot entry's fields plus why it was dead-lettered (D10, P2-5b). For humans.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["room", "round", "seq", "enqueuedAt", "reason"],
+      "required": ["room", "team", "round", "word", "seq", "enqueuedAt", "reason"],
       "properties": {
         "room": { "$ref": "#/$defs/roomId" },
+        "team": { "$ref": "ws-protocol.schema.json#/$defs/team" },
         "round": { "$ref": "#/$defs/decimal" },
+        "word": { "$ref": "ws-protocol.schema.json#/$defs/word" },
         "seq": { "$ref": "#/$defs/decimal" },
         "enqueuedAt": { "$ref": "#/$defs/decimal" },
         "reason": { "type": "string", "minLength": 1, "maxLength": 200 }
       }
     },
     "strokeListItem": {
-      "description": "One item of the list room:{id}:strokes (JSON text in Redis, parsed here). Written by A, read by A and B.",
+      "description": "One item of the list room:{id}:strokes:{team}, one list per canvas (JSON text in Redis, parsed here). Written by A, read by A and B.",
       "$ref": "ws-protocol.schema.json#/$defs/strokeRecord"
     },
     "lastOkValue": {
@@ -41,7 +45,7 @@
       "$ref": "#/$defs/decimal"
     },
     "pendingValue": {
-      "description": "ai:pending:{id}: A sets it with SET ai:pending:{id} 1 NX EX 5 before XADD; B deletes it (DEL) after XACK, also after dead-lettering an entry.",
+      "description": "ai:pending:{id}:{team}, one per canvas: A sets it with SET ai:pending:{id}:{team} 1 NX EX 5 before XADD; B deletes it (DEL) after XACK, also after dead-lettering an entry.",
       "const": "1"
     },
     "stateRound": {
@@ -49,7 +53,7 @@
       "$ref": "#/$defs/decimal"
     },
     "pubsubEnvelope": {
-      "description": "Every message on channel room:{id}. msg is an I1 server message, forwarded unchanged by each game-server pod to its own clients in the room. origin = <component>/<pod>. Workers publish only ai_guess, and only workers publish ai_guess (both enforced here).",
+      "description": "Every message on channel room:{id}. msg is an I1 server message, forwarded by each game-server pod to its own clients in the room: stroke, clear and ai_guess only to the players of msg.team; for an ai_guess the pod also sends ai_progress (its target) to the other team. origin = <component>/<pod>. Workers publish only ai_guess, and only workers publish ai_guess (both enforced here).",
       "type": "object",
       "additionalProperties": false,
       "required": ["origin", "msg"],
