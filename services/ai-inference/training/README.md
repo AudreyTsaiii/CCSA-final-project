@@ -1,5 +1,7 @@
 # training (offline, not deployed)
 
+Latest results, data split and training log: [`RESULTS.md`](RESULTS.md).
+
 Download QuickDraw simplified drawings for the categories in `../categories.txt`, train a small CNN on 28×28 rasters, export `model.onnx` (< 5 MB, top-1 ≥ 80 %). Use the **same rasterization code** as the inference worker. Task: P1-1.
 
 The model must satisfy `contracts/model.md` (I3).
@@ -20,7 +22,7 @@ uv run python predict.py data/runs/<time>/model.onnx   # top-3 for 5 test drawin
 uv run --group train pytest                        # also runs the PyTorch tests (CI skips them)
 ```
 
-`train.py` keeps the whole dataset on the GPU, augments there (rotation ±15°, zoom ±10 %, shift ±10 %), halves the learning rate after 2 stalled epochs, stops after 5, exports the best weights to ONNX (opset 17, `categories` metadata), runs `check_model`, and measures top-1/top-3 with ONNX Runtime on one thread. `report.json` holds per-class accuracy and the history. PyTorch comes from the CUDA 12.6 index (`pyproject.toml`); the `train` group adds ~6 GB to `.venv`.
+`train.py` keeps the whole dataset on the GPU, augments there (rotation ±15°, zoom ±10 %, shift ±10 %), halves the learning rate after 2 stalled epochs, stops after 5, exports the best weights to ONNX (opset 17, `categories` metadata), runs `check_model`, and measures top-1/top-3 with ONNX Runtime on one thread. `report.json` holds per-class accuracy and the history, `train.log` what it printed. PyTorch comes from the CUDA 12.6 index (`pyproject.toml`); the `train` group adds ~6 GB to `.venv`.
 
 `*.onnx` is git-ignored: publish real models as a GitHub release asset.
 

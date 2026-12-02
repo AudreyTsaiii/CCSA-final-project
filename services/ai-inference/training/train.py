@@ -6,8 +6,8 @@ improvement and keep the best weights. The whole dataset (~470 MB uint8) sits on
 augmentation runs there, so an epoch takes seconds.
 
 Output (data/runs/<timestamp>/): model.onnx, report.json (accuracies, per-class accuracy,
-history), best.pt. The exported ONNX model is evaluated on the test split with ONNX Runtime and
-must pass contracts/model.md (model_contract.check_model).
+history), train.log (what it printed), best.pt. The exported ONNX model is evaluated on the
+test split with ONNX Runtime and must pass contracts/model.md (model_contract.check_model).
 
 Usage: uv run --group train python train.py [--epochs 30] [--batch 512]
 """
@@ -119,11 +119,17 @@ def main() -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out = args.out or DATA_DIR.parent / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
+    logfile = (out / "train.log").open("a", encoding="utf-8")
+
+    def log(msg: str) -> None:  # stdout and <out>/train.log
+        print(msg, flush=True)
+        logfile.write(msg + "\n")
+        logfile.flush()
 
     categories, splits = load_splits()
     xs = {k: torch.from_numpy(s.x).to(dev) for k, s in splits.items()}
     ys = {k: torch.from_numpy(s.y).to(dev) for k, s in splits.items()}
-    print(f"device {dev}; train {len(xs['train'])}, val {len(xs['val'])}, "
+    log(f"device {dev}; train {len(xs['train'])}, val {len(xs['val'])}, "
           f"test {len(xs['test'])}; {len(categories)} classes; output {out}")
 
     model = SketchNet(len(categories)).to(dev)
@@ -154,11 +160,10 @@ def main() -> None:
         if val_loss < best_loss:
             best_loss, best_epoch, mark = val_loss, epoch, " *"
             torch.save(model.state_dict(), out / "best.pt")
-        print(f"epoch {epoch:2d}  train_loss {total / len(order):.4f}  val_loss {val_loss:.4f}  "
-              f"val_acc {val_acc:.4f}  lr {lr:.1e}  {time.monotonic() - start:.0f} s{mark}",
-              flush=True)
+        log(f"epoch {epoch:2d}  train_loss {total / len(order):.4f}  val_loss {val_loss:.4f}  "
+              f"val_acc {val_acc:.4f}  lr {lr:.1e}  {time.monotonic() - start:.0f} s{mark}")
         if epoch - best_epoch >= args.patience:
-            print(f"early stop: no improvement since epoch {best_epoch}")
+            log(f"early stop: no improvement since epoch {best_epoch}")
             break
 
     model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
@@ -180,11 +185,11 @@ def main() -> None:
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 
     ranked = sorted(per_class.items(), key=lambda kv: kv[1])
-    print(f"\ntest top-1 {o_top1:.4f}  top-3 {o_top3:.4f}  (ONNX Runtime, 1 thread, "
+    log(f"\ntest top-1 {o_top1:.4f}  top-3 {o_top3:.4f}  (ONNX Runtime, 1 thread, "
           f"{ms:.2f} ms/image)  model {onnx_path.stat().st_size / 1e6:.2f} MB")
-    print("hardest: " + ", ".join(f"{c} {a:.2f}" for c, a in ranked[:5]))
-    print("easiest: " + ", ".join(f"{c} {a:.2f}" for c, a in ranked[-5:]))
-    print(f"contract check passed; wrote {onnx_path}")
+    log("hardest: " + ", ".join(f"{c} {a:.2f}" for c, a in ranked[:5]))
+    log("easiest: " + ", ".join(f"{c} {a:.2f}" for c, a in ranked[-5:]))
+    log(f"contract check passed; wrote {onnx_path}")
 
 
 if __name__ == "__main__":
