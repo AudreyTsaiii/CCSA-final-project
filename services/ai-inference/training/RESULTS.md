@@ -6,12 +6,11 @@ The 50-category QuickDraw sketch classifier: how the data is split, how big the 
 
 | Acceptance (roadmap P1-1) | Required | Result |
 |---|---|---|
-| Top-1 accuracy | ≥ 80 % | ✅ **95.52 %** (test split) |
+| Top-1 accuracy | ≥ 80 % |  **95.52 %** (test split) |
 | Top-3 accuracy | — | **99.22 %** |
-| ONNX file size | < 5 MB | ✅ **2.89 MB** (2,891,729 bytes) |
-| `contracts/model.md` test (`check_model`) | pass | ✅ |
-| Predictions for 5 sample drawings | a script | ✅ `predict.py` (5/5 correct) |
-| Model published as a GitHub release asset | yes | ⏳ not yet |
+| ONNX file size | < 5 MB |  **2.89 MB** (2,891,729 bytes) |
+| `contracts/model.md` test (`check_model`) | pass | passed |
+| Predictions for 5 sample drawings | a script | `predict.py` (5/5 correct) |
 
 | Other | Value |
 |---|---|
