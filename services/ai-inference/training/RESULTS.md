@@ -64,17 +64,35 @@ output logits [N, 50], no softmax, categories.txt order
 
 Differences from Sketch-Classifier: PyTorch, NCHW input, 50 classes, raw logits out.
 
-## 4. Training setup (`train.py`)
+## 4. Training setup and hyperparameters
 
-| | |
-|---|---|
-| Hardware | NVIDIA RTX 3080 (10 GB); ~23 s per epoch, ~12 min in total |
-| Batch / optimizer | 512 / Adam, learning rate 1e-3 |
-| LR schedule | halve when validation loss stalls for 2 epochs (min 1e-6) |
-| Early stopping | after 5 epochs without improvement; best weights restored |
-| Max epochs | 30 |
-| Augmentation (on the GPU) | rotation ±15°, zoom ±10 %, shift ±10 % |
-| Seed | 42 |
+Hardware: NVIDIA RTX 3080 (10 GB); ~23 s per epoch, ~12 min in total. Every run records all of the settings below in `report.json` → `hyperparameters` and on the second line of `train.log`.
+
+**Command line** (`train.py --<name>`, defaults in `main()`):
+
+| Option | This run | Meaning |
+|---|---|---|
+| `--epochs` | 30 | maximum number of epochs |
+| `--batch` | 512 | training batch size |
+| `--lr` | 1e-3 | Adam learning rate |
+| `--patience` | 5 | early stopping: epochs without a better validation loss; best weights restored |
+| `--seed` | 42 | PyTorch and augmentation seed |
+| `--out` | `data/runs/<time>` | output directory |
+
+**Fixed in code** (change the constant to change it):
+
+| Setting | Value | Where |
+|---|---|---|
+| Optimizer / loss | Adam / cross-entropy | `train.py` `main()` |
+| LR schedule | ReduceLROnPlateau on validation loss: ×`LR_FACTOR` 0.5 after `LR_PATIENCE` 2 stalled epochs, `MIN_LR` 1e-6 | `train.py` constants |
+| Augmentation (on the GPU) | rotation ±`ROTATE_DEG` 15°, zoom ±`ZOOM` 10 %, shift ±`SHIFT` 10 % | `train.py` constants |
+| Evaluation batch | `EVAL_BATCH` 4096 | `train.py` constants |
+| ONNX export | opset 17, IR ≤ 8 | `train.py` constants |
+| Dropout | `DROPOUT` 0.5 | `model.py` |
+| Architecture | 32 → 64 → 128 filters (§3) | `model.py` |
+| Split | 80 / 10 / 10 %, seed 1234 + category index | `quickdraw_data.py` (`FRACTIONS`, `SPLIT_SEED`) |
+| Drawings per category | 12,000 (`download.py --per-class`) | `download.py` |
+| Pen width when rasterizing QuickDraw | 4 px on the 512 px canvas (`WIDTH`) | `download.py` |
 
 ## 5. Per-class test accuracy
 

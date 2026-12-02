@@ -28,25 +28,36 @@ import torch
 import torch.nn.functional as F
 from onnx import helper
 
-from model import SketchNet
+from model import ARCHITECTURE, DROPOUT, SketchNet
 from model_contract import check_model
-from quickdraw_data import DATA_DIR, load_splits
+from quickdraw_data import DATA_DIR, FRACTIONS, SPLIT_SEED, load_splits
 
 OPSET = 17
 IR_VERSION = 8
 
+# Fixed hyperparameters (the command-line ones are in main()). All of them land in
+# report.json -> "hyperparameters" and at the top of train.log.
+ROTATE_DEG = 15.0  # augmentation: rotation +-degrees
+ZOOM = 0.10  # augmentation: scale 1 +- ZOOM
+SHIFT = 0.10  # augmentation: shift +- this fraction of the width / height
+LR_FACTOR = 0.5  # ReduceLROnPlateau: multiply the learning rate by this...
+LR_PATIENCE = 2  # ...after this many epochs without a better validation loss
+MIN_LR = 1e-6
+EVAL_BATCH = 4096
+
 
 def augment(x: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
-    """Random rotation (+-15 deg), zoom (+-10 %) and shift (+-10 %), applied per image."""
+    """Random rotation (ROTATE_DEG), zoom (ZOOM) and shift (SHIFT), applied per image."""
     n = x.shape[0]
     dev = x.device
 
     def u(lo: float, hi: float) -> torch.Tensor:
         return torch.rand(n, device=dev, generator=gen) * (hi - lo) + lo
 
-    ang = u(-15, 15) * math.pi / 180
-    scale = u(0.9, 1.1)
-    tx, ty = u(-0.2, 0.2), u(-0.2, 0.2)  # grid units: 2 = full width, so 0.2 = 10 %
+    ang = u(-ROTATE_DEG, ROTATE_DEG) * math.pi / 180
+    scale = u(1 - ZOOM, 1 + ZOOM)
+    t = 2 * SHIFT  # affine_grid units: 2 = the full width
+    tx, ty = u(-t, t), u(-t, t)
     cos, sin = torch.cos(ang) / scale, torch.sin(ang) / scale
     theta = torch.stack([torch.stack([cos, -sin, tx], 1), torch.stack([sin, cos, ty], 1)], 1)
     grid = F.affine_grid(theta, list(x.shape), align_corners=False)
@@ -105,6 +116,33 @@ def onnx_accuracy(path: Path, x: np.ndarray, y: np.ndarray) -> tuple[float, floa
     return top1 / len(x), top3 / len(x), ms
 
 
+def hyperparameters(args: argparse.Namespace, model: torch.nn.Module) -> dict:
+    """Every setting that shapes the result: command line, fixed in code, model, data."""
+    meta_path = DATA_DIR / "meta.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    return {
+        "command_line": {
+            "epochs": args.epochs, "batch": args.batch, "lr": args.lr,
+            "patience": args.patience, "seed": args.seed,
+        },
+        "fixed_in_code": {
+            "optimizer": "Adam",
+            "loss": "cross_entropy",
+            "lr_schedule": {"type": "ReduceLROnPlateau on val_loss", "factor": LR_FACTOR,
+                            "patience": LR_PATIENCE, "min_lr": MIN_LR},
+            "augmentation": {"rotate_deg": ROTATE_DEG, "zoom": ZOOM, "shift": SHIFT},
+            "eval_batch": EVAL_BATCH,
+            "onnx": {"opset": OPSET, "ir_version_max": IR_VERSION},
+        },
+        "model": {"architecture": ARCHITECTURE, "dropout": DROPOUT,
+                  "parameters": sum(p.numel() for p in model.parameters())},
+        "data": {"split": dict(zip(("train", "val", "test"), FRACTIONS, strict=True)),
+                 "split_seed": f"{SPLIT_SEED} + category index",
+                 "per_class": meta.get("per_class"), "filter": meta.get("filter"),
+                 "stroke_width": meta.get("width"), "source": meta.get("source")},
+    }
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--epochs", type=int, default=30)
@@ -130,12 +168,16 @@ def main() -> None:
     xs = {k: torch.from_numpy(s.x).to(dev) for k, s in splits.items()}
     ys = {k: torch.from_numpy(s.y).to(dev) for k, s in splits.items()}
     log(f"device {dev}; train {len(xs['train'])}, val {len(xs['val'])}, "
-          f"test {len(xs['test'])}; {len(categories)} classes; output {out}")
+        f"test {len(xs['test'])}; {len(categories)} classes; output {out}")
 
     model = SketchNet(len(categories)).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, factor=0.5, patience=2, min_lr=1e-6)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        opt, factor=LR_FACTOR, patience=LR_PATIENCE, min_lr=MIN_LR
+    )
     gen = torch.Generator(device=dev).manual_seed(args.seed)
+    hparams = hyperparameters(args, model)
+    log("hyperparameters " + json.dumps(hparams))
 
     best_loss, best_epoch, history = float("inf"), 0, []
     for epoch in range(1, args.epochs + 1):
@@ -151,7 +193,7 @@ def main() -> None:
             loss.backward()
             opt.step()
             total += loss.item() * len(idx)
-        val_loss, val_acc, _ = evaluate(model, xs["val"], ys["val"], 4096)
+        val_loss, val_acc, _ = evaluate(model, xs["val"], ys["val"], EVAL_BATCH)
         sched.step(val_loss)
         lr = opt.param_groups[0]["lr"]
         history.append({"epoch": epoch, "train_loss": total / len(order), "val_loss": val_loss,
@@ -167,7 +209,7 @@ def main() -> None:
             break
 
     model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
-    test_loss, test_acc, pred = evaluate(model, xs["test"], ys["test"], 4096)
+    test_loss, test_acc, pred = evaluate(model, xs["test"], ys["test"], EVAL_BATCH)
     y_test = splits["test"].y
     per_class = {c: float((pred[y_test == i] == i).mean()) for i, c in enumerate(categories)}
 
@@ -180,7 +222,7 @@ def main() -> None:
         "best_epoch": best_epoch, "test_loss": test_loss, "test_acc_torch": test_acc,
         "test_top1_onnx": o_top1, "test_top3_onnx": o_top3, "onnx_ms_per_image_1thread": ms,
         "onnx_bytes": onnx_path.stat().st_size, "per_class_acc": per_class,
-        "history": history, "args": {k: str(v) for k, v in vars(args).items()},
+        "hyperparameters": hparams, "history": history,
     }
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 

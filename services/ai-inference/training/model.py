@@ -11,6 +11,9 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+DROPOUT = 0.5
+ARCHITECTURE = "stem 32, residual 32, 64/2, 64, 128/2, 128, GAP, dense 256, dropout, dense N"
+
 
 class ResidualBlock(nn.Module):
     def __init__(self, cin: int, cout: int, stride: int = 1) -> None:
@@ -51,7 +54,7 @@ class SketchNet(nn.Module):
         self.head = nn.Sequential(
             nn.Linear(128, 256),
             nn.ReLU(inplace=True),
-            nn.Dropout(0.5),
+            nn.Dropout(DROPOUT),
             nn.Linear(256, num_classes),
         )
 
