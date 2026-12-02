@@ -13,7 +13,7 @@
 //   room:{id}:cids     set   cids seen this round (D5)
 //   room:{id}:owner    string PX 3000, the pod driving the timer
 //   rooms:active       zset  room -> last activity ms (I5)
-//   ai:pending:{id}, ai:snapshots (I2)
+//   ai:pending:{id}, ai:snapshots, ai:last_ok (I2; ai:last_ok is only read)
 // All room keys expire after 2 h without activity; a room with connected players is kept
 // alive by the presence refresh (every 2 s), even when nobody draws.
 import { Redis, type RedisOptions } from 'ioredis';
@@ -55,8 +55,12 @@ if (not present) and online >= tonumber(ARGV[5]) then return 'full' end
 if redis.call('EXISTS', KEYS[1]) == 0 then
   redis.call('SETNX', KEYS[4], 0)
   new_round(KEYS[1], KEYS[4], KEYS[6], KEYS[7], 1, ARGV[6], now, tonumber(ARGV[7]))
-elseif online == 0 and tonumber(redis.call('HGET', KEYS[1], 'deadlineMs') or '0') < now then
-  -- nobody drove the timer while the room was empty: start a fresh round
+elseif online == 0 and redis.call('HGET', KEYS[1], 'paused') ~= '1'
+  and tonumber(redis.call('HGET', KEYS[1], 'deadlineMs') or '0') + (redis.call('HGET', KEYS[1], 'phase') == 'drawing' and 6000 or 0) < now then
+  -- nobody drove the timer while the room was empty: start a fresh round. Not while paused
+  -- (deadlineMs is stale, the paused round goes on when the AI is back), and a drawing round
+  -- not within 6 s after its deadline (an owner may be holding the timeout until the AI
+  -- circuit decides, P2-5a)
   local r = tonumber(redis.call('HGET', KEYS[1], 'round') or '0') + 1
   new_round(KEYS[1], KEYS[4], KEYS[6], KEYS[7], r, ARGV[6], now, tonumber(ARGV[7]))
 end
@@ -179,9 +183,11 @@ return 1
 // (guessSeq <= baseSeq, checked here so a clear cannot slip in between) is ignored; a guess
 // at or after the deadline counts as a timeout. Disconnected
 // players with no points are forgotten. Returns {round_end JSON, startedAt}, or false when
-// the round is not (any more) this round in the drawing phase.
+// the round is not (any more) this round in the drawing phase, or for a timeout before the
+// deadline or while paused. While paused (P2-5a) the time left is the frozen pausedLeftMs: a
+// guess scores with it, and the break that follows stays paused too.
 const LUA_END = `${EXPIRE_ALL}
-local st = redis.call('HMGET', KEYS[1], 'round', 'phase', 'deadlineMs', 'word', 'startedAt', 'baseSeq')
+local st = redis.call('HMGET', KEYS[1], 'round', 'phase', 'deadlineMs', 'word', 'startedAt', 'baseSeq', 'paused', 'pausedLeftMs')
 if st[1] ~= ARGV[1] or st[2] ~= 'drawing' then return false end
 if ARGV[3] == 'guessed' then
   local g = tonumber(ARGV[9])
@@ -189,10 +195,20 @@ if ARGV[3] == 'guessed' then
 end
 local now = tonumber(ARGV[2])
 local reason = ARGV[3]
-local deadline = tonumber(st[3])
-if reason == 'guessed' and now >= deadline then reason = 'timeout' end
+local paused = st[7] == '1'
+local left = tonumber(st[3]) - now
+if paused then left = tonumber(st[8] or '0') end
+if reason == 'timeout' and (paused or left > 0) then return false end
+-- while paused the round cannot run out: a correct guess counts even with 0 ms frozen. While
+-- the owner holds the timeout (ARGV[10] = '1': the AI circuit has not decided yet), a guess
+-- after the deadline does not end the round either: the circuit decides first.
+if reason == 'guessed' and left <= 0 and not paused then
+  if ARGV[10] == '1' then return false end
+  reason = 'timeout'
+end
+if left < 0 then left = 0 end
 local delta = 0
-if reason == 'guessed' then delta = 10 + math.floor((deadline - now) / 1000) end
+if reason == 'guessed' then delta = 10 + math.floor(left / 1000) end
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now - tonumber(ARGV[5]))
 local connected = {}
 for _, id in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do connected[id] = true end
@@ -213,18 +229,23 @@ for i = 1, #all, 2 do
     redis.call('HDEL', KEYS[2], id)
   end
 end
-redis.call('HSET', KEYS[1], 'phase', 'between', 'deadlineMs', now + tonumber(ARGV[4]))
+if paused then
+  redis.call('HSET', KEYS[1], 'phase', 'between', 'pausedLeftMs', ARGV[4])
+else
+  redis.call('HSET', KEYS[1], 'phase', 'between', 'deadlineMs', now + tonumber(ARGV[4]))
+end
 expire_room({KEYS[1], KEYS[2], KEYS[3], KEYS[4]}, ARGV[8])
 local msg = '{"type":"round_end","round":' .. st[1] .. ',"word":' .. cjson.encode(st[4]) .. ',"reason":"' .. reason .. '","scores":[' .. table.concat(parts, ',') .. ']}'
 redis.call('PUBLISH', ARGV[6], '{"origin":' .. ARGV[7] .. ',"msg":' .. msg .. '}')
 return {msg, st[5] or '0'}
 `;
 
-// Start the next round after the break. KEYS state seq strokes cids ; ARGV round(ended) word
-// now roundMs channel origin ttl
+// Start the next round after the break (not while paused). KEYS state seq strokes cids ;
+// ARGV round(ended) word now roundMs channel origin ttl
 const LUA_START = `${EXPIRE_ALL}${NEW_ROUND}
-local st = redis.call('HMGET', KEYS[1], 'round', 'phase')
-if st[1] ~= ARGV[1] or st[2] ~= 'between' then return false end
+local st = redis.call('HMGET', KEYS[1], 'round', 'phase', 'paused', 'deadlineMs')
+if st[1] ~= ARGV[1] or st[2] ~= 'between' or st[3] == '1' then return false end
+if tonumber(st[4] or '0') > tonumber(ARGV[3]) then return false end -- the break is not over (e.g. resumed meanwhile)
 local r = tonumber(ARGV[1]) + 1
 new_round(KEYS[1], KEYS[2], KEYS[3], KEYS[4], r, ARGV[2], tonumber(ARGV[3]), tonumber(ARGV[4]))
 expire_room({KEYS[1], KEYS[2]}, ARGV[7])
@@ -236,14 +257,51 @@ return r
 // Enqueue a snapshot when the canvas changed and none is pending (design §3, AGENTS rule 5).
 // KEYS state seq strokes pending stream ; ARGV room now
 const LUA_SNAPSHOT = `
-local st = redis.call('HMGET', KEYS[1], 'round', 'phase', 'snapSeq')
-if st[2] ~= 'drawing' then return 0 end
+local st = redis.call('HMGET', KEYS[1], 'round', 'phase', 'snapSeq', 'paused')
+if st[2] ~= 'drawing' or st[4] == '1' then return 0 end -- nobody answers while paused (P2-5a)
 local seq = redis.call('GET', KEYS[2]) or '0'
 if tonumber(seq) <= tonumber(st[3] or '0') then return 0 end
 if redis.call('LLEN', KEYS[3]) == 0 then return 0 end
 if not redis.call('SET', KEYS[4], '1', 'NX', 'EX', 5) then return 0 end
 redis.call('XADD', KEYS[5], 'MAXLEN', '~', 10000, '*', 'room', ARGV[1], 'round', st[1], 'seq', seq, 'enqueuedAt', ARGV[2])
 redis.call('HSET', KEYS[1], 'snapSeq', seq)
+return 1
+`;
+
+// P2-5a: the room owner pauses the room's timer while the AI circuit is open and resumes it
+// when it closes. The flag in the state hash makes each change happen once (whichever pod
+// owns the room), and the ai_status is published in the same script. Both phases pause: the
+// break does not lead into a new round while the AI is down.
+// The time frozen is counted from when the AI was last known alive (aliveAt), not from now:
+// the seconds the circuit needed to notice the outage are given back (capped at the phase's
+// length), so players do not lose points to it.
+// KEYS state ; ARGV now channel origin aliveAt roundMs breakMs. Returns 1 when it paused the room.
+const LUA_PAUSE = `
+local st = redis.call('HMGET', KEYS[1], 'round', 'deadlineMs', 'paused', 'phase')
+if not st[1] or st[3] == '1' then return 0 end
+local since = math.min(tonumber(ARGV[4]), tonumber(ARGV[1]))
+local cap = tonumber(ARGV[6])
+if st[4] == 'drawing' then cap = tonumber(ARGV[5]) end
+local left = math.max(0, math.min(tonumber(st[2] or '0') - since, cap))
+redis.call('HSET', KEYS[1], 'paused', 1, 'pausedLeftMs', left)
+redis.call('PUBLISH', ARGV[2], '{"origin":' .. ARGV[3] .. ',"msg":{"type":"ai_status","available":false}}')
+return 1
+`;
+// KEYS state pending ; ARGV now channel origin minLeftMs. Returns 1 when it resumed the room.
+// In the drawing phase the AI "guesses the latest canvas" (architecture §6): snapSeq goes back
+// to baseSeq and a pending flag left by the outage is dropped, so the next tick enqueues the
+// canvas even if nobody drew meanwhile, and the round gets at least minLeftMs for that guess.
+const LUA_RESUME = `
+local st = redis.call('HMGET', KEYS[1], 'paused', 'pausedLeftMs', 'phase', 'baseSeq')
+if st[1] ~= '1' then return 0 end
+local left = tonumber(st[2] or '0')
+if st[3] == 'drawing' then
+  left = math.max(left, tonumber(ARGV[4]))
+  redis.call('HSET', KEYS[1], 'snapSeq', st[4] or '0')
+  redis.call('DEL', KEYS[2])
+end
+redis.call('HSET', KEYS[1], 'paused', 0, 'pausedLeftMs', 0, 'deadlineMs', tonumber(ARGV[1]) + left)
+redis.call('PUBLISH', ARGV[2], '{"origin":' .. ARGV[3] .. ',"msg":{"type":"ai_status","available":true}}')
 return 1
 `;
 
@@ -261,6 +319,7 @@ export type RoomState = {
   phase: 'drawing' | 'between';
   deadlineMs: number;
   paused: boolean;
+  pausedLeftMs: number;
   baseSeq: number;
 };
 export type PlayerInfo = { playerId: string; name: string; score: number; connected: boolean };
@@ -277,6 +336,8 @@ type Scripted = Redis & {
   endRound: Script;
   startRound: Script;
   snapshot: Script;
+  pause: Script;
+  resume: Script;
   lease: Script;
   release: Script;
 };
@@ -296,6 +357,7 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     channel: (r: string) => `${P}room:${r}`,
     active: `${P}rooms:active`,
     stream: `${P}ai:snapshots`,
+    lastOk: `${P}ai:last_ok`,
   };
   const roomKeys = (r: string) => [k.state(r), k.strokes(r), k.seq(r), k.players(r), k.conn(r), k.token(r), k.cids(r)];
   const origin = JSON.stringify(`game-server/${opts.pod}`);
@@ -313,6 +375,8 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     endRound: [LUA_END, 4],
     startRound: [LUA_START, 4],
     snapshot: [LUA_SNAPSHOT, 5],
+    pause: [LUA_PAUSE, 1],
+    resume: [LUA_RESUME, 2],
     lease: [LUA_LEASE, 1],
     release: [LUA_RELEASE, 1],
   };
@@ -396,15 +460,34 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     async publish(room: string, msg: object) {
       await cmd.publish(k.channel(room), `{"origin":${origin},"msg":${JSON.stringify(msg)}}`);
     },
-    async timer(room: string): Promise<{ round: number; phase: string; deadlineMs: number; word: string; baseSeq: number } | null> {
-      const [round, phase, deadlineMs, word, baseSeq] = await cmd.hmget(k.state(room), 'round', 'phase', 'deadlineMs', 'word', 'baseSeq');
+    async timer(room: string): Promise<{ round: number; phase: string; deadlineMs: number; word: string; baseSeq: number; paused: boolean; pausedLeftMs: number } | null> {
+      const [round, phase, deadlineMs, word, baseSeq, paused, pausedLeftMs] = await cmd.hmget(k.state(room), 'round', 'phase', 'deadlineMs', 'word', 'baseSeq', 'paused', 'pausedLeftMs');
       if (round == null || phase == null || deadlineMs == null || word == null) return null;
-      return { round: Number(round), phase, deadlineMs: Number(deadlineMs), word, baseSeq: Number(baseSeq ?? 0) };
+      return { round: Number(round), phase, deadlineMs: Number(deadlineMs), word, baseSeq: Number(baseSeq ?? 0), paused: paused === '1', pausedLeftMs: Number(pausedLeftMs ?? 0) };
+    },
+    // P2-5a: 1 when this call paused / resumed the room (and published its ai_status)
+    async pause(room: string, now: number, aliveAt: number, roundMs: number, breakMs: number): Promise<boolean> {
+      return Number(await cmd.pause(k.state(room), now, k.channel(room), origin, aliveAt, roundMs, breakMs)) === 1;
+    },
+    async resume(room: string, now: number, minLeftMs: number): Promise<boolean> {
+      return Number(await cmd.resume(k.state(room), k.pending(room), now, k.channel(room), origin, minLeftMs)) === 1;
+    },
+    // I2: the last worker heartbeat (epoch ms) and its remaining TTL; value null when the key
+    // expired (no worker for 10 s) or is not a string (WRONGTYPE: treated as no heartbeat).
+    async aiLastOk(): Promise<{ value: string | null; pttlMs: number | null }> {
+      const res = (await cmd.multi().get(k.lastOk).pttl(k.lastOk).exec()) ?? [];
+      const [get, ttl] = res;
+      if (get?.[0]) {
+        if (String(get[0].message).includes('WRONGTYPE')) return { value: null, pttlMs: null };
+        throw get[0];
+      }
+      return { value: (get?.[1] as string | null) ?? null, pttlMs: ttl && !ttl[0] ? Number(ttl[1]) : null };
     },
     // Returns the round_end message (already published) and the round's start time, or null.
     // guessSeq: the canvas seq the guess saw (not used for a timeout).
-    async endRound(room: string, round: number, reason: 'guessed' | 'timeout', now: number, breakMs: number, guessSeq = 0) {
-      const r = (await cmd.endRound(k.state(room), k.players(room), k.conn(room), k.seq(room), round, now, reason, breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, guessSeq)) as [string, string] | null;
+    // holding: the owner holds timeouts (AI circuit undecided); a late guess then waits too.
+    async endRound(room: string, round: number, reason: 'guessed' | 'timeout', now: number, breakMs: number, guessSeq = 0, holding = false) {
+      const r = (await cmd.endRound(k.state(room), k.players(room), k.conn(room), k.seq(room), round, now, reason, breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, guessSeq, holding ? '1' : '0')) as [string, string] | null;
       return r ? { msg: JSON.parse(r[0]) as RoundEnd, startedAt: Number(r[1]) } : null;
     },
     async startRound(room: string, endedRound: number, word: string, now: number, roundMs: number) {
@@ -443,6 +526,7 @@ function parseState(h: Record<string, string>): RoomState | null {
     phase: h.phase === 'between' ? 'between' : 'drawing',
     deadlineMs: Number(h.deadlineMs),
     paused: h.paused === '1',
+    pausedLeftMs: Number(h.pausedLeftMs ?? 0),
     baseSeq: Number(h.baseSeq ?? 0),
   };
 }

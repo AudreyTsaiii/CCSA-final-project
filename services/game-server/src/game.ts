@@ -2,7 +2,8 @@
 //   - Every room-wide message goes through Redis Pub/Sub (room:{id}), also back to the pod
 //     that published it, so one path serves one pod or many (P2-3 verifies multi-replica).
 //   - Each pod drives the timer of rooms it holds the lease for (room:{id}:owner): ends rounds,
-//     starts the next one, enqueues AI snapshots, and judges ai_guess.
+//     starts the next one, enqueues AI snapshots, and judges ai_guess. While the AI circuit is
+//     open (no worker heartbeat in ai:last_ok for 5 s) it pauses those timers (P2-5a).
 //   - Nothing about a room lives only in this process: a killed pod loses only its sockets.
 import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +12,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { parseClient, readServer, MAX_FRAME_BYTES, type ClientMessage, type Join } from './contract.ts';
 import { createLimiter } from './ratelimit.ts';
-import { CONNECTED_TTL_MS, due, isCorrectGuess, pickWord, timeLeftMs } from './room.ts';
+import { AI_STALE_MS, CONNECTED_TTL_MS, aiOpen as circuitOpen, due, isCorrectGuess, observeAi, pickWord, timeLeftMs, type AiView } from './room.ts';
 import type { Config } from './config.ts';
 import type { Log } from './logger.ts';
 import type { Metrics } from './metrics.ts';
@@ -22,6 +23,10 @@ const JOIN_TIMEOUT_MS = 5000; // I1: join within 5 s of opening
 const PING_MS = 2000; // D15
 const SILENT_CLOSE_MS = 10_000; // nothing heard (no pong either) for this long: the path is dead
 const TICK_MS = 250;
+const MIN_RESUME_MS = 2000; // a resumed drawing round has at least this long, so the AI sees the latest canvas once
+// ai:last_ok is read this often; a change of the circuit runs the owned rooms' ticks at once, so
+// ai_status follows about 5.1-5.2 s after the last heartbeat (seen <= 100 ms after it was written)
+const AI_CHECK_MS = 100;
 const MAX_BUFFERED = 1 << 20; // a live client this far behind is closed with 1013
 const MAX_BACKLOG_BYTES = 1 << 20; // live messages buffered during a join; beyond: reconnect
 const REPLAY_BATCH = 20; // replayed frames sent per write callback (back-pressure)
@@ -79,6 +84,21 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
   let shuttingDown = false;
   let subReadyOnce = false;
   let subEpoch = 0;
+  // P2-5a circuit breaker, this pod's view of ai:last_ok. The rooms this pod owns follow it
+  // (paused while open). null = not known yet (no successful read since start): rooms are then
+  // neither paused nor resumed, and timeouts wait. A failed read keeps the last state.
+  let aiOpen: boolean | null = null;
+  let aiView: AiView = null;
+  // Ages are measured on the monotonic clock (the wall clock can jump; room.ts observeAi) and
+  // turned into wall time only to compare with the deadlines stored in Redis.
+  const mono = () => performance.now();
+  let aiAliveMono: number | null = null; // monotonic time of the newest heartbeat write seen (kept when the key expires)
+  let aiAliveWall = 0; // the same in wall time, converted once when it was seen (a later jump does not move it)
+  let aiReadMono = 0; // last successful read; after 5 s of failed reads the circuit opens
+  const aiAliveAt = () => aiAliveWall;
+  // A timeout is held (not ended) unless the circuit is closed and a heartbeat was seen at or
+  // after the deadline: the AI was alive for the whole round, or the circuit will pause it.
+  const holding = (deadlineMs: number) => aiOpen !== false || aiAliveAt() < deadlineMs;
   // At most MAX_REPLAYS joins hold a room snapshot (up to 2000 strokes) at once; others wait.
   let replays = 0;
   const replayWaiters: (() => void)[] = [];
@@ -594,7 +614,17 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     const t = await store.timer(room);
     if (!t) return;
     const n = now();
-    const action = due({ round: t.round, phase: t.phase === 'between' ? 'between' : 'drawing', deadlineMs: t.deadlineMs }, n);
+    if (aiOpen !== null && aiOpen !== t.paused) {
+      // P2-5a: pause or resume with the AI circuit; the script publishes the room's ai_status
+      const done = aiOpen ? await store.pause(room, n, aiAliveAt() || n, cfg.roundMs, cfg.breakMs) : await store.resume(room, n, MIN_RESUME_MS);
+      if (done && !aiOpen) lastSnapshot.delete(room); // the latest canvas goes to the AI at the next tick
+      if (done) log('info', aiOpen ? 'timer paused: AI unavailable' : 'timer resumed: AI available', { room, round: t.round });
+      return;
+    }
+    const action = due({ round: t.round, phase: t.phase === 'between' ? 'between' : 'drawing', deadlineMs: t.deadlineMs, paused: t.paused }, n);
+    // The AI may have died before the deadline (no heartbeat seen since): the timeout waits for
+    // the circuit; if it opens, the pause gives back the time since the AI was last seen.
+    if (action === 'end' && holding(t.deadlineMs)) return;
     if (action === 'end') {
       const r = await store.endRound(room, t.round, 'timeout', n, cfg.breakMs);
       if (r) {
@@ -605,7 +635,8 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     } else if (action === 'start') {
       const r = await store.startRound(room, t.round, pickWord(words, t.word), n, cfg.roundMs);
       if (r) log('info', 'round started', { room, round: r });
-    } else if (t.phase === 'drawing' && n - (lastSnapshot.get(room) ?? 0) >= cfg.snapshotIntervalMs) {
+    } else if (t.phase === 'drawing' && !t.paused && n - (lastSnapshot.get(room) ?? 0) >= cfg.snapshotIntervalMs) {
+      // no snapshots while paused: nobody would answer them
       lastSnapshot.set(room, n);
       await store.enqueueSnapshot(room, n);
     }
@@ -620,7 +651,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     if (!isCorrectGuess(top.label, t.word)) return;
     // the Lua end script checks the seq again (a clear may come in between) and turns a guess
     // at or after the deadline into a timeout
-    const r = await store.endRound(room, t.round, 'guessed', now(), cfg.breakMs, msg.seq ?? 0);
+    const r = await store.endRound(room, t.round, 'guessed', now(), cfg.breakMs, msg.seq ?? 0, holding(t.deadlineMs));
     if (r) {
       scores?.record(room, r.startedAt, r.msg);
       await publishPlayers(room);
@@ -667,17 +698,71 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     for (const [key, t0] of strokeStart) if (t0 < old) strokeStart.delete(key);
   }
 
+  // P2-5a: open while ai:last_ok is missing or has not changed for 5 s (design §3; room.ts).
+  async function checkAi() {
+    // ages count from when the read was sent (Redis measured the TTL after that): a slow reply
+    // makes a heartbeat look older, never younger
+    const m0 = mono();
+    const w0 = now();
+    const { value, pttlMs } = await store.aiLastOk();
+    const m = mono();
+    aiReadMono = m;
+    aiView = observeAi(aiView, value, m0, pttlMs, w0);
+    if (aiView && (aiAliveMono === null || aiView.seenAt > aiAliveMono)) {
+      aiAliveMono = aiView.seenAt;
+      aiAliveWall = w0 - Math.ceil(m0 - aiView.seenAt);
+    }
+    recovered('ai');
+    setCircuit(circuitOpen(aiView, m));
+  }
+  function setCircuit(open: boolean) {
+    if (open === aiOpen) return;
+    aiOpen = open;
+    metrics.aiCircuitOpen.set(open ? 1 : 0);
+    log(open ? 'warn' : 'info', open ? 'AI circuit open: no worker heartbeat for 5 s, pausing timers' : 'AI circuit closed: resuming timers');
+    for (const room of owned) runTick(room); // pause / resume now, not at the next tick
+  }
+
+  function runTick(room: string) {
+    if (busy.has(room) || shuttingDown) return;
+    busy.add(room);
+    tick(room)
+      .then(() => recovered('tick'))
+      .catch((e: Error) => logOnce('tick', 'room tick failed', e))
+      .finally(() => busy.delete(room));
+  }
+
   function start() {
-    timers.push(
-      setInterval(() => {
-        for (const room of rooms.keys()) {
-          if (busy.has(room)) continue;
-          busy.add(room);
-          tick(room)
-            .then(() => recovered('tick'))
-            .catch((e: Error) => logOnce('tick', 'room tick failed', e))
-            .finally(() => busy.delete(room));
+    let checking = false;
+    aiReadMono = mono();
+    const ai = () => {
+      if (checking) {
+        // a read still hanging (up to the 3 s command timeout) counts as failing
+        if (mono() - aiReadMono >= AI_STALE_MS && aiOpen !== true) {
+          aiView = null;
+          setCircuit(true);
         }
+        return;
+      }
+      checking = true;
+      checkAi()
+        .catch((e: Error) => {
+          logOnce('ai', 'reading ai:last_ok failed', e);
+          // nothing readable for 5 s: treat the AI as gone (the rooms pause as usual)
+          if (mono() - aiReadMono >= AI_STALE_MS) {
+            aiView = null;
+            setCircuit(true);
+          }
+        })
+        .finally(() => {
+          checking = false;
+        });
+    };
+    ai();
+    timers.push(
+      setInterval(ai, AI_CHECK_MS),
+      setInterval(() => {
+        for (const room of rooms.keys()) runTick(room);
       }, TICK_MS),
       setInterval(() => {
         presence().catch((e: Error) => logOnce('presence', 'presence failed', e));

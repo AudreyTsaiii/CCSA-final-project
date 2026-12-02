@@ -14,7 +14,7 @@ export function createMetrics() {
     reconnects: new Counter({ name: 'drawguess_reconnects_total', help: 'Joins with lastSeq (reconnects)', registers: [registry] }),
     // P2-4 increments it (a surviving pod sees an interrupted round); 0 until then
     roundsInterrupted: new Counter({ name: 'drawguess_rounds_interrupted_total', help: 'Rounds that did not finish normally', registers: [registry] }),
-    // P2-5a drives it from ai:last_ok; 0 until then
+    // P2-5a: this pod's view of ai:last_ok (read every 100 ms, game.ts AI_CHECK_MS)
     aiCircuitOpen: new Gauge({ name: 'drawguess_ai_circuit_open', help: '1 while the AI circuit is open', registers: [registry] }),
   };
 }

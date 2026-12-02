@@ -31,15 +31,39 @@ export function isCorrectGuess(label: string, word: string): boolean {
 }
 
 export type Phase = 'drawing' | 'between';
-export type RoomTimer = { round: number; phase: Phase; deadlineMs: number };
+// paused (P2-5a, AI circuit open): the timer of the phase is frozen at pausedLeftMs and
+// deadlineMs is stale until it resumes.
+export type RoomTimer = { round: number; phase: Phase; deadlineMs: number; paused?: boolean; pausedLeftMs?: number };
 
 // What the room's owner must do now: end a drawing round on timeout, or start the next round
-// after the break.
+// after the break. Nothing while paused.
 export function due(t: RoomTimer, nowMs: number): 'end' | 'start' | null {
-  if (nowMs < t.deadlineMs) return null;
+  if (t.paused || nowMs < t.deadlineMs) return null;
   return t.phase === 'drawing' ? 'end' : 'start';
 }
 
 export function timeLeftMs(t: RoomTimer, nowMs: number): number {
+  if (t.paused) return Math.max(0, t.pausedLeftMs ?? 0);
   return Math.max(0, t.deadlineMs - nowMs);
+}
+
+// design §3 / architecture §6: the AI is available while ai:last_ok exists and is younger than 5 s.
+// The age of a heartbeat is measured by Redis, so no clock but this pod's matters: the key is
+// written with EX 10 (I2), so it was written 10 s - PTTL ago. Without a usable TTL, a new value
+// counts as written when this pod first saw it (or, for the first value seen, at the timestamp
+// it carries, compared with wallNowMs). seenAt = the write, on the clock nowMs comes from: the
+// caller passes a monotonic clock, because the wall clock can jump (WSL corrects it by ~1 s
+// every ~30 s, which would make the circuit flap right after it opened).
+export const AI_STALE_MS = 5000;
+const HEARTBEAT_TTL_MS = 10_000; // I2: SET ai:last_ok <ms> EX 10
+export type AiView = { value: string; seenAt: number } | null;
+export function observeAi(prev: AiView, value: string | null, nowMs: number, pttlMs: number | null = null, wallNowMs = nowMs): AiView {
+  if (value === null || !/^\d{1,15}$/.test(value)) return null;
+  if (prev && prev.value === value) return prev;
+  const ttlOk = pttlMs !== null && pttlMs > 0 && pttlMs <= HEARTBEAT_TTL_MS;
+  const age = ttlOk ? HEARTBEAT_TTL_MS - pttlMs : prev ? 0 : wallNowMs - Number(value);
+  return { value, seenAt: nowMs - Math.min(Math.max(0, age), HEARTBEAT_TTL_MS) };
+}
+export function aiOpen(view: AiView, nowMs: number): boolean {
+  return view === null || nowMs - view.seenAt >= AI_STALE_MS;
 }

@@ -205,9 +205,12 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Demo pitfall (D6): a pod cannot count its own death, and its counter disappears with it. `drawguess_rounds_interrupted_total` must be incremented by a **surviving** pod: e.g. the pod that takes over a room's owner lease and finds the timer stalled longer than lease timeout + 2 s, or the round state lost. Demo 4 also checks it from the client side: every `round_start` seen by the probe client has a matching `round_end`.
   - Acceptance: demo scenario 4 passes — rolling update during play leaves `drawguess_rounds_interrupted_total` unchanged; **negative test**: scaling game-server to 0 for 10 s mid-round increases it (proves the metric can see an interruption).
 
-- [ ] **P2-5a AI degradation: game-server side** · Owner: A · Needs: P1-2, P0.5-3
+- [x] **P2-5a AI degradation: game-server side** · Owner: A · Needs: P1-2, P0.5-3
   - Circuit breaker on `ai:last_ok`, timer pause, `ai_status` messages. Develop against the fake AI's `down` mode.
   - Acceptance: with the fake AI in `down` mode, `ai_status {available:false}` is broadcast within 6 s, the timer pauses, drawing and chat keep working; when it recovers, the timer resumes.
+  - Done (details in `services/game-server/README.md`): every pod reads `ai:last_ok` and its TTL every 100 ms; the circuit opens when the value has not changed for 5 s. The room owner pauses and resumes the room with one Lua script each, which also publishes `ai_status` (once per change, whichever pod owns the room). Both the round and the break pause. No points are lost: the frozen time counts from when the AI was last seen alive, and a timeout waits until a heartbeat was seen after the deadline. On resume the latest canvas goes to the AI again, with at least 2 s left.
+  - Demo pitfall: the WSL wall clock jumps (measured: back ~1.3 s twice in 60 s), which made the circuit close and reopen right after it opened. Heartbeat ages use the monotonic clock; the same applies to any timing in P2-3 / P2-4.
+  - Verified against local Redis 8.10.3: 41 tests (12 unit, 29 integration), the P2-5a tests 8 times and the full suite 3 times in a row. With the fake AI, `ai_status false` came within 6 s of switching to `down` (asserted every run); a joiner saw the timer frozen past the old deadline; strokes and chat kept flowing; no snapshots were queued; after recovery the AI guessed the latest canvas and the round ran out only after the frozen time. Each fix was broken on purpose once, and a test failed every time.
 
 - [ ] **P2-5b AI degradation: worker side** · Owner: B · Needs: P1-3
   - `XAUTOCLAIM` of entries idle > 3 s.

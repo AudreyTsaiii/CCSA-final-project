@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { parseClient, checkServer, readServer, MAX_FRAME_BYTES } from '../src/contract.ts';
 import { createLimiter } from '../src/ratelimit.ts';
-import { due, guessScore, isCorrectGuess, loadWords, pickWord, timeLeftMs } from '../src/room.ts';
+import { aiOpen, due, guessScore, observeAi, isCorrectGuess, loadWords, pickWord, timeLeftMs } from '../src/room.ts';
 import { loadConfig } from '../src/config.ts';
 import { createLogger } from '../src/logger.ts';
 import { seqOf } from '../src/game.ts';
@@ -133,6 +133,35 @@ test('room rules: score, guess match, timer actions, word choice', () => {
   assert.ok(words.includes('ice cream'));
   for (let i = 0; i < 200; i++) assert.notEqual(pickWord(words, 'cat'), 'cat');
   assert.equal(pickWord(['a', 'b'], 'a', () => 0.99), 'b');
+});
+
+test('AI circuit (P2-5a): open when ai:last_ok is missing or unchanged for 5 s on this pod\'s clock; a paused timer is frozen', () => {
+  assert.equal(aiOpen(observeAi(null, null, 10_000), 10_000), true); // key expired: no worker
+  assert.equal(observeAi(null, 'abc', 10_000), null);
+  assert.equal(observeAi(null, '', 10_000), null);
+  // the first value seen is aged by its own timestamp (at most 5 s)
+  assert.deepEqual(observeAi(null, '7000', 10_000), { value: '7000', seenAt: 7000 });
+  assert.equal(aiOpen(observeAi(null, '5000', 10_000), 10_000), true); // already 5 s old
+  assert.deepEqual(observeAi(null, '99999999999999', 10_000), { value: '99999999999999', seenAt: 10_000 }); // worker clock ahead
+  assert.deepEqual(observeAi(null, '1', 10_000), { value: '1', seenAt: 1 }); // far behind (no TTL): open now
+  // with the key's TTL (EX 10), the first value is aged by Redis, whatever the clocks say
+  assert.deepEqual(observeAi(null, '1', 10_000, 8000), { value: '1', seenAt: 8000 }); // written 2 s ago
+  assert.deepEqual(observeAi(null, '99999999999999', 10_000, 9900), { value: '99999999999999', seenAt: 9900 });
+  assert.deepEqual(observeAi(null, '7000', 10_000, 2000), { value: '7000', seenAt: 2000 }); // written 8 s ago
+  assert.deepEqual(observeAi({ value: '1', seenAt: 0 }, '2', 10_000, 9500), { value: '2', seenAt: 9500 }); // a new value, written 0.5 s before this read
+  assert.deepEqual(observeAi(null, '7000', 10_000, -1), { value: '7000', seenAt: 7000 }); // no TTL: its timestamp
+  // later: age = time since the value last changed, whatever the worker's clock says
+  const v = observeAi(null, '99999999999999', 10_000);
+  assert.equal(observeAi(v, '99999999999999', 14_000), v); // unchanged
+  assert.equal(aiOpen(v, 14_999), false);
+  assert.equal(aiOpen(v, 15_000), true); // unchanged for 5 s: open even though the timestamp is "in the future"
+  assert.deepEqual(observeAi(v, '3', 15_000), { value: '3', seenAt: 15_000 }); // a new beat (clock far behind): fresh
+  assert.equal(aiOpen(observeAi(v, '3', 15_000), 15_000), false);
+  const paused = { round: 1, phase: 'drawing' as const, deadlineMs: 100, paused: true, pausedLeftMs: 4200 };
+  assert.equal(due(paused, 10_000), null); // never ends (or starts the next round) while paused
+  assert.equal(due({ ...paused, phase: 'between' }, 10_000), null);
+  assert.equal(timeLeftMs(paused, 10_000), 4200);
+  assert.equal(timeLeftMs({ ...paused, paused: false }, 50), 50);
 });
 
 test('config: REDIS_URL required, integers checked, no default hosts', () => {
