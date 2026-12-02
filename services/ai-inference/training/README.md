@@ -10,6 +10,8 @@ uv run python model_contract.py model.onnx         # contract test, for the dumm
 MODEL_PATH=model.onnx uv run pytest                # same check inside the test suite
 ```
 
+Data (P1-1 step 2): `uv run python download.py` streams QuickDraw *simplified* drawings, keeps the first 12 000 `recognized` drawings per category, rasterizes them with the shared `drawguess_raster.rasterize`, and writes `data/raster/<category>.npy` (uint8 `[n, 28, 28]`, ~9 MB each, ~470 MB in total; `data/` is git-ignored) plus `meta.json`. Only the result touches the disk; finished categories are skipped, so it resumes after an interruption.
+
 `*.onnx` is git-ignored: publish real models as a GitHub release asset.
 
 Training plan (P1-1): PyTorch, ResNet-style CNN following [Escgot/Sketch-Classifier](https://github.com/Escgot/Sketch-Classifier) (MIT; Keras, 30 classes), adapted to 50 classes, NCHW input, raw `logits` output, and trained from simplified strokes through our shared rasterizer instead of `numpy_bitmap`.
