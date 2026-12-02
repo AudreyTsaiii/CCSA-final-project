@@ -81,10 +81,13 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1鈥
   - Acceptance: `make lint` validates every fixture against its schema and fails on an invalid one.
   - Done: `contracts/` is a Node project (`scripts/projects.sh` discovers it), so `make lint` runs `validate.mjs` (valid fixtures pass, every `fixtures/invalid/` line is rejected for the error it names, `fixtures/lenient/` pins the lenient-receiver rule, coverage of every message type, `metrics.json`) and `make test` proves it fails on broken fixtures and schemas. Open questions for B and C are in the PR.
 
-- [ ] **P0.5-2 Mock WebSocket server** (`tools/mock-ws/`) 路 Owner: B 路 Needs: P0.5-1
+- [x] **P0.5-2 Mock WebSocket server** (`tools/mock-ws/`) 路 Owner: B 路 Needs: P0.5-1
   - Small Node server that speaks the contract protocol: rooms, stroke broadcast with `seq`, `lastSeq` replay, a round timer, a fake `ai_guess` every few seconds, and an admin endpoint that sends `reconnect` to all clients (simulates a pod shutdown).
   - Used by: the frontend (P1-4) and k6 (P3-3) until the real game-server is ready.
   - Acceptance: two `wscat` clients in one room see each other's strokes; every message it sends validates against `ws-protocol.schema.json` in its unit tests.
+  - Done (B, 2026-12-02; details in `tools/mock-ws/README.md`): Node 24 + `ws` + `ajv`, in memory. `npm start` serves `ws://127.0.0.1:8090/ws`. Rooms of 8, `seq` echo to the sender, `cid` dedupe, `lastSeq` replay (split into `state` + `stroke` messages above 16 KB), 60 s rounds / 5 s breaks, a fake `ai_guess` every 3 s once something is drawn (right with `P_CORRECT`, scores 10 + seconds left), `ping` every 2 s, the D14 limits and D10 cap, lenient receiver. Admin: `POST /admin/reconnect` (`reconnect` + close `1012`), `POST /admin/ai?available=false|true` (`ai_status`, timer pause, for the frontend banner), `POST /admin/guess?room=鈥, `GET /admin/state`.
+  - Verified: 14 tests (every message sent and received is checked against `ws-protocol.schema.json`, and the server records any violation); two clients against `node src/main.js` saw each other's stroke with `seq` 1 (with the project's `ws` client: fetching `wscat` with `npx` was not allowed in the agent session, so the `wscat` check is left to a human; the commands are in the README). `make test` passes with Node 24.
+  - Human note: this branch starts from lane A's P0.5-1 commit (`contracts/`), so merge A's contracts first.
 
 - [ ] **P0.5-3 Fake AI worker** (`tools/fake-ai/`) 路 Owner: A 路 Needs: P0.5-1
   - Reads `ai:snapshots` in group `ai-workers`, publishes a random `ai_guess` (the secret word with probability `P_CORRECT`), `XACK`s, clears `ai:pending:{room}`, refreshes `ai:last_ok`. Modes via env: `ok`, `slow` (delay), `down` (stops refreshing `ai:last_ok`).

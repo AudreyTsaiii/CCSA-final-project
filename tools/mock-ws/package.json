@@ -1,0 +1,22 @@
+{
+  "name": "drawguess-mock-ws",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mock game-server (P0.5-2): the I1 WebSocket protocol from memory (rooms, seq, lastSeq replay, rounds, fake ai_guess, ping, admin reconnect), for frontend development and load tests.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "drawguess-mock-ws": "src/main.js"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "lint": "node --check src/main.js && node --check src/server.js && node --check src/contract.js && node --check test/mock-ws.test.js",
+    "test": "node --test --test-timeout=60000"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "ws": "8.23.0"
+  }
+}
