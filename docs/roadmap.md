@@ -73,7 +73,7 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
   - Machine-checkable versions of `docs/phase-0.5-design.md` §2–§6 (I1–I5):
     - `ws-protocol.schema.json`: every client→server and server→client message, including the stroke `cid` (D5);
     - `ai-stream.schema.json`: the `ai:snapshots` entry `{room, round, seq}` and the `ai_guess` payload;
-    - `model.md`: the ONNX input/output contract (input name, shape `[N,1,28,28]` float32 (dynamic batch, design §4), normalization, output = 50 scores in `categories.txt` order);
+    - `model.md`: the ONNX input/output contract (input name, shape `[1,1,28,28]` float32, normalization, output = 50 scores in `categories.txt` order);
     - `services.md`: per service, the env vars, port, `/healthz` `/readyz` `/metrics` behaviour and metric names. Start from what the chart already injects (P2-2): `PORT` (8080), `VERSION`, `POD_NAME`, `COMPONENT`, `LOG_LEVEL`, `SNAPSHOT_INTERVAL_MS`, `REDIS_URL`, and libpq's `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD`. Pods run as uid 1000 with a read-only root filesystem (only `/tmp` writable);
     - histogram buckets for `drawguess_stroke_fanout_seconds` and `drawguess_ai_inference_seconds`: `0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2.5`. 0.15 is a boundary so G4's "p99 < 150 ms" reads exactly; the stub and the dashboard already use these;
     - `fixtures/*.jsonl`: example sessions (join, strokes, reconnect with `lastSeq`, `ai_guess`, `ai_status`, `round_end`).
@@ -95,7 +95,7 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
   - Used by: the AI worker (P1-3) until training (P1-1) produces the real model. The real model must pass the same contract test.
   - Acceptance: ONNX Runtime loads it and returns 50 scores for a 28×28 input.
   - Done (B, 2026-12-01): `services/ai-inference/training/` (uv project): `dummy_model.py` writes a Flatten → Gemm model (157 KB, opset 17, IR 9) with the `categories` metadata; `model_contract.py` is the I3 contract test (`check_model`), which the trained model (P1-1) must also pass (`MODEL_PATH=… uv run pytest`). Verified: ONNX Runtime 1.32 loads it and returns `[1, 50]`; 4 tests pass, 2 of them negative cases (wrong input name, category mismatch).
-    - Drafted `contracts/model.md` (the I3 part of P0.5-1) in the same PR; it adds one rule beyond the design: the model's metadata `categories` must equal `categories.txt`, and the worker refuses a mismatch. Needs A's and C's approval.
+    - `contracts/model.md` itself comes from P0.5-1 (lane A). `check_model` is stricter than its contract test: it also requires ONNX opset 17 / IR ≤ 9 (loads on ONNX Runtime ≥ 1.15) and the metadata property `categories` equal to `categories.txt`, so the worker (P1-3) can refuse a model trained on another word list. Proposed for `model.md` in review.
 
 - [x] **P0.5-5 Local dev dependencies** (`make dev-deps`) · Owner: C · Needs: —
   - Redis 8 on `127.0.0.1:16379` and PostgreSQL 18 on `127.0.0.1:15432` (R3), the same images as the chart; `make dev-env` prints the matching `REDIS_URL` / `PG*` exports; `make dev-deps-down` removes them with their data.
