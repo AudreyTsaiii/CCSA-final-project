@@ -15,12 +15,26 @@ dev = [
     "pytest>=8.3",
     "ruff>=0.8",
 ]
+# Only for training on a GPU machine (uv run --group train ...). Not in the default groups,
+# so CI and `make test` never download PyTorch (several GB).
+train = [
+    "torch>=2.9",
+    "onnxscript>=0.5",
+]
 
 [tool.uv]
 package = false
+default-groups = ["dev"]
+
+# CUDA 12.6 wheels run on the lab host's driver 535 (CUDA 12.2) via minor-version compatibility.
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
 
 [tool.uv.sources]
 drawguess-raster = { path = "../raster", editable = true }
+torch = { index = "pytorch-cu126" }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
