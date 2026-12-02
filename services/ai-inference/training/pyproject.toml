@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Offline model work for DrawGuess: dummy model (P0.5-4), training (P1-1), model contract test (I3)"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "drawguess-raster",
     "numpy>=2.1",
     "onnx>=1.17",
     "onnxruntime>=1.20",
@@ -17,6 +18,9 @@ dev = [
 
 [tool.uv]
 package = false
+
+[tool.uv.sources]
+drawguess-raster = { path = "../raster", editable = true }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
