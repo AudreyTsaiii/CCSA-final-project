@@ -5,7 +5,7 @@ Machine-checkable versions of `docs/phase-0.5-design.md` §2–§6 (P0.5-1). For
 | File | Interface | What it holds |
 |---|---|---|
 | `ws-protocol.schema.json` | I1 | Every WebSocket message, both directions: `#/$defs/c2s_<type>` (client → server), `#/$defs/s2c_<type>` (server → client); `clientMessage` / `serverMessage` are `oneOf` entry points; shared shapes (`strokeRecord`, `playerInfo`, `cid`, …) |
-| `ai-stream.schema.json` | I2 | Redis values shared by A and B: `ai:snapshots` and `ai:dead` entries, `room:{id}:strokes` item, field `round` of `room:{id}:state`, `ai:pending:{id}`, `ai:last_ok`, the `room:{id}` Pub/Sub envelope (`aiGuessEnvelope`: what a worker publishes) |
+| `ai-stream.schema.json` | I2 | Redis values shared by A and B: `ai:snapshots` and `ai:dead` entries, `room:{id}:strokes:{team}` item, field `round` of `room:{id}:state`, `ai:pending:{id}:{team}`, `ai:last_ok`, the `room:{id}` Pub/Sub envelope (`aiGuessEnvelope`: what a worker publishes) |
 | `services.schema.json` | I4, I5 | `GET /internal/rooms` response, the JSON log line |
 | `metrics.json` | I4 | Metric names, types, owning service, histogram buckets |
 | `model.md` | I3 | ONNX model input/output |
@@ -18,7 +18,7 @@ Machine-checkable versions of `docs/phase-0.5-design.md` §2–§6 (P0.5-1). For
 
 - **Strict for senders.** Every object in the schemas lists all its fields (`additionalProperties: false`, except the log line). A service validates every message it **sends** against its definition, so a typo such as `colour` fails its own tests.
 - **Lenient for receivers.** A receiver checks that `type` is one of the known names (a fixed list, never a JSON pointer built from input), picks `c2s_<type>` / `s2c_<type>`, drops unknown fields and validates the rest. Unknown `type`s are ignored and logged at debug level. With ajv, drop unknown fields with `removeAdditional: true` (only objects declared `additionalProperties: false`), **never `'all'`**: `'all'` also strips inside the player list's `contains` check and leaves players as `{connected}`. Do not strip through a `oneOf` (`clientMessage`, `serverMessage`, the envelope's `msg`): ajv strips fields while trying the branches that do not match. In Python, read only the fields you know.
-- **`join`: check `proto` first.** `proto` is `const 1`, so a `join` with another `proto` fails the schema; the server answers it with `error unsupported_protocol` (not `bad_message`) before validating the rest.
+- **`join`: check `proto` first.** `proto` is `const 2` (team mode, `docs/phase-0.5-design.md` §10), so a `join` with another `proto` fails the schema; the server answers it with `error unsupported_protocol` (not `bad_message`) before validating the rest.
 - **Ids are compared as exact strings.** `playerId` and the UUID in `cid` are lowercase (as `crypto.randomUUID()` produces); `cid` counters have no leading zeros. Nothing normalizes them.
 - **Pub/Sub.** Workers publish only `ai_guess`, and only workers publish `ai_guess` (`origin` `ai-inference/<pod>`, enforced by `pubsubEnvelope` itself); game-server pods publish with `origin` `game-server/<pod>`.
 - **`ai_guess` is best first.** `guesses` holds exactly the top 3 in non-increasing `confidence`; the owning game-server compares `guesses[0].label` with the word (the validator checks the order in the fixtures).
@@ -36,7 +36,7 @@ One JSON object per line. `ch` says which channel the example is on:
 | `ws` | `dir`: `c2s` \| `s2c`, `msg` | `ws-protocol.schema.json#/$defs/<dir>_<msg.type>` and `clientMessage` / `serverMessage` |
 | `pubsub` | `channel`: `room:<id>`, `msg` (the envelope) | `ai-stream.schema.json#/$defs/pubsubEnvelope`, plus `aiGuessEnvelope` when `origin` is a worker or `msg.type` is `ai_guess` |
 | `stream` | `key`: `ai:snapshots` \| `ai:dead`, `fields` | `snapshotEntry` / `deadEntry` |
-| `redis` | `key`: `room:<id>:strokes` \| `room:<id>:state` with `field` `round` \| `ai:pending:<id>` \| `ai:last_ok`, `value` | `strokeListItem` / `stateRound` / `pendingValue` / `lastOkValue` |
+| `redis` | `key`: `room:<id>:strokes:<team>` \| `room:<id>:state` with `field` `round` \| `ai:pending:<id>:<team>` \| `ai:last_ok`, `value` | `strokeListItem` / `stateRound` / `pendingValue` / `lastOkValue` |
 | `http` | `key`: `GET /internal/rooms`, `value` | `services.schema.json#/$defs/internalRooms` |
 | `log` | `value` | `services.schema.json#/$defs/logLine` |
 
@@ -46,4 +46,4 @@ Services replay `fixtures/*.jsonl` (not the subfolders) as input in their own co
 
 ## Checks
 
-`npm run lint` (`node validate.mjs`, run by `make lint` and CI) compiles the schemas in ajv strict mode, checks every fixture as above (WebSocket examples also fit in one 16 KB frame), requires at least one valid example of every message type, both entry points and every shared shape, checks `metrics.json` and that `services.md` lists the same metric names, and rejects stray files in `fixtures/`. `npm test` proves the validator fails on broken fixtures and schemas, and checks the size caps (256 points, 2000 strokes) at their boundaries.
+`npm run lint` (`node validate.mjs`, run by `make lint` and CI) compiles the schemas in ajv strict mode, checks every fixture as above (WebSocket examples also fit in one 16 KB frame), requires at least one valid example of every message type, both entry points and every shared shape, checks `metrics.json` and that `services.md` lists the same metric names, and rejects stray files in `fixtures/`. `npm test` proves the validator fails on broken fixtures and schemas, and checks the size caps (256 points, 2000 strokes per canvas, so 4000 in `state`) at their boundaries.
