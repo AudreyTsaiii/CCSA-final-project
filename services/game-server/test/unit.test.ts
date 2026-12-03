@@ -79,13 +79,13 @@ test('contract: Pub/Sub messages are read leniently (fixtures replayed as input)
 });
 
 test('parseClient: protocol version, JSON, size and type errors', () => {
-  const join = { type: 'join', proto: 1, room: 'r1', name: 'A', playerId: '0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21' };
+  const join = { type: 'join', proto: 2, room: 'r1', name: 'A', playerId: '0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21' };
   const code = (text: string) => {
     const r = parseClient(text);
     return r.ok ? 'ok' : r.ignore ? 'ignored' : r.code;
   };
   assert.equal(code(JSON.stringify(join)), 'ok');
-  assert.equal(code(JSON.stringify({ ...join, proto: 2 })), 'unsupported_protocol');
+  assert.equal(code(JSON.stringify({ ...join, proto: 1 })), 'unsupported_protocol'); // proto 1 clients are refused
   assert.equal(code(JSON.stringify({ ...join, proto: undefined })), 'unsupported_protocol');
   assert.equal(code('{not json'), 'bad_message');
   assert.equal(code('[1]'), 'bad_message');
