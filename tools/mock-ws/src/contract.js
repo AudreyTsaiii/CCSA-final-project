@@ -14,10 +14,11 @@ strict.addSchema(schema);
 const lenient = new Ajv2020({ strict: true, allErrors: true, removeAdditional: true });
 lenient.addSchema(schema);
 
-export const CLIENT_TYPES = ['join', 'stroke', 'clear', 'chat', 'pong'];
+export const CLIENT_TYPES = ['join', 'stroke', 'clear', 'chat', 'pong', 'pass', 'submit'];
+export const PROTO = 2;
 export const SERVER_TYPES = [
   'state', 'stroke', 'clear', 'chat', 'players', 'round_start', 'round_end',
-  'ai_guess', 'ai_status', 'ping', 'reconnect', 'error',
+  'ai_guess', 'ai_status', 'ping', 'reconnect', 'error', 'turn', 'submitted', 'match_end',
 ];
 
 function get(ajv, def) {
@@ -48,7 +49,7 @@ export function parseClientMessage(text) {
     return { error: 'not a JSON object', code: 'bad_message' };
   }
   if (typeof msg.type !== 'string' || !CLIENT_TYPES.includes(msg.type)) return { ignore: true };
-  if (msg.type === 'join' && msg.proto !== 1) {
+  if (msg.type === 'join' && msg.proto !== PROTO) {
     return { error: `unsupported proto ${JSON.stringify(msg.proto)}`, code: 'unsupported_protocol' };
   }
   const v = get(lenient, `c2s_${msg.type}`);

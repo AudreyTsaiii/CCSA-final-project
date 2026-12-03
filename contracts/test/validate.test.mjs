@@ -124,7 +124,7 @@ test('an ai_guess published by a game-server fails', () => {
     addLine(d, 'fixtures/ai-pipeline.jsonl', {
       ch: 'pubsub',
       channel: 'room:demo-1',
-      msg: { origin: 'game-server/p', msg: { type: 'ai_guess', round: 1, seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.1 }, { label: 'c', confidence: 0.1 }] } },
+      msg: { origin: 'game-server/p', msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.1 }, { label: 'c', confidence: 0.1 }] } },
     }),
   );
   assert.equal(r.status, 1);
@@ -195,11 +195,11 @@ test("receivers strip with removeAdditional: true; 'all' would lose player data"
     for (const f of ['ws-protocol.schema.json', 'ai-stream.schema.json', 'services.schema.json']) {
       ajv.addSchema(JSON.parse(readFileSync(join(here, f), 'utf8')));
     }
-    const msg = { type: 'players', players: [{ playerId: P, name: 'A', score: 1, connected: true, avatar: 'x' }] };
+    const msg = { type: 'players', players: [{ playerId: P, name: 'A', team: 'a', score: 1, connected: true, avatar: 'x' }] };
     ajv.getSchema('https://drawguess.local/contracts/ws-protocol.schema.json#/$defs/s2c_players')(msg);
     return msg.players[0];
   };
-  assert.deepEqual(strip(true), { playerId: P, name: 'A', score: 1, connected: true });
+  assert.deepEqual(strip(true), { playerId: P, name: 'A', team: 'a', score: 1, connected: true });
   assert.deepEqual(strip('all'), { connected: true });
   assert.match(readFileSync(validator, 'utf8'), /makeAjv\(\{ removeAdditional: true \}\)/);
 });
@@ -267,7 +267,7 @@ test('a lenient ai_guess out of order fails', () => {
       why: 'extra field, wrong order',
       ch: 'ws',
       dir: 's2c',
-      msg: { type: 'ai_guess', round: 1, seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }], model: 'v2' },
+      msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }], model: 'v2' },
     }),
   );
   assert.equal(r.status, 1);
@@ -300,7 +300,7 @@ test('guesses out of order fail', () => {
     addLine(d, 'fixtures/session-basic.jsonl', {
       ch: 'ws',
       dir: 's2c',
-      msg: { type: 'ai_guess', round: 1, seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }] },
+      msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }] },
     }),
   );
   assert.equal(r.status, 1);
@@ -347,12 +347,12 @@ test('lenient fixtures: no unknown field, or an unknown type not marked ignored,
 
 test('a WebSocket example larger than one 16 KB frame fails', () => {
   const points = Array.from({ length: 256 }, () => [0.123456789012345, 0.987654321098765]);
-  const strokes = Array.from({ length: 4 }, (_, i) => ({ seq: i + 1, cid: `${P}:${i}`, by: P, points, color: '#000000', width: 4 }));
+  const strokes = Array.from({ length: 4 }, (_, i) => ({ seq: i + 1, team: 'a', cid: `${P}:${i}`, by: P, points, color: '#000000', width: 4 }));
   const r = withCopy((d) =>
     addLine(d, 'fixtures/session-basic.jsonl', {
       ch: 'ws',
       dir: 's2c',
-      msg: { type: 'state', room: 'demo-1', you: { playerId: P }, round: 1, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], strokes, seq: 4 },
+      msg: { type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes, seq: 4, pendingSubmit: null, turn: null },
     }),
   );
   assert.equal(r.status, 1);
@@ -370,8 +370,8 @@ test('size caps: 256 points and 2000 strokes are the limits', async () => {
   const stroke = (n) => ({ type: 'stroke', cid: `${P}:1`, points: Array.from({ length: n }, () => [0.5, 0.5]), color: '#000000', width: 4 });
   assert.equal(def('c2s_stroke')(stroke(256)), true);
   assert.equal(def('c2s_stroke')(stroke(257)), false);
-  const rec = { seq: 1, cid: `${P}:1`, by: P, points: [[0.5, 0.5]], color: '#000000', width: 4 };
-  const state = (n) => ({ type: 'state', room: 'demo-1', you: { playerId: P }, round: 1, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], strokes: Array(n).fill(rec), seq: n });
+  const rec = { seq: 1, team: 'a', cid: `${P}:1`, by: P, points: [[0.5, 0.5]], color: '#000000', width: 4 };
+  const state = (n) => ({ type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes: Array(n).fill(rec), seq: n, pendingSubmit: null, turn: null });
   assert.equal(def('s2c_state')(state(2000)), true);
   assert.equal(def('s2c_state')(state(2001)), false);
 });
@@ -388,13 +388,13 @@ test('length limits added by the contracts sit at their boundaries', async () =>
     assert.equal(v(file, name, make(max)), true, `${name} at ${max}`);
     assert.equal(v(file, name, make(max + 1)), false, `${name} at ${max + 1}`);
   };
-  pair('ws-protocol.schema.json', 's2c_round_start', (n) => ({ type: 'round_start', round: 1, word: s(n), durationMs: 1 }), 64);
-  const g = (n) => ({ type: 'ai_guess', round: 1, seq: 1, guesses: [{ label: s(n), confidence: 1 }, { label: 'b', confidence: 0 }, { label: 'c', confidence: 0 }] });
+  pair('ws-protocol.schema.json', 's2c_round_start', (n) => ({ type: 'round_start', round: 1, matchRound: 1, matchRounds: 5, word: s(n), durationMs: 1 }), 64);
+  const g = (n) => ({ type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: s(n), confidence: 1 }, { label: 'b', confidence: 0 }, { label: 'c', confidence: 0 }] });
   pair('ws-protocol.schema.json', 's2c_ai_guess', g, 64);
   pair('ws-protocol.schema.json', 's2c_reconnect', (n) => ({ type: 'reconnect', reason: s(n) }), 200);
   pair('ws-protocol.schema.json', 's2c_error', (n) => ({ type: 'error', code: 'bad_message', message: s(n) }), 200);
   pair('ws-protocol.schema.json', 's2c_chat', (n) => ({ type: 'chat', by: P, name: 'A', text: s(n), ts: 1 }), 200);
-  pair('ai-stream.schema.json', 'deadEntry', (n) => ({ room: 'r', round: '1', seq: '1', enqueuedAt: '1', reason: s(n) }), 200);
+  pair('ai-stream.schema.json', 'deadEntry', (n) => ({ room: 'r', team: 'a', round: '1', seq: '1', enqueuedAt: '1', reason: s(n) }), 200);
   pair('ws-protocol.schema.json', 'c2s_clear', (n) => ({ type: 'clear', cid: `${P}:${'1'.repeat(n)}` }), 15);
   assert.equal(v('ws-protocol.schema.json', 'c2s_clear', { type: 'clear', cid: `${P}:0` }), true);
 });
