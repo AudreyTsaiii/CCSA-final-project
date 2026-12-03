@@ -32,6 +32,8 @@ The chart provides these; a new variable is added here first (contract change), 
 | `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD` | game-server | libpq names, read natively by `pg`; password from the generated Secret |
 | `SNAPSHOT_INTERVAL_MS` | game-server | `1000` (ConfigMap) |
 | `MODEL_PATH` | ai-inference | `/app/model/model.onnx` (not in the chart yet: to be added) |
+| `CATEGORIES_PATH` | ai-inference | path of `categories.txt` inside the image (optional; set by the Dockerfile, P1-5) |
+| `ORT_INTRA_OP_THREADS` | ai-inference | `1` (optional, D12; ONNX Runtime threads per replica) |
 
 ## Per service
 
