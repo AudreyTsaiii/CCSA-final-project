@@ -17,7 +17,7 @@ const INIT_RETRY_MS = 2000;
 
 export async function startServer(cfg: Config, log: Log) {
   const metrics = createMetrics();
-  const store = createStore({ redisUrl: cfg.redisUrl, keyPrefix: cfg.keyPrefix, pod: cfg.pod, staleMs: CONNECTED_TTL_MS, strokeCap: cfg.strokeCap, pointsCap: cfg.pointsCap, aiDelayMs: cfg.aiDelayMs });
+  const store = createStore({ redisUrl: cfg.redisUrl, keyPrefix: cfg.keyPrefix, pod: cfg.pod, staleMs: CONNECTED_TTL_MS, strokeCap: cfg.strokeCap, pointsCap: cfg.pointsCap, aiDelayMs: cfg.aiDelayMs, abandonedMs: cfg.abandonedMs });
   store.cmd.on('error', (e: Error) => log('warn', 'redis error', { error: e.message }));
   store.sub.on('error', (e: Error) => log('warn', 'redis subscriber error', { error: e.message }));
   const pgMissing = cfg.pgEnabled && !cfg.pgConfigured;

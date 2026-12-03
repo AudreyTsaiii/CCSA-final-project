@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
-import { parseClient, readServer, MAX_FRAME_BYTES, type ClientMessage, type Join } from './contract.ts';
+import { parseClient, readServer, MAX_FRAME_BYTES, type ClientMessage, type Join, type Ready, type Start, type TeamMsg } from './contract.ts';
 import { createLimiter } from './ratelimit.ts';
 import { AI_STALE_MS, CONNECTED_TTL_MS, MATCH_ROUNDS, aiOpen as circuitOpen, due, observeAi, pickWord, timeLeftMs, type AiView, type Team } from './room.ts';
 import type { Config } from './config.ts';
@@ -183,10 +183,6 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     c.ws.close(1012, 'reconnect');
   }
 
-  async function publishPlayers(room: string) {
-    await store.publishPlayers(room, now());
-  }
-
   // ---- Pub/Sub fan-out ------------------------------------------------------------------
   // Whether a joined client should get this message, given what it already has.
   function wanted(conn: Conn, msg: ServerMsg): boolean {
@@ -331,7 +327,8 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       // messages wait in the queue, and a full queue means Redis is slow (1013), not a flood.
       if (conn.rateClosed) return; // closing: nothing more is accepted
       const limited = (kind: 'frame' | 'draw' | 'chat', message: string) => {
-        const verdict = conn.limit(kind, arrived);
+        // the monotonic clock: a wall-clock jump back (WSL corrects it by ~1 s) must not make the window look full
+        const verdict = conn.limit(kind, mono());
         if (verdict === 'close') {
           // messages accepted before are still handled, then the socket closes with 1008
           conn.rateClosed = true;
@@ -404,7 +401,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       seatLost(conn, await store.chat(j.room, j.playerId, conn.token, { type: 'chat', by: j.playerId, name: j.name, text: msg.text, ts: now() }));
       return;
     }
-    if (msg.type === 'ready' || msg.type === 'start' || msg.type === 'team') return sendError(conn, 'match_in_progress', 'the lobby is not implemented yet'); // stage 2
+    if (msg.type === 'ready' || msg.type === 'start' || msg.type === 'team') return lobby(conn, j, msg);
     // stroke / clear: `by` is the connection's player; the cid is stored as sent (D5) and must be
     // this player's, so nobody can take another player's cid and get theirs dropped
     if (!msg.cid.startsWith(`${j.playerId}:`)) return sendError(conn, 'bad_message', 'cid must start with your playerId');
@@ -425,6 +422,19 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     if (seq === -2) return dropForReplay(conn, 'room state expired');
     seatLost(conn, seq);
     // seq 0: a cid already seen this round, dropped (design §2)
+  }
+  // The lobby (C's rules on PR #2): the script checks the seat, the phase, the host and the
+  // conditions, changes the room and publishes players (and round_start for start).
+  async function lobby(conn: Conn, j: Joined, msg: Ready | Start | TeamMsg) {
+    const value = msg.type === 'team' ? msg.team : msg.type === 'ready' ? (msg.ready ? '1' : '0') : '';
+    const r = await store.lobby(j.room, msg.type, j.playerId, conn.token, now(), value, twoWords(null), cfg.roundMs, aiOpen === true);
+    if (r === -7) return sendError(conn, 'match_in_progress', 'only in the lobby, between matches');
+    if (r === -8) return sendError(conn, 'team_full', 'that team has 4 players');
+    if (r === -9) return sendError(conn, 'not_host', 'only the host can start');
+    if (r === -10) return sendError(conn, 'not_ready', 'everyone must be ready and each team needs a player');
+    if (r === -2) return dropForReplay(conn, 'room state expired');
+    if (r === 1 && msg.type === 'start') log('info', 'match started', { room: j.room });
+    seatLost(conn, r);
   }
   // -3: the seat is gone (join again); -4: a newer connection of the player has it (4001)
   function seatLost(conn: Conn, code: number) {
@@ -479,7 +489,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       conn.backlogBytes = 0;
       if (byPlayer.get(key) === conn) byPlayer.delete(key);
       // frees the seat only if this connection holds it (the token decides), then tells the room
-      if (joinSent && (await store.leave(room, playerId, conn.token).catch(() => false))) await publishPlayers(room).catch(() => {});
+      if (joinSent) await store.leave(room, playerId, conn.token, now()).catch(() => false); // publishes players if it freed the seat
       conn.seat = null;
       // not awaited: it waits for the room's subscription, which may be what failed
       void forgetRoomIfEmpty(room).catch(() => {});
@@ -499,20 +509,22 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
         return;
       }
       joinSent = true;
-      const result = await store.join(room, playerId, name, conn.token, now(), twoWords(null), cfg.roundMs, aiOpen === true);
+      const result = await store.join(room, playerId, name, conn.token, now()); // publishes players
       if (result.result === 'full') {
         await undo();
         armJoinTimer(conn); // may still join another room
-        return sendError(conn, 'room_full', `room ${room} is full (8 players, 4 per team)`);
+        return sendError(conn, 'room_full', `room ${room} is full (8 players, 4 per team; seats of a running match are kept)`);
       }
-      const team = result.team;
-      conn.team = team;
-      conn.seat = { room, playerId, name };
+      conn.team = result.team;
+      conn.seat = { room, playerId, name }; // from now on players messages update conn.team
       await replaySlot();
       slot = true;
       if (conn.ws.readyState !== WebSocket.OPEN) throw new Error('socket closed while waiting to join');
-      const [snap, players] = await Promise.all([store.snapshotForJoin(room, team), store.players(room, now())]);
+      const [snap, players] = await Promise.all([store.snapshotForJoin(room, playerId), store.players(room, now())]);
       if (!snap.state) throw new Error('room state missing right after join');
+      // the team as Redis has it now (a start or a match end may have come after the join script)
+      const team = snap.team;
+      conn.team = team;
       const cut = setTimeout(() => conn.ws.terminate(), REPLAY_TOTAL_MS); // frees the slot in time
       try {
         await sendState(conn, room, playerId, team, snap.state, snap.seq, snap.strokes, players);
@@ -544,7 +556,6 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       conn.backlog = [];
       conn.backlogBytes = 0;
       for (const text of late) deliver(conn, JSON.parse(text) as ServerMsg, text);
-      await publishPlayers(room);
       log('info', 'player joined', { room, playerId, lastSeq: msg.lastSeq ?? null });
     } catch (e) {
       if (slot) releaseReplay();
@@ -637,7 +648,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     if (byPlayer.get(key) === conn) byPlayer.delete(key);
     try {
       // frees the seat only if this connection still holds it (not after a reconnect elsewhere)
-      if (!shuttingDown && (await store.leave(j.room, j.playerId, conn.token))) await publishPlayers(j.room);
+      if (!shuttingDown) await store.leave(j.room, j.playerId, conn.token, now()); // publishes players if it freed the seat
     } finally {
       await forgetRoomIfEmpty(j.room);
     }
@@ -720,13 +731,12 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
         if (n - c.lastHeard <= CONNECTED_TTL_MS) heard.push({ playerId: c.seat.playerId, token: c.token, lastHeard: c.lastHeard });
       }
       work.push(
-        store.renew(room, heard, n).then(async ({ replaced, lost, relisted }) => {
+        store.renew(room, heard, n).then(({ replaced, lost }) => {
           recovered('presence');
           for (const c of entry.conns) {
             if (replaced.has(c.token)) c.ws.close(REPLACED, 'replaced by a newer connection');
             else if (lost.has(c.token)) dropForReplay(c, 'seat lost; join again');
           }
-          if (relisted) await publishPlayers(room); // a player whose seat had expired is back
         }),
       );
     }

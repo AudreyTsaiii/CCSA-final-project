@@ -1,7 +1,7 @@
 // Configuration from the environment only (contracts/services.md). No hard-coded hosts or
 // ports: local runs get REDIS_URL / PG* from `make dev-env` (Redis 16379, PostgreSQL 15432).
 import os from 'node:os';
-import { MAX_POINTS, MAX_STROKES } from './room.ts';
+import { ABANDONED_MS, MAX_POINTS, MAX_STROKES } from './room.ts';
 
 export type Config = {
   port: number;
@@ -21,6 +21,7 @@ export type Config = {
   breakMs: number; // design §9: 5 s; overridable for tests only
   strokeCap: number; // D10: 2000 strokes per canvas; overridable for tests only
   pointsCap: number; // points per canvas (bounds the worker's raster time, PR #1 Q12); provisional
+  abandonedMs: number; // a match nobody is connected to this long goes back to the lobby; overridable for tests only
 };
 
 function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number, max: number): number {
@@ -52,5 +53,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     breakMs: int(env, 'BREAK_MS', 5000, 100, 60_000),
     strokeCap: int(env, 'STROKE_CAP', MAX_STROKES, 1, MAX_STROKES),
     pointsCap: int(env, 'POINTS_CAP', MAX_POINTS, 1, 1_000_000),
+    abandonedMs: int(env, 'ABANDONED_MS', ABANDONED_MS, 0, 3_600_000),
   };
 }
