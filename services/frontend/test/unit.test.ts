@@ -7,7 +7,8 @@ import { BACKOFF, backoffDelay } from '../src/backoff.ts';
 import { Board } from '../src/board.ts';
 import { Countdown, formatClock } from '../src/countdown.ts';
 import { CidSource, Outbox } from '../src/outbox.ts';
-import { MAX_POINTS, PROTO, parseServerMessage, type StrokeRecord } from '../src/protocol.ts';
+import { MAX_POINTS, PROTO, isCorrect, parseServerMessage, type StrokeRecord, type TurnInfo } from '../src/protocol.ts';
+import { action, legs, type ActionInput } from '../src/relay.ts';
 import { CHUNK_MS, StrokeBuilder, normalize } from '../src/strokeBuilder.ts';
 
 const schema = JSON.parse(readFileSync(new URL('../../../contracts/ws-protocol.schema.json', import.meta.url), 'utf8'));
@@ -21,7 +22,7 @@ function valid(def: string, msg: unknown): void {
 
 const ME = randomUUID();
 const rec = (seq: number, by = ME, cid = `${by}:${seq}`): StrokeRecord => ({
-  seq, cid, by, points: [[0.1, 0.1]], color: '#141416', width: 4,
+  seq, team: 'a', cid, by, points: [[0.1, 0.1]], color: '#141416', width: 4,
 });
 
 describe('backoff (D11)', () => {
@@ -72,15 +73,6 @@ describe('board', () => {
     b.clear(4);
     b.add(rec(5));
     assert.deepEqual(b.strokes.map((s) => s.seq), [5]);
-  });
-
-  test('a replay with a gap means a clear happened while away', () => {
-    const b = new Board();
-    b.reset([rec(1), rec(2)]);
-    b.applyReplay(2, 5, [rec(4), rec(5)]); // seq 3 was a clear
-    assert.deepEqual(b.strokes.map((s) => s.seq), [4, 5]);
-    b.applyReplay(5, 7, [rec(6), rec(7)]); // no gap: just appended
-    assert.deepEqual(b.strokes.map((s) => s.seq), [4, 5, 6, 7]);
   });
 
   test('view paints pending strokes on top; a pending clear hides what it saw', () => {
@@ -154,11 +146,69 @@ describe('protocol', () => {
     valid('c2s_clear', { type: 'clear', cid: new CidSource(ME).next() });
     valid('c2s_chat', { type: 'chat', text: 'hi' });
     valid('c2s_pong', { type: 'pong', t: Date.now() });
+    valid('c2s_pass', { type: 'pass', cid: new CidSource(ME).next() });
+    valid('c2s_submit', { type: 'submit', cid: new CidSource(ME).next() });
   });
 
   test('lenient receiver: unknown types and bad JSON are ignored', () => {
     assert.equal(parseServerMessage('{"type":"future_thing"}'), null);
     assert.equal(parseServerMessage('not json'), null);
     assert.equal(parseServerMessage('{"type":"ping","t":1,"extra":true}')?.type, 'ping');
+  });
+});
+
+const [P1, P2, P3] = [randomUUID(), randomUUID(), randomUUID()];
+const NAMES = new Map([[ME, 'Alice'], [P1, 'Chen'], [P2, 'Eve'], [P3, 'Bob']]);
+const turn = (order: string[], index: number, leftMs = 4000, durationMs = 6666): TurnInfo => ({
+  round: 3, team: 'a', order, index, drawer: order[index], cause: 'round_start', durationMs, leftMs,
+});
+
+describe('relay strip', () => {
+  test('done, drawing, next; the last one submits; max time per leg', () => {
+    const l = legs(turn([P1, P2, ME], 1, 3333), 3333, NAMES, ME);
+    assert.deepEqual(l.map((x) => x.state), ['done', 'drawing', 'next']);
+    assert.deepEqual(l.map((x) => x.status), ['done', 'drawing', 'last · submits']);
+    assert.equal(l[0].label, '1 / 3 · max 0:07');
+    assert.equal(l[2].label, '3 / 3 · until the end');
+    assert.equal(l[2].name, 'Alice (you)');
+    assert.equal(l[1].pct, 50);
+    assert.deepEqual(legs(null, 0, NAMES, ME), []);
+  });
+});
+
+describe('the big button', () => {
+  const base: ActionInput = {
+    connected: true, phase: 'drawing', turn: null, me: ME, names: NAMES, pending: null,
+    sinceSubmitMs: Infinity, canvasEmpty: false, turnLeftMs: 4000,
+  };
+
+  test('my turn in the middle: pass to the next drawer', () => {
+    const a = action({ ...base, turn: turn([P1, ME, P2], 1) });
+    assert.deepEqual([a.kind, a.enabled, a.label], ['pass', true, 'Done — pass to Eve']);
+    assert.match(a.hint, /Eve draws last and submits/);
+  });
+
+  test('last drawer: submit, unless waiting, too soon or empty', () => {
+    const t = turn([P1, ME], 1);
+    assert.deepEqual([action({ ...base, turn: t }).kind, action({ ...base, turn: t }).label], ['submit', 'Submit to the AI']);
+    assert.equal(action({ ...base, turn: t, submits: 1 }).label, 'Submit again');
+    assert.equal(action({ ...base, turn: t, pending: 9 }).enabled, false);
+    assert.equal(action({ ...base, turn: t, sinceSubmitMs: 1200 }).label, 'Submit again in 2 s');
+    assert.equal(action({ ...base, turn: t, canvasEmpty: true }).enabled, false);
+  });
+
+  test('not my turn, offline, between rounds, joined mid-round', () => {
+    const w = action({ ...base, turn: turn([P1, P2, ME], 0) });
+    assert.deepEqual([w.enabled, w.label, w.hint], [false, 'Chen is drawing', 'you draw last and submit']);
+    assert.equal(action({ ...base, turn: turn([P1, ME], 0) }).hint, 'your turn is next: you draw last and submit');
+    assert.equal(action({ ...base, turn: turn([ME, P1], 1) }).hint, 'your part is done · help in the chat');
+    assert.equal(action({ ...base, connected: false }).label, 'Reconnecting…');
+    assert.equal(action({ ...base, phase: 'between' }).label, 'Waiting for the next round');
+    assert.equal(action({ ...base }).label, 'You join the relay next round');
+  });
+
+  test('a guess is right when the top label is the word, case-insensitive', () => {
+    assert.equal(isCorrect([{ label: 'Cat', confidence: 0.6 }], 'cat'), true);
+    assert.equal(isCorrect([{ label: 'dog', confidence: 0.6 }, { label: 'cat', confidence: 0.3 }], 'cat'), false);
   });
 });

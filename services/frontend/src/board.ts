@@ -28,22 +28,6 @@ export class Board {
     return this.#strokes;
   }
 
-  /**
-   * After a replay (join with lastSeq) the server sends strokes but not clears. In proto 1
-   * every seq is a stroke or a clear, so a seq in (lastSeq, seq] missing from the replay
-   * means a clear happened while we were away; the newest missing seq is that clear.
-   */
-  applyReplay(lastSeq: number, seq: number, replay: readonly StrokeRecord[]): void {
-    const have = new Set(replay.map((s) => s.seq));
-    for (let n = seq; n > lastSeq; n -= 1) {
-      if (!have.has(n)) {
-        this.clear(n);
-        break;
-      }
-    }
-    for (const s of replay) this.add(s);
-  }
-
   /** What to paint: confirmed strokes, then the strokes still in the outbox. */
   view(pending: readonly OutboxEntry[]): StrokeFields[] {
     let hideUpTo = 0;

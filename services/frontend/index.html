@@ -12,14 +12,21 @@
         <h1>DrawGuess</h1>
         <label>Your name <input id="join-name" maxlength="20" required autocomplete="nickname" /></label>
         <label>Room <input id="join-room" maxlength="32" required pattern="[a-z0-9-]{1,32}" /></label>
-        <p class="hint">Room: lowercase letters, digits and "-". Share the page link to play together.</p>
+        <p class="hint">Room: lowercase letters, digits and "-". Share the page link to play together; you join the smaller team.</p>
         <button type="submit" class="primary">Join</button>
       </form>
     </dialog>
 
     <header class="topbar">
       <div class="brand">DrawGuess <span id="room-label" class="mono"></span></div>
-      <div class="round"><span class="mono muted">Round</span> <b id="round">–</b></div>
+      <div class="scoreboard" aria-label="Score">
+        <div class="team-score team-a"><span id="name-a" class="mono">Team A</span><b id="score-a">0</b></div>
+        <div class="match">
+          <div class="mono muted small">Round <span id="match-round">–</span> / <span id="match-rounds">5</span></div>
+          <div id="dots" class="dots"></div>
+        </div>
+        <div class="team-score team-b"><b id="score-b">0</b><span id="name-b" class="mono">Team B</span></div>
+      </div>
       <div class="status"><span id="status-dot" class="dot"></span><span id="status" class="mono">connecting</span></div>
     </header>
 
@@ -39,24 +46,32 @@
           </div>
         </div>
 
+        <div id="relay" class="relay" aria-label="Drawing order"></div>
+
         <div class="canvas-wrap">
-          <canvas id="canvas" aria-label="Shared drawing canvas"></canvas>
-          <div id="round-over" class="overlay" hidden></div>
+          <div class="mono muted small canvas-label">Your team's canvas · the other team cannot see it</div>
+          <canvas id="canvas" aria-label="Your team's canvas"></canvas>
+          <div id="overlay" class="overlay" hidden><div id="overlay-text"></div></div>
         </div>
 
-        <div role="toolbar" aria-label="Drawing tools" class="tools">
+        <div id="watching" class="watching" hidden></div>
+        <div role="toolbar" aria-label="Drawing tools" id="tools" class="tools">
           <div id="swatches" class="swatches"></div>
           <label class="custom" title="Custom colour"><input id="custom-color" type="color" value="#141416" /></label>
           <label class="width mono">Size <input id="width" type="range" min="1" max="20" value="4" /></label>
           <button id="clear" type="button">Clear</button>
         </div>
-        <div id="pending" class="mono muted small"></div>
+
+        <button id="action" type="button" class="action" disabled>Waiting for the round</button>
+        <div id="action-hint" class="mono muted small center"></div>
+        <div id="pending" class="mono muted small center"></div>
       </section>
 
       <aside class="side">
         <section class="card">
-          <div class="card-head"><span class="mono">AI guesses</span><span id="guess-note" class="mono muted"></span></div>
-          <ol id="guesses" class="guesses"><li class="muted">Waiting for the first guess…</li></ol>
+          <div class="card-head"><span class="mono">AI result</span><span id="guess-note" class="mono muted"></span></div>
+          <div id="verdict" class="verdict">Nothing submitted yet</div>
+          <ol id="guesses" class="guesses"></ol>
         </section>
         <section class="card">
           <div class="card-head"><span class="mono">Players</span></div>

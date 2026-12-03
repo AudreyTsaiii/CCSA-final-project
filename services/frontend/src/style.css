@@ -6,6 +6,9 @@
   --muted: #9a9aa3;
   --accent: #d4ff3f;
   --red: #ff4d4f;
+  --team-a: #ebb8b7;
+  --team-b: #5ba8ff;
+  --mine: var(--team-a);
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -47,8 +50,17 @@ input {
   border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 800; font-size: 18px; flex: 1; }
+.status { flex: 1; justify-content: flex-end; }
 .brand .mono { font-weight: 400; font-size: 13px; color: var(--muted); margin-left: 8px; }
 .status { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.scoreboard { display: flex; align-items: center; gap: 20px; }
+.team-score { display: flex; align-items: baseline; gap: 10px; font-size: 13px; }
+.team-score b { font-size: 30px; font-variant-numeric: tabular-nums; }
+.team-a { color: var(--team-a); }
+.team-b { color: var(--team-b); }
+.match { text-align: center; }
+.dots { display: flex; gap: 6px; justify-content: center; margin-top: 4px; }
+.dots span { width: 10px; height: 10px; border-radius: 50%; background: #232327; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .dot.on { background: var(--accent); }
 
@@ -83,7 +95,19 @@ input {
 .bar > div.low { background: var(--red); }
 .tag { font-size: 12px; margin-top: 4px; text-transform: uppercase; color: var(--accent); }
 
+.relay { display: flex; flex-wrap: wrap; gap: 8px; }
+.relay:empty { display: none; }
+.leg { flex: 1 1 140px; min-width: 0; display: flex; flex-direction: column; gap: 4px; border-radius: 12px; padding: 10px 14px; border: 1px solid var(--line); }
+.leg.now { border-color: var(--ink); background: var(--panel); }
+.leg.done { opacity: 0.55; }
+.leg-top { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
+.leg-state { font-weight: 700; }
+.leg.now .leg-state { color: var(--accent); }
+.leg-name { font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leg-bar { height: 3px; background: #232327; border-radius: 2px; overflow: hidden; }
+.leg-bar > div { height: 100%; background: var(--mine); }
 .canvas-wrap { position: relative; align-self: center; width: 100%; max-width: 560px; }
+.canvas-label { margin-bottom: 6px; }
 canvas {
   display: block;
   width: 100%;
@@ -92,7 +116,10 @@ canvas {
   border-radius: 16px;
   touch-action: none;
   cursor: crosshair;
+  outline: 2px solid var(--mine);
+  outline-offset: 3px;
 }
+canvas.locked { cursor: not-allowed; }
 .overlay {
   position: absolute;
   inset: 0;
@@ -104,8 +131,26 @@ canvas {
   font-size: 22px;
   font-weight: 800;
   padding: 24px;
+  top: 24px;
 }
+.overlay .big { display: block; font-size: 44px; margin: 6px 0; }
+.overlay .note { display: block; font-size: 14px; font-weight: 400; color: var(--muted); }
 
+.tools.off { opacity: 0.35; pointer-events: none; }
+.watching { text-align: center; color: #b4b4bb; font-size: 14px; }
+.center { text-align: center; }
+.action {
+  align-self: center;
+  width: min(560px, 100%);
+  padding: 16px;
+  font-size: 17px;
+  font-weight: 800;
+  border-radius: 14px;
+  border: 0;
+  background: var(--accent);
+  color: #0e0e10;
+}
+.action:disabled { background: #232327; color: var(--muted); cursor: default; }
 .tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 16px; }
 .swatches { display: flex; gap: 8px; }
 .swatch {
@@ -123,13 +168,15 @@ canvas {
 .side { display: flex; flex-direction: column; gap: 16px; }
 .card { border: 1px solid var(--ink); border-radius: 14px; padding: 14px 16px; }
 .card-head { display: flex; justify-content: space-between; font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; margin-bottom: 10px; }
+.verdict { font-weight: 700; margin-bottom: 10px; }
 .guesses { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .guesses li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
 .guesses li:first-child .g-label { font-size: 24px; font-weight: 800; }
 .guesses .g-bar { grid-column: 1 / -1; height: 3px; background: #4a4a52; border-radius: 2px; }
 .guesses li:first-child .g-bar { background: var(--ink); }
 .players { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.players li { display: flex; justify-content: space-between; }
+.players li { display: flex; justify-content: space-between; gap: 8px; }
+.players .team-tag { font-size: 11px; margin-right: 6px; }
 .players li.off { opacity: 0.45; }
 .chat { display: flex; flex-direction: column; }
 .chat-log { list-style: none; margin: 0 0 10px; padding: 0; max-height: 220px; overflow-y: auto; font-size: 14px; }

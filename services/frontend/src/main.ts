@@ -2,16 +2,19 @@ import { GameClient, type Status } from './client.ts';
 import { Countdown, formatClock } from './countdown.ts';
 import { Painter } from './painter.ts';
 import {
-  CHAT_MAX, NAME_MAX, ROOM_PATTERN,
-  type Guess, type PlayerInfo, type ServerMsg, type StrokeFields,
+  CHAT_MAX, NAME_MAX, ROOM_PATTERN, SUBMIT_GAP_MS, isCorrect,
+  type Guess, type PlayerInfo, type ServerMsg, type StrokeFields, type Team, type TeamScores,
 } from './protocol.ts';
+import { action, legs } from './relay.ts';
 import { StrokeBuilder, normalize } from './strokeBuilder.ts';
 
 const PALETTE = [
   '#141416', '#8D99AE', '#E63946', '#FB8500', '#FFB703',
   '#2A9D8F', '#2EC4B6', '#4361EE', '#7B2CBF', '#F72585',
 ];
-const LOW_MS = 10_000;
+const TEAM_NAME: Record<Team, string> = { a: 'Team A', b: 'Team B' };
+const TEAM_COLOR: Record<Team, string> = { a: '#EBB8B7', b: '#5BA8FF' };
+const LOW_MS = 5_000;
 
 const $ = <T extends HTMLElement>(id: string) => {
   const el = document.getElementById(id);
@@ -60,10 +63,21 @@ function askToJoin(): Promise<{ room: string; name: string }> {
 }
 
 // ---- page state ---------------------------------------------------------------------
-const countdown = new Countdown();
-let phase: 'drawing' | 'between' = 'between';
-let roundMs = 60_000;
-let players: PlayerInfo[] = [];
+const roundClock = new Countdown();
+const turnClock = new Countdown();
+const g = {
+  phase: 'between' as 'drawing' | 'between',
+  word: '',
+  roundMs: 20_000,
+  matchRound: 0,
+  matchRounds: 5,
+  teamScores: { a: 0, b: 0 } as TeamScores,
+  results: [] as (Team | null)[], // winner per round of this match, as seen by this page
+  players: [] as PlayerInfo[],
+  pending: null as number | null,
+  lastSubmitAt: 0,
+  submits: 0,
+};
 let color = PALETTE[0];
 let width = 4;
 
@@ -71,6 +85,10 @@ const painter = new Painter($<HTMLCanvasElement>('canvas'));
 const builder = new StrokeBuilder();
 let client: GameClient;
 let dirty = true;
+
+const names = () => new Map(g.players.map((p) => [p.playerId, p.name]));
+const myTeam = (): Team => client?.team ?? 'a';
+const canDraw = () => g.phase === 'drawing' && client?.myTurn && !roundClock.paused;
 
 function repaint(): void {
   dirty = true;
@@ -87,65 +105,135 @@ function frame(): void {
   requestAnimationFrame(frame);
 }
 
-function renderTimer(): void {
-  const left = countdown.left(Date.now());
-  const low = phase === 'drawing' && left <= LOW_MS && !countdown.paused;
+// ---- rendering ----------------------------------------------------------------------
+function renderScore(): void {
+  const mine = myTeam();
+  document.documentElement.style.setProperty('--mine', TEAM_COLOR[mine]);
+  for (const t of ['a', 'b'] as Team[]) {
+    $(`score-${t}`).textContent = String(g.teamScores[t]);
+    $(`name-${t}`).textContent = `${TEAM_NAME[t]}${t === mine ? ' · you' : ''}`;
+  }
+  $('match-round').textContent = g.matchRound ? String(g.matchRound) : '–';
+  $('match-rounds').textContent = String(g.matchRounds);
+  const dots = $('dots');
+  dots.replaceChildren(...Array.from({ length: g.matchRounds }, (_, i) => {
+    const d = document.createElement('span');
+    const r = g.results[i];
+    if (r) d.style.background = TEAM_COLOR[r];
+    else if (r === null) d.style.background = '#4A4A52';
+    else if (i === g.matchRound - 1 && g.phase === 'drawing') d.style.background = '#9A9AA3';
+    return d;
+  }));
+}
+
+/** Everything that changes with time or turn: clocks, relay strip, tools, the big button. */
+function renderLive(): void {
+  if (!client) return;
+  const now = Date.now();
+  const left = roundClock.left(now);
+  const low = g.phase === 'drawing' && left <= LOW_MS && !roundClock.paused;
   const clock = $('timer');
   clock.textContent = formatClock(left);
   clock.classList.toggle('low', low);
   const bar = $('timer-bar');
-  bar.style.width = phase === 'drawing' ? `${Math.min(100, (left / roundMs) * 100)}%` : '0%';
+  bar.style.width = g.phase === 'drawing' ? `${Math.min(100, (left / g.roundMs) * 100)}%` : '0%';
   bar.classList.toggle('low', low);
   const tag = $('timer-tag');
-  tag.hidden = !((countdown.paused && phase === 'drawing') || phase === 'between');
-  tag.textContent = phase === 'between' ? 'next round' : 'paused';
+  const paused = roundClock.paused && g.phase === 'drawing';
+  tag.hidden = !(paused || low || g.phase === 'between');
+  tag.textContent = g.phase === 'between' ? 'next round' : paused ? 'paused' : 'hurry';
+  tag.style.color = low ? 'var(--red)' : '';
+
+  const turn = g.phase === 'drawing' ? client.turn : null;
+  const turnLeft = turnClock.left(now);
+  const strip = $('relay');
+  strip.replaceChildren(...legs(turn, turnLeft, names(), client.playerId, g.roundMs).map((l) => {
+    const el = document.createElement('div');
+    el.className = `leg${l.state === 'drawing' ? ' now' : ''}${l.state === 'done' ? ' done' : ''}`;
+    const top = document.createElement('div');
+    top.className = 'leg-top mono';
+    const pos = document.createElement('span');
+    pos.textContent = l.label;
+    const st = document.createElement('span');
+    st.className = 'leg-state';
+    st.textContent = l.state === 'drawing' ? `${l.status} · ${formatClock(turnLeft)}` : l.status;
+    top.append(pos, st);
+    const nm = document.createElement('div');
+    nm.className = 'leg-name';
+    nm.textContent = l.name;
+    const bar2 = document.createElement('div');
+    bar2.className = 'leg-bar';
+    const fill = document.createElement('div');
+    fill.style.width = `${l.pct}%`;
+    bar2.append(fill);
+    el.append(top, nm, bar2);
+    return el;
+  }));
+
+  const drawing = Boolean(canDraw());
+  $('tools').classList.toggle('off', !drawing);
+  $('canvas').classList.toggle('locked', !drawing);
+  const watching = $('watching');
+  watching.hidden = drawing || !turn;
+  if (turn && !drawing) watching.textContent = `${names().get(turn.drawer) ?? 'A teammate'} is drawing. Watch and plan your part in the chat.`;
+
+  const a = action({
+    connected: client.status === 'connected', phase: g.phase, turn, me: client.playerId, names: names(),
+    pending: g.pending, sinceSubmitMs: g.lastSubmitAt ? now - g.lastSubmitAt : Infinity,
+    canvasEmpty: client.board.view(client.outbox.entries()).length === 0, turnLeftMs: turnLeft,
+    submitGapMs: SUBMIT_GAP_MS, submits: g.submits,
+  });
+  const btn = $<HTMLButtonElement>('action');
+  btn.textContent = a.label;
+  btn.disabled = !a.enabled;
+  btn.dataset.kind = a.kind;
+  if (!errorHintUntil || now > errorHintUntil) $('action-hint').textContent = a.hint;
+}
+
+let errorHintUntil = 0;
+function flashHint(text: string): void {
+  $('action-hint').textContent = text;
+  errorHintUntil = Date.now() + 3_000;
 }
 
 function renderPlayers(): void {
   const ul = $('players');
-  ul.replaceChildren(
-    ...[...players]
-      .sort((a, b) => b.score - a.score)
-      .map((p) => {
-        const li = document.createElement('li');
-        li.classList.toggle('off', !p.connected);
-        const name = document.createElement('span');
-        name.textContent = `${p.name}${p.playerId === client.playerId ? ' (you)' : ''}${p.connected ? '' : ' · offline'}`;
-        const score = document.createElement('span');
-        score.className = 'mono';
-        score.textContent = String(p.score);
-        li.append(name, score);
-        return li;
-      }),
-  );
+  const sorted = [...g.players].sort((x, y) => (x.team === y.team ? y.score - x.score : x.team < y.team ? -1 : 1));
+  ul.replaceChildren(...sorted.map((p) => {
+    const li = document.createElement('li');
+    li.classList.toggle('off', !p.connected);
+    const left = document.createElement('span');
+    const tag = document.createElement('span');
+    tag.className = 'team-tag mono';
+    tag.style.color = TEAM_COLOR[p.team];
+    tag.textContent = TEAM_NAME[p.team];
+    left.append(tag, document.createTextNode(`${p.name}${p.playerId === client.playerId ? ' (you)' : ''}${p.connected ? '' : ' · offline'}`));
+    const score = document.createElement('span');
+    score.className = 'mono';
+    score.textContent = String(p.score);
+    li.append(left, score);
+    return li;
+  }));
 }
 
-function renderGuesses(guesses: readonly Guess[] | null, note = ''): void {
-  const ol = $('guesses');
+function renderGuesses(verdict: string, guesses: readonly Guess[] | null, note = ''): void {
+  $('verdict').textContent = verdict;
   $('guess-note').textContent = note;
-  if (!guesses || guesses.length === 0) {
+  const ol = $('guesses');
+  ol.replaceChildren(...(guesses ?? []).slice(0, 3).map((x) => {
     const li = document.createElement('li');
-    li.className = 'muted';
-    li.textContent = 'Waiting for the first guess…';
-    ol.replaceChildren(li);
-    return;
-  }
-  ol.replaceChildren(
-    ...guesses.slice(0, 3).map((g) => {
-      const li = document.createElement('li');
-      const label = document.createElement('span');
-      label.className = 'g-label';
-      label.textContent = g.label;
-      const pct = document.createElement('span');
-      pct.className = 'mono muted';
-      pct.textContent = `${Math.round(g.confidence * 100)}%`;
-      const bar = document.createElement('div');
-      bar.className = 'g-bar';
-      bar.style.width = `${Math.max(2, g.confidence * 100)}%`;
-      li.append(label, pct, bar);
-      return li;
-    }),
-  );
+    const label = document.createElement('span');
+    label.className = 'g-label';
+    label.textContent = x.label;
+    const pct = document.createElement('span');
+    pct.className = 'mono muted';
+    pct.textContent = `${Math.round(x.confidence * 100)}%`;
+    const bar = document.createElement('div');
+    bar.className = 'g-bar';
+    bar.style.width = `${Math.max(2, x.confidence * 100)}%`;
+    li.append(label, pct, bar);
+    return li;
+  }));
 }
 
 function chatLine(text: string, by?: string): void {
@@ -164,65 +252,157 @@ function chatLine(text: string, by?: string): void {
   log.scrollTop = log.scrollHeight;
 }
 
-function setPhase(p: 'drawing' | 'between', overlay = ''): void {
-  phase = p;
-  const el = $('round-over');
-  el.hidden = p === 'drawing';
-  el.textContent = overlay || 'Next round starts soon';
+function overlay(html: { title: string; big?: string; color?: string; note?: string } | null): void {
+  const el = $('overlay');
+  el.hidden = html === null;
+  if (!html) return;
+  const box = $('overlay-text');
+  box.replaceChildren();
+  box.append(document.createTextNode(html.title));
+  if (html.big) {
+    const big = document.createElement('span');
+    big.className = 'big';
+    big.textContent = html.big;
+    if (html.color) big.style.color = html.color;
+    box.append(big);
+  }
+  if (html.note) {
+    const note = document.createElement('span');
+    note.className = 'note';
+    note.textContent = html.note;
+    box.append(note);
+  }
 }
 
 function setAiDown(down: boolean): void {
   $('ai-banner').hidden = !down;
-  if (down) countdown.pause(Date.now());
-  else if (phase === 'drawing') countdown.resume(Date.now());
+  const now = Date.now();
+  if (down) {
+    roundClock.pause(now);
+    turnClock.pause(now);
+  } else if (g.phase === 'drawing') {
+    roundClock.resume(now);
+    turnClock.resume(now);
+  }
 }
 
 function onStatus(s: Status): void {
   $('status').textContent = s;
   $('status-dot').classList.toggle('on', s === 'connected');
   repaint();
+  renderLive();
 }
+
+const ERROR_TEXT: Record<string, string> = {
+  submit_pending: 'Wait for the AI to answer your last submission',
+  submit_too_soon: 'Wait 3 s between submissions',
+  empty_canvas: 'Draw something before submitting',
+  not_your_turn: 'It is not your turn',
+  not_drawing: 'The round is over',
+  cannot_pass: 'You are the last drawer: submit instead',
+};
 
 function onMessage(msg: ServerMsg): void {
   const now = Date.now();
   switch (msg.type) {
     case 'state':
       $('room-label').textContent = msg.room;
-      $('round').textContent = String(msg.round);
+      g.word = msg.word;
       $('word').textContent = msg.word;
-      players = msg.players;
-      renderPlayers();
-      setPhase(msg.phase);
-      countdown.set(msg.timeLeftMs, msg.paused && msg.phase === 'drawing', now);
+      g.phase = msg.phase;
+      g.matchRound = msg.matchRound;
+      g.matchRounds = msg.matchRounds;
+      g.teamScores = msg.teamScores;
+      g.players = msg.players;
+      g.pending = msg.pendingSubmit;
+      roundClock.set(msg.timeLeftMs, msg.paused && msg.phase === 'drawing', now);
+      turnClock.set(msg.turn?.leftMs ?? 0, msg.paused, now);
       $('ai-banner').hidden = !msg.paused;
+      overlay(msg.phase === 'drawing' ? null : { title: 'Next round starts soon' });
+      if (msg.pendingSubmit !== null) renderGuesses('The AI is looking at your drawing…', null, `seq ${msg.pendingSubmit}`);
+      renderPlayers();
+      renderScore();
       break;
     case 'round_start':
-      $('round').textContent = String(msg.round);
+      g.word = msg.word;
       $('word').textContent = msg.word;
-      roundMs = msg.durationMs;
-      countdown.set(msg.durationMs, !$('ai-banner').hidden, now);
-      setPhase('drawing');
-      renderGuesses(null);
-      chatLine(`Round ${msg.round}: draw "${msg.word}"`);
+      g.phase = 'drawing';
+      g.roundMs = msg.durationMs;
+      g.matchRound = msg.matchRound;
+      g.matchRounds = msg.matchRounds;
+      if (msg.matchRound === 1) {
+        g.results = [];
+        g.teamScores = { a: 0, b: 0 };
+      }
+      g.pending = null;
+      g.lastSubmitAt = 0;
+      g.submits = 0;
+      roundClock.set(msg.durationMs, !$('ai-banner').hidden, now);
+      overlay(null);
+      renderGuesses('Nothing submitted yet', null);
+      renderScore();
+      chatLine(`Round ${msg.matchRound} / ${msg.matchRounds}: draw "${msg.word}"`);
       break;
-    case 'round_end': {
-      const text = msg.reason === 'guessed' ? `The AI got it: ${msg.word}!` : `Time's up — it was ${msg.word}`;
-      setPhase('between', text);
-      countdown.set(5_000, false, now);
-      const byId = new Map(msg.scores.map((s) => [s.playerId, s.score]));
-      players = players.map((p) => ({ ...p, score: byId.get(p.playerId) ?? p.score }));
-      renderPlayers();
-      chatLine(text);
+    case 'turn':
+      turnClock.set(msg.leftMs, !$('ai-banner').hidden, now);
+      if (msg.drawer === client.playerId) chatLine(msg.index === msg.order.length - 1 ? 'Your turn: draw, then submit to the AI' : 'Your turn: draw, then pass');
+      break;
+    case 'submitted':
+      g.pending = msg.seq;
+      g.lastSubmitAt = now;
+      g.submits += 1;
+      renderGuesses('The AI is looking at your drawing…', null, `submit ${g.submits}`);
+      break;
+    case 'ai_guess': {
+      g.pending = null;
+      const right = isCorrect(msg.guesses, g.word);
+      const t = client.turn;
+      const last = t ? names().get(t.order[t.order.length - 1]) ?? 'the last drawer' : 'the last drawer';
+      const verdict = right
+        ? 'Correct! Waiting for the round result…'
+        : client.lastDrawer ? 'Wrong — keep drawing and submit again' : `Wrong — ${last} can fix it and submit again`;
+      renderGuesses(verdict, msg.guesses, `submit ${g.submits}`);
       break;
     }
-    case 'ai_guess':
-      renderGuesses(msg.guesses, `seq ${msg.seq}`);
+    case 'round_end': {
+      g.phase = 'between';
+      g.teamScores = msg.teamScores;
+      g.pending = null;
+      if (g.matchRound >= 1) g.results[g.matchRound - 1] = msg.winner;
+      roundClock.set(5_000, false, now);
+      const mine = myTeam();
+      const title = msg.winner === null
+        ? 'Nobody got it this round'
+        : msg.winner === mine ? 'Your team wins the round' : `${TEAM_NAME[msg.winner]} wins the round`;
+      overlay({
+        title, big: msg.winner ? TEAM_NAME[msg.winner] : `${msg.teamScores.a} : ${msg.teamScores.b}`,
+        color: msg.winner ? TEAM_COLOR[msg.winner] : undefined, note: `it was "${msg.word}"`,
+      });
+      if (msg.winner === mine) renderGuesses('Correct — your team scores', null);
+      const byId = new Map(msg.scores.map((s) => [s.playerId, s.score]));
+      g.players = g.players.map((p) => ({ ...p, score: byId.get(p.playerId) ?? p.score }));
+      renderPlayers();
+      renderScore();
+      chatLine(`${title} — it was "${msg.word}"`);
       break;
+    }
+    case 'match_end': {
+      roundClock.set(10_000, false, now);
+      const mine = myTeam();
+      const label = msg.winner === null ? 'Match over · tie' : msg.winner === mine ? 'Match over · your team wins' : 'Match over';
+      overlay({
+        title: label, big: msg.winner ? TEAM_NAME[msg.winner] : 'Draw',
+        color: msg.winner ? TEAM_COLOR[msg.winner] : undefined,
+        note: `${msg.teamScores.a} : ${msg.teamScores.b} · ${msg.winner === null ? 'no extra round · ' : ''}next match in 10 s`,
+      });
+      chatLine(`${label} (${msg.teamScores.a} : ${msg.teamScores.b})`);
+      break;
+    }
     case 'ai_status':
       setAiDown(!msg.available);
       break;
     case 'players':
-      players = msg.players;
+      g.players = msg.players;
       renderPlayers();
       break;
     case 'chat':
@@ -232,11 +412,14 @@ function onMessage(msg: ServerMsg): void {
       chatLine('Server is restarting: reconnecting…');
       break;
     case 'error':
-      chatLine(`Server: ${msg.message} (${msg.code})`);
+      if (ERROR_TEXT[msg.code]) flashHint(ERROR_TEXT[msg.code]);
+      else chatLine(`Server: ${msg.message} (${msg.code})`);
       break;
     default:
       break;
   }
+  repaint();
+  renderLive();
 }
 
 // ---- input --------------------------------------------------------------------------
@@ -264,7 +447,12 @@ function setupTools(): void {
     width = Number((e.target as HTMLInputElement).value);
   });
   $('clear').addEventListener('click', () => {
-    if (phase === 'drawing') client.clear();
+    if (canDraw()) client.clear();
+  });
+  $('action').addEventListener('click', () => {
+    const kind = $('action').dataset.kind;
+    const sent = kind === 'pass' ? client.pass() : kind === 'submit' ? client.submit() : true;
+    if (!sent) flashHint('Not connected: try again in a moment');
   });
   $<HTMLFormElement>('chat-form').addEventListener('submit', (e) => {
     e.preventDefault();
@@ -285,7 +473,7 @@ function setupCanvas(canvas: HTMLCanvasElement): void {
     if (points) client.stroke({ points, color, width });
   };
   canvas.addEventListener('pointerdown', (e) => {
-    if (phase !== 'drawing' || e.button > 0) return;
+    if (!canDraw() || e.button > 0) return;
     canvas.setPointerCapture(e.pointerId);
     builder.begin(point(e), e.timeStamp);
     repaint();
@@ -313,6 +501,7 @@ function setupCanvas(canvas: HTMLCanvasElement): void {
 async function main(): Promise<void> {
   setupTools();
   setupCanvas($<HTMLCanvasElement>('canvas'));
+  renderScore();
   const { room, name } = await askToJoin();
   client = new GameClient({
     url: wsUrl(), room, name, playerId: playerId(),
@@ -320,7 +509,7 @@ async function main(): Promise<void> {
     log: (event, data) => console.info(JSON.stringify({ event, ...data })),
   }).start();
   requestAnimationFrame(frame);
-  setInterval(renderTimer, 200);
+  setInterval(renderLive, 200);
 }
 
 void main();
