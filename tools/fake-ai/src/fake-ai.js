@@ -12,7 +12,9 @@ import Redis from 'ioredis';
 import { makeGuesses } from './guess.js';
 import { checkGuessEnvelope, checkSnapshotEntry } from './contract.js';
 
-const ENTRY_FIELDS = ['room', 'team', 'round', 'seq', 'enqueuedAt']; // proto 2: one entry per submission of a team
+const ENTRY_FIELDS = ['room', 'team', 'round', 'seq', 'enqueuedAt']; // proto 2: one entry per snapshot of a team's canvas
+// DEL ai:pending only while it holds the entry's seq (compare and delete)
+const DEL_IF_MINE = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
 export const MODES = ['ok', 'slow', 'down'];
 export const MAX_DELAY_MS = 600_000; // well below Node's timer limit (2^31-1 ms)
 const GROUP = 'ai-workers';
@@ -201,7 +203,9 @@ export function startFakeAi({
       stats.published++;
     }
     await cmd.xack(STREAM, GROUP, id);
-    await cmd.del(k(`ai:pending:${room}:${team}`));
+    // only while the key still holds this entry's seq (the request id): a late answer never
+    // deletes the key of a newer snapshot (contracts pendingValue)
+    await cmd.eval(DEL_IF_MINE, 1, k(`ai:pending:${room}:${team}`), fields.seq);
     stats.processed++;
     return true;
   }

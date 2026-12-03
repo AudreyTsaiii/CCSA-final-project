@@ -152,12 +152,12 @@ end
 `;
 
 // Start a round (round r): word, match round (a new match after the last one, scores back to 0),
-// both canvases empty. frozen: the AI is down, so the round starts paused. Publishes round_start.
-// k: state seq cids strokes_a strokes_b.
+// both canvases empty, no snapshot waiting or judged. frozen: the AI is down, so the round starts
+// paused. Publishes round_start. k: state seq cids strokes_a strokes_b pend_a pend_b.
 const NEW_ROUND = `
 local function new_round(k, r, word, now, roundMs, aiDelayMs, frozen, matchRounds, channel, origin)
   local seq = redis.call('GET', k.seq) or '0'
-  redis.call('DEL', k.strokes_a, k.strokes_b, k.cids)
+  redis.call('DEL', k.strokes_a, k.strokes_b, k.cids, k.pend_a, k.pend_b)
   local st = redis.call('HMGET', k.state, 'matchRound', 'scoreA', 'scoreB')
   local mr, sa, sb = tonumber(st[1] or '0'), tonumber(st[2] or '0'), tonumber(st[3] or '0')
   if mr >= matchRounds or mr == 0 then mr, sa, sb = 1, 0, 0 else mr = mr + 1 end
@@ -166,7 +166,8 @@ local function new_round(k, r, word, now, roundMs, aiDelayMs, frozen, matchRound
   redis.call('HSET', k.state, 'round', r, 'word', word, 'phase', 'drawing', 'deadlineMs', now + roundMs,
     'paused', paused, 'pausedLeftMs', pausedLeft, 'startedAt', now, 'matchRound', mr, 'scoreA', sa, 'scoreB', sb)
   for _, t in ipairs(TEAMS) do
-    redis.call('HSET', k.state, 'base_' .. t, seq, 'chg_' .. t, seq, 'pts_' .. t, 0)
+    redis.call('HSET', k.state, 'base_' .. t, seq, 'chg_' .. t, seq, 'pts_' .. t, 0, 'snap_' .. t, seq, 'snapAt_' .. t, 0,
+      'pend_' .. t, '', 'pendGone_' .. t, 0, 'corr_' .. t, '')
   end
   publish(channel, origin, '{"type":"round_start","round":' .. r .. ',"matchRound":' .. mr .. ',"matchRounds":' .. matchRounds
     .. ',"word":' .. cjson.encode(word) .. ',"durationMs":' .. roundMs .. ',"aiDelayMs":' .. aiDelayMs .. '}')
@@ -436,11 +437,13 @@ return 1
 //          match starts (round r+1, match round 1, scores 0); frozen: the AI is down (the round
 //          starts paused). Publishes players, then round_start.
 // Returns 1 when done; -2 no room; -3 / -4 as for strokes.
-// KEYS state players conn token roster seq cids strokes_a strokes_b ; ARGV action playerId token now
-// staleMs channel origin value word1 roundMs aiDelayMs frozen matchRounds maxPerTeam ttl word2 (start
-// takes the word that is not the last round's)
+// KEYS state players conn token roster seq cids strokes_a strokes_b pend_a pend_b ; ARGV action
+// playerId token now staleMs channel origin value word1 roundMs aiDelayMs (unused: 0) matchRounds
+// maxPerTeam ttl word2 (start takes the word that is not the last round's). A match started while
+// the room is paused (the AI is down, P2-5a) starts frozen.
 const LUA_LOBBY = `${EXPIRE_ALL}${COMMON}${NEW_ROUND}${SEAT}
-local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[5], seq = KEYS[6], cids = KEYS[7], strokes_a = KEYS[8], strokes_b = KEYS[9]}
+local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[5], seq = KEYS[6], cids = KEYS[7], strokes_a = KEYS[8], strokes_b = KEYS[9],
+  pend_a = KEYS[10], pend_b = KEYS[11]}
 local action, id, now, staleMs, channel, origin = ARGV[1], ARGV[2], tonumber(ARGV[4]), tonumber(ARGV[5]), ARGV[6], ARGV[7]
 if redis.call('EXISTS', KEYS[1]) == 0 then return -2 end
 local held = seat(KEYS[4], KEYS[3], id, ARGV[3])
@@ -484,7 +487,7 @@ elseif action == 'start' then
   publish_players(k, now, staleMs, channel, origin)
   local word = ARGV[9]
   if word == redis.call('HGET', KEYS[1], 'word') then word = ARGV[16] end
-  new_round(k, r, word, now, tonumber(ARGV[10]), tonumber(ARGV[11]), ARGV[12] == '1', tonumber(ARGV[13]), channel, origin)
+  new_round(k, r, word, now, tonumber(ARGV[10]), tonumber(ARGV[11]), redis.call('HGET', KEYS[1], 'paused') == '1', tonumber(ARGV[13]), channel, origin)
   expire_room({KEYS[1], KEYS[5], KEYS[6]}, ARGV[15])
   return 1
 end
@@ -492,53 +495,210 @@ publish_players(k, now, staleMs, channel, origin)
 return 1
 `;
 
-// End a drawing round on timeout (nobody wins yet; judging is stage 3). Publishes round_end
-// {winner null, teamScores, scores: the roster, connected or not}, then players; after the
-// match's last round match_end, and the room goes back to the lobby (players again).
-// KEYS state players conn roster ; ARGV round now breakMs staleMs channel origin ttl matchRounds maxPerTeam.
-// Returns {round_end JSON, startedAt}, or false when the round is not (any more) this round in
-// the drawing phase, before the deadline, or while paused. While paused (P2-5a) the break that
-// follows stays paused too.
-const LUA_END = `${EXPIRE_ALL}${COMMON}
-local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[4]}
-local st = redis.call('HMGET', KEYS[1], 'round', 'phase', 'deadlineMs', 'word', 'startedAt', 'paused', 'matchRound', 'scoreA', 'scoreB')
-if st[1] ~= ARGV[1] or st[2] ~= 'drawing' then return false end
-local now = tonumber(ARGV[2])
-if st[6] == '1' or tonumber(st[3]) > now then return false end
-local staleMs = tonumber(ARGV[4])
-local points = {a = tonumber(st[8] or '0'), b = tonumber(st[9] or '0')}
-local list = {}
-local r = redis.call('HGETALL', KEYS[4]) -- the roster, at most 8
-for i = 1, #r, 2 do
-  local p = redis.call('HGET', KEYS[2], r[i])
-  if p and is_team(r[i + 1]) then table.insert(list, {id = r[i], p = cjson.decode(p), team = r[i + 1]}) end
+// Judging a round (C's rules on PR #2; room.ts settle). Per team t the state holds snap_t (the
+// canvas seq of the last snapshot sent), snapAt_t (when the next one may go), pend_t (the snapshot
+// waiting for the AI, '' none), pendGone_t (when its ai:pending key was first seen gone), corr_t
+// (the smallest correct snapshot seq, '' none). k: state players conn roster pend_a pend_b.
+const JUDGING = `
+local function num(x)
+  if x == nil or x == false or x == '' then return nil end
+  return tonumber(x)
 end
-table.sort(list, by_join)
-local parts = {}
-for _, e in ipairs(list) do
-  table.insert(parts, '{"playerId":' .. cjson.encode(e.id) .. ',"name":' .. cjson.encode(e.p.name) .. ',"score":' .. points[e.team] .. ',"delta":0}')
+local function load_round(k)
+  local f = {'round', 'phase', 'deadlineMs', 'word', 'startedAt', 'paused', 'matchRound', 'scoreA', 'scoreB'}
+  for _, t in ipairs(TEAMS) do
+    for _, n in ipairs({'base_', 'chg_', 'snap_', 'snapAt_', 'pend_', 'pendGone_', 'corr_'}) do table.insert(f, n .. t) end
+  end
+  local v = redis.call('HMGET', k.state, unpack(f))
+  local st = {}
+  for i, name in ipairs(f) do st[name] = v[i] end
+  local T = {}
+  for _, t in ipairs(TEAMS) do
+    T[t] = {base = num(st['base_' .. t]) or 0, chg = num(st['chg_' .. t]) or 0, snap = num(st['snap_' .. t]) or 0,
+      snapAt = num(st['snapAt_' .. t]) or 0, pend = num(st['pend_' .. t]), gone = num(st['pendGone_' .. t]) or 0, corr = num(st['corr_' .. t])}
+  end
+  return st, T
 end
-redis.call('HSET', KEYS[1], 'phase', 'between', 'deadlineMs', now + tonumber(ARGV[3]))
-expire_room({KEYS[1], KEYS[2], KEYS[3], KEYS[4]}, ARGV[7])
-local msg = '{"type":"round_end","round":' .. st[1] .. ',"word":' .. cjson.encode(st[4]) .. ',"reason":"timeout","winner":null,"teamScores":{"a":'
-  .. points.a .. ',"b":' .. points.b .. '},"scores":[' .. table.concat(parts, ',') .. ']}'
-publish(ARGV[5], ARGV[6], msg)
-publish_players(k, now, staleMs, ARGV[5], ARGV[6])
-if tonumber(st[7] or '0') >= tonumber(ARGV[8]) then
-  local w = 'null'
-  if points.a > points.b then w = '"a"' elseif points.b > points.a then w = '"b"' end
-  publish(ARGV[5], ARGV[6], '{"type":"match_end","winner":' .. w .. ',"teamScores":{"a":' .. points.a .. ',"b":' .. points.b .. '}}')
-  to_lobby(k, now, staleMs, tonumber(ARGV[9]))
-  publish_players(k, now, staleMs, ARGV[5], ARGV[6])
+-- room.ts settle: the team with the smallest correct seq wins once the other team has no smaller
+-- snapshot waiting; at the deadline (closed) waiting snapshots are dropped. Returns
+-- 'guessed', team | 'timeout', nil | nil (undecided).
+local function settle(T, closed)
+  local w = nil
+  for _, t in ipairs(TEAMS) do
+    if T[t].corr and (not w or T[t].corr < T[w].corr) then w = t end
+  end
+  if w then
+    local o = 'a'
+    if w == 'a' then o = 'b' end
+    if closed or not T[o].pend or T[o].pend > T[w].corr then return 'guessed', w end
+    return nil
+  end
+  if closed then return 'timeout', nil end
+  return nil
 end
-return {msg, st[5] or '0'}
+-- Ends the round: the winner gets 1 point; round_end (scores: the roster, delta 1 for the winner's
+-- players), players; after the match's last round match_end, the lobby, players. A round ended
+-- while paused (P2-5a) leaves a paused break. Returns the round_end JSON.
+local function finish_round(k, st, winner, now, breakMs, staleMs, channel, origin, matchRounds, perTeam)
+  local points = {a = tonumber(st.scoreA or '0') or 0, b = tonumber(st.scoreB or '0') or 0}
+  if winner then points[winner] = points[winner] + 1 end
+  local list = {}
+  local r = redis.call('HGETALL', k.roster) -- at most 8
+  for i = 1, #r, 2 do
+    local p = redis.call('HGET', k.players, r[i])
+    if p and is_team(r[i + 1]) then table.insert(list, {id = r[i], p = cjson.decode(p), team = r[i + 1]}) end
+  end
+  table.sort(list, by_join)
+  local parts = {}
+  for _, e in ipairs(list) do
+    local d = 0
+    if e.team == winner then d = 1 end
+    table.insert(parts, '{"playerId":' .. cjson.encode(e.id) .. ',"name":' .. cjson.encode(e.p.name) .. ',"score":' .. points[e.team] .. ',"delta":' .. d .. '}')
+  end
+  redis.call('HSET', k.state, 'phase', 'between', 'scoreA', points.a, 'scoreB', points.b)
+  if st.paused == '1' then
+    redis.call('HSET', k.state, 'pausedLeftMs', breakMs)
+  else
+    redis.call('HSET', k.state, 'deadlineMs', now + breakMs)
+  end
+  for _, t in ipairs(TEAMS) do redis.call('HSET', k.state, 'pend_' .. t, '', 'pendGone_' .. t, 0) end
+  redis.call('DEL', k.pend_a, k.pend_b)
+  local reason, w = 'timeout', 'null'
+  if winner then reason, w = 'guessed', '"' .. winner .. '"' end
+  local msg = '{"type":"round_end","round":' .. st.round .. ',"word":' .. cjson.encode(st.word) .. ',"reason":"' .. reason .. '","winner":' .. w
+    .. ',"teamScores":{"a":' .. points.a .. ',"b":' .. points.b .. '},"scores":[' .. table.concat(parts, ',') .. ']}'
+  publish(channel, origin, msg)
+  publish_players(k, now, staleMs, channel, origin)
+  if tonumber(st.matchRound or '0') >= matchRounds then
+    local mw = 'null'
+    if points.a > points.b then mw = '"a"' elseif points.b > points.a then mw = '"b"' end
+    publish(channel, origin, '{"type":"match_end","winner":' .. mw .. ',"teamScores":{"a":' .. points.a .. ',"b":' .. points.b .. '}}')
+    to_lobby(k, now, staleMs, perTeam)
+    publish_players(k, now, staleMs, channel, origin)
+  end
+  return msg
+end
+`;
+
+// The owner's tick for a drawing round (every 250 ms), in one step:
+//   1. not while paused: a waiting snapshot whose ai:pending key is gone (answered and deleted,
+//      dead-lettered, empty canvas, expired) for graceMs is given up (the answer, published before
+//      the delete, had time to be judged), and the canvas is sent again in step 3;
+//   2. the deadline (not while paused; not while holding: the AI circuit has not decided yet,
+//      P2-5a): waiting snapshots are dropped, the smallest correct one (if any) wins, else timeout;
+//   3. from aiDelayMs into the round, not while paused: each team's canvas, when it is not empty,
+//      changed since the last snapshot, has no snapshot waiting, and its next slot (every
+//      intervalMs) has come: SET ai:pending:{id}:{t} <seq> NX EX 5, XADD ai:snapshots;
+//   4. settle.
+// KEYS state players conn roster pend_a pend_b strokes_a strokes_b stream ; ARGV now holding
+// breakMs staleMs channel origin ttl matchRounds maxPerTeam room roundMs aiDelayMs intervalMs graceMs.
+// Returns {'end', round_end JSON, startedAt} when the round ended, else {'ok', snapshots sent}.
+const LUA_TICK = `${EXPIRE_ALL}${COMMON}${JUDGING}
+local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[4], pend_a = KEYS[5], pend_b = KEYS[6]}
+local now, staleMs, channel, origin = tonumber(ARGV[1]), tonumber(ARGV[4]), ARGV[5], ARGV[6]
+local st, T = load_round(k)
+if st.phase ~= 'drawing' then return {'ok', 0} end
+local paused = st.paused == '1'
+local pendKey = {a = KEYS[5], b = KEYS[6]}
+-- 1. a snapshot whose key is gone for the grace is given up (never while paused: the AI is down,
+-- the snapshot stays waiting, so the other team's later correct answer cannot win meanwhile)
+for _, t in ipairs(TEAMS) do
+  if T[t].pend and not paused then
+    if redis.call('GET', pendKey[t]) ~= tostring(T[t].pend) then
+      if T[t].gone == 0 then
+        redis.call('HSET', KEYS[1], 'pendGone_' .. t, now)
+      elseif now - T[t].gone >= tonumber(ARGV[14]) then
+        redis.call('HSET', KEYS[1], 'pend_' .. t, '', 'pendGone_' .. t, 0, 'snap_' .. t, T[t].base, 'snapAt_' .. t, 0)
+        T[t].pend = nil
+        T[t].snap = T[t].base
+        T[t].snapAt = 0
+      end
+    elseif T[t].gone ~= 0 then
+      redis.call('HSET', KEYS[1], 'pendGone_' .. t, 0)
+    end
+  end
+end
+local function done(reason, winner)
+  local msg = finish_round(k, st, winner, now, tonumber(ARGV[3]), staleMs, channel, origin, tonumber(ARGV[8]), tonumber(ARGV[9]))
+  expire_room({KEYS[1], KEYS[2], KEYS[3], KEYS[4]}, ARGV[7])
+  return {'end', msg, st.startedAt or '0'}
+end
+-- 2. the deadline
+local deadline = tonumber(st.deadlineMs or '0')
+if not paused and now >= deadline then
+  if ARGV[2] == '1' then return {'ok', 0} end
+  local reason, winner = settle(T, true)
+  return done(reason, winner)
+end
+-- 3. snapshots (a canvas given up above goes again right here, before settling: its earlier
+-- canvas keeps its chance against the other team's later correct answer)
+local sent = 0
+if not paused and tonumber(ARGV[11]) - (deadline - now) >= tonumber(ARGV[12]) then
+  local lists = {a = KEYS[7], b = KEYS[8]}
+  local interval = tonumber(ARGV[13])
+  for _, t in ipairs(TEAMS) do
+    local x = T[t]
+    if not x.pend and x.chg > x.snap and now >= x.snapAt and redis.call('LLEN', lists[t]) > 0 then
+      if redis.call('SET', pendKey[t], x.chg, 'NX', 'EX', 5) then
+        redis.call('XADD', KEYS[9], 'MAXLEN', '~', 10000, '*', 'room', ARGV[10], 'team', t, 'round', st.round, 'seq', x.chg, 'enqueuedAt', now)
+        -- on a 1 s grid while it keeps up; when behind (idle canvas, slow answer) the grid restarts now
+        local nextAt = x.snapAt + interval
+        if x.snapAt == 0 or nextAt <= now then nextAt = now + interval end
+        redis.call('HSET', KEYS[1], 'snap_' .. t, x.chg, 'pend_' .. t, x.chg, 'pendGone_' .. t, 0, 'snapAt_' .. t, nextAt)
+        x.pend = x.chg
+        sent = sent + 1
+      end
+    end
+  end
+end
+-- 4. settle
+local reason, winner = settle(T, false)
+if reason then return done(reason, winner) end
+return {'ok', sent}
+`;
+
+// An ai_guess, judged on any pod that receives it (idempotent). Ignored unless it is for this
+// round's drawing phase and, unless paused, before the deadline (timeouts are the owner's). The
+// snapshot it answers stops waiting; it counts when it saw the canvas after the round start /
+// last clear (base < seq <= chg) and its top label equals the word (trimmed, case-insensitive).
+// KEYS state players conn roster pend_a pend_b ; ARGV team round seq label now breakMs staleMs
+// channel origin ttl matchRounds maxPerTeam. Returns {'end', round_end JSON, startedAt} or {'ok'}.
+const LUA_JUDGE = `${EXPIRE_ALL}${COMMON}${JUDGING}
+local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[4], pend_a = KEYS[5], pend_b = KEYS[6]}
+local t, now = ARGV[1], tonumber(ARGV[5])
+if not is_team(t) then return {'ok'} end
+local st, T = load_round(k)
+if st.phase ~= 'drawing' or st.round ~= ARGV[2] then return {'ok'} end
+if st.paused ~= '1' and now >= tonumber(st.deadlineMs or '0') then return {'ok'} end
+local seq = tonumber(ARGV[3])
+if T[t].pend == seq then
+  redis.call('HSET', KEYS[1], 'pend_' .. t, '', 'pendGone_' .. t, 0)
+  T[t].pend = nil
+end
+-- the answer is here: its pending key is done (only while it still holds this seq), so the next
+-- snapshot need not wait for the worker's delete
+local pk = KEYS[5]
+if t == 'b' then pk = KEYS[6] end
+if redis.call('GET', pk) == ARGV[3] then redis.call('DEL', pk) end
+local function norm(s) return string.lower(string.match(s, '^%s*(.-)%s*$')) end
+if seq > T[t].base and seq <= T[t].chg and norm(ARGV[4]) == norm(st.word or '') then
+  if not T[t].corr or seq < T[t].corr then
+    redis.call('HSET', KEYS[1], 'corr_' .. t, seq)
+    T[t].corr = seq
+  end
+end
+local reason, winner = settle(T, false)
+if not reason then return {'ok'} end
+local msg = finish_round(k, st, winner, now, tonumber(ARGV[6]), tonumber(ARGV[7]), ARGV[8], ARGV[9], tonumber(ARGV[11]), tonumber(ARGV[12]))
+expire_room({KEYS[1], KEYS[2], KEYS[3], KEYS[4]}, ARGV[10])
+return {'end', msg, st.startedAt or '0'}
 `;
 
 // Start the next round after the break. frozen = the AI is down, so the round starts paused.
-// KEYS state seq cids strokes_a strokes_b ; ARGV round(ended) word1 word2 now roundMs aiDelayMs frozen
-// matchRounds channel origin ttl
+// KEYS state seq cids strokes_a strokes_b pend_a pend_b ; ARGV round(ended) word1 word2 now roundMs
+// aiDelayMs frozen matchRounds channel origin ttl
 const LUA_START = `${EXPIRE_ALL}${COMMON}${NEW_ROUND}
-local k = {state = KEYS[1], seq = KEYS[2], cids = KEYS[3], strokes_a = KEYS[4], strokes_b = KEYS[5]}
+local k = {state = KEYS[1], seq = KEYS[2], cids = KEYS[3], strokes_a = KEYS[4], strokes_b = KEYS[5], pend_a = KEYS[6], pend_b = KEYS[7]}
 local now = tonumber(ARGV[4])
 local st = redis.call('HMGET', KEYS[1], 'round', 'phase', 'paused', 'deadlineMs', 'word')
 if st[1] ~= ARGV[1] or st[2] ~= 'between' or st[3] == '1' then return false end
@@ -554,7 +714,8 @@ return r
 // P2-5a: the room owner pauses the room's timer while the AI circuit is open and resumes it
 // when it closes. The flag in the state hash makes each change happen once (whichever pod
 // owns the room), and the ai_status is published in the same script. Both phases pause: the
-// break does not lead into a new round while the AI is down.
+// break does not lead into a new round while the AI is down. The lobby has no timer, but its
+// flag and ai_status follow too (a match started while paused starts frozen; joiners are told).
 // The time frozen is counted from when the AI was last known alive (aliveAt), not from now:
 // the seconds the circuit needed to notice the outage are given back (capped at the phase's
 // length), so players do not lose rounds to it.
@@ -570,15 +731,22 @@ redis.call('HSET', KEYS[1], 'paused', 1, 'pausedLeftMs', left)
 redis.call('PUBLISH', ARGV[2], '{"origin":' .. ARGV[3] .. ',"msg":{"type":"ai_status","available":false}}')
 return 1
 `;
-// KEYS state pending_a pending_b ; ARGV now channel origin minLeftMs. Returns 1 when it resumed the room.
-// A resumed drawing round gets at least minLeftMs, and the snapshots left by the outage are dropped.
+// KEYS state pending_a pending_b ; ARGV now channel origin minLeftMs graceMs. Returns 1 when it resumed the room.
+// A resumed drawing round gets at least minLeftMs; the snapshots left by the outage are dropped and
+// both canvases are sent again ("the AI guesses the latest canvas", architecture §6). In the lobby
+// only the flag and the ai_status change.
 const LUA_RESUME = `
-local st = redis.call('HMGET', KEYS[1], 'paused', 'pausedLeftMs', 'phase')
+local st = redis.call('HMGET', KEYS[1], 'paused', 'pausedLeftMs', 'phase', 'base_a', 'base_b')
 if st[1] ~= '1' then return 0 end
 local left = tonumber(st[2] or '0')
 if st[3] == 'drawing' then
   left = math.max(left, tonumber(ARGV[4]))
   redis.call('DEL', KEYS[2], KEYS[3])
+  -- a snapshot left waiting by the outage stays waiting (so the other team cannot win on it
+  -- meanwhile) until the next tick gives it up and sends the canvas again in the same step
+  local gone = tonumber(ARGV[1]) - tonumber(ARGV[5])
+  redis.call('HSET', KEYS[1], 'snap_a', st[4] or '0', 'snap_b', st[5] or '0', 'snapAt_a', 0, 'snapAt_b', 0,
+    'pendGone_a', gone, 'pendGone_b', gone)
 end
 redis.call('HSET', KEYS[1], 'paused', 0, 'pausedLeftMs', 0, 'deadlineMs', tonumber(ARGV[1]) + left)
 redis.call('PUBLISH', ARGV[2], '{"origin":' .. ARGV[3] .. ',"msg":{"type":"ai_status","available":true}}')
@@ -644,7 +812,8 @@ type Scripted = Redis & {
   addStroke: Script;
   clearCanvas: Script;
   chat: Script;
-  endRound: Script;
+  tick: Script;
+  judge: Script;
   startRound: Script;
   pause: Script;
   resume: Script;
@@ -681,13 +850,14 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     leaveRoom: [LUA_LEAVE, 5],
     renewSeats: [LUA_RENEW, 5],
     playerList: [LUA_PLAYERS, 4],
-    lobby: [LUA_LOBBY, 9],
+    lobby: [LUA_LOBBY, 11],
     snapshot: [LUA_SNAPSHOT, 5],
     addStroke: [LUA_STROKE, 9],
     clearCanvas: [LUA_CLEAR, 9],
     chat: [LUA_CHAT, 2],
-    endRound: [LUA_END, 4],
-    startRound: [LUA_START, 5],
+    tick: [LUA_TICK, 9],
+    judge: [LUA_JUDGE, 6],
+    startRound: [LUA_START, 7],
     pause: [LUA_PAUSE, 1],
     resume: [LUA_RESUME, 3],
     lease: [LUA_LEASE, 1],
@@ -728,9 +898,9 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     },
     // The lobby: 1 done; -2 no room; -3 / -4 seat (as addStroke); -7 not in the lobby
     // (match_in_progress); -8 team_full; -9 not_host; -10 not_ready. words / roundMs / frozen: for start.
-    async lobby(room: string, action: 'team' | 'ready' | 'start', playerId: string, token: string, now: number, value: string, words: [string, string], roundMs: number, frozen: boolean): Promise<number> {
-      return Number(await cmd.lobby(k.state(room), k.players(room), k.conn(room), k.token(room), k.roster(room), k.seq(room), k.cids(room), k.strokes(room, 'a'), k.strokes(room, 'b'),
-        action, playerId, token, now, opts.staleMs, k.channel(room), origin, value, words[0], roundMs, opts.aiDelayMs, frozen ? '1' : '0', MATCH_ROUNDS, MAX_PER_TEAM, ROOM_TTL_S, words[1]));
+    async lobby(room: string, action: 'team' | 'ready' | 'start', playerId: string, token: string, now: number, value: string, words: [string, string], roundMs: number): Promise<number> {
+      return Number(await cmd.lobby(k.state(room), k.players(room), k.conn(room), k.token(room), k.roster(room), k.seq(room), k.cids(room), k.strokes(room, 'a'), k.strokes(room, 'b'), k.pending(room, 'a'), k.pending(room, 'b'),
+        action, playerId, token, now, opts.staleMs, k.channel(room), origin, value, words[0], roundMs, opts.aiDelayMs, '0', MATCH_ROUNDS, MAX_PER_TEAM, ROOM_TTL_S, words[1]));
     },
     // Everything a `state` message needs for a player, read in one script: the player's team now
     // (null: watching) and only that team's canvas. Strokes stay raw JSON strings.
@@ -789,8 +959,8 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     async pause(room: string, now: number, aliveAt: number, roundMs: number, breakMs: number): Promise<boolean> {
       return Number(await cmd.pause(k.state(room), now, k.channel(room), origin, aliveAt, roundMs, breakMs)) === 1;
     },
-    async resume(room: string, now: number, minLeftMs: number): Promise<boolean> {
-      return Number(await cmd.resume(k.state(room), k.pending(room, 'a'), k.pending(room, 'b'), now, k.channel(room), origin, minLeftMs)) === 1;
+    async resume(room: string, now: number, minLeftMs: number, graceMs: number): Promise<boolean> {
+      return Number(await cmd.resume(k.state(room), k.pending(room, 'a'), k.pending(room, 'b'), now, k.channel(room), origin, minLeftMs, graceMs)) === 1;
     },
     // I2: the last worker heartbeat (epoch ms) and its remaining TTL; value null when the key
     // expired (no worker for 10 s) or is not a string (WRONGTYPE: treated as no heartbeat).
@@ -803,16 +973,24 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
       }
       return { value: (get?.[1] as string | null) ?? null, pttlMs: ttl && !ttl[0] ? Number(ttl[1]) : null };
     },
-    // Timeout of a drawing round: returns the round_end message (already published) and the
-    // round's start time, or null.
-    async endRound(room: string, round: number, now: number, breakMs: number) {
-      const r = (await cmd.endRound(k.state(room), k.players(room), k.conn(room), k.roster(room), round, now, breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, MATCH_ROUNDS, MAX_PER_TEAM)) as [string, string] | null;
-      return r ? { msg: JSON.parse(r[0]) as RoundEnd, startedAt: Number(r[1]) } : null;
+    // The owner's tick for a drawing round (LUA_TICK): pending snapshots given up, settle, the
+    // deadline (holding: the AI circuit has not decided yet), snapshots. Returns the round_end
+    // (already published) and the round's start time when the round ended.
+    async tick(room: string, now: number, holding: boolean, breakMs: number, roundMs: number, intervalMs: number, graceMs: number) {
+      const r = (await cmd.tick(k.state(room), k.players(room), k.conn(room), k.roster(room), k.pending(room, 'a'), k.pending(room, 'b'), k.strokes(room, 'a'), k.strokes(room, 'b'), k.stream,
+        now, holding ? '1' : '0', breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, MATCH_ROUNDS, MAX_PER_TEAM, room, roundMs, opts.aiDelayMs, intervalMs, graceMs)) as [string, string | number, string?];
+      return r[0] === 'end' ? { ended: { msg: JSON.parse(String(r[1])) as RoundEnd, startedAt: Number(r[2]) }, sent: 0 } : { ended: null, sent: Number(r[1]) };
     },
-    // The next round after the break; frozen: the AI is down (the round starts paused).
-    async startRound(room: string, endedRound: number, words: [string, string], now: number, roundMs: number, frozen: boolean) {
-      return (await cmd.startRound(k.state(room), k.seq(room), k.cids(room), k.strokes(room, 'a'), k.strokes(room, 'b'),
-        endedRound, words[0], words[1], now, roundMs, opts.aiDelayMs, frozen ? '1' : '0', MATCH_ROUNDS, k.channel(room), origin, ROOM_TTL_S)) as number | null;
+    // An ai_guess (any pod; LUA_JUDGE). Returns the round_end when it ended the round.
+    async judge(room: string, team: string, round: number, seq: number, label: string, now: number, breakMs: number) {
+      const r = (await cmd.judge(k.state(room), k.players(room), k.conn(room), k.roster(room), k.pending(room, 'a'), k.pending(room, 'b'),
+        team, round, seq, label, now, breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, MATCH_ROUNDS, MAX_PER_TEAM)) as string[];
+      return r[0] === 'end' ? { msg: JSON.parse(r[1]!) as RoundEnd, startedAt: Number(r[2]) } : null;
+    },
+    // The next round after the break (never while paused: the break waits for the AI).
+    async startRound(room: string, endedRound: number, words: [string, string], now: number, roundMs: number) {
+      return (await cmd.startRound(k.state(room), k.seq(room), k.cids(room), k.strokes(room, 'a'), k.strokes(room, 'b'), k.pending(room, 'a'), k.pending(room, 'b'),
+        endedRound, words[0], words[1], now, roundMs, opts.aiDelayMs, '0', MATCH_ROUNDS, k.channel(room), origin, ROOM_TTL_S)) as number | null;
     },
     async lease(room: string): Promise<boolean> {
       return Number(await cmd.lease(k.owner(room), opts.pod, LEASE_MS)) === 1;

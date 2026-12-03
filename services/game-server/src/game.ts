@@ -1,9 +1,10 @@
 // WebSocket side of I1 and the per-pod room loops.
 //   - Every room-wide message goes through Redis Pub/Sub (room:{id}), also back to the pod
 //     that published it, so one path serves one pod or many (P2-3 verifies multi-replica).
-//   - Each pod drives the timer of rooms it holds the lease for (room:{id}:owner): ends rounds
-//     and starts the next one (AI snapshots and judging: stage 3). While the AI circuit is
-//     open (no worker heartbeat in ai:last_ok for 5 s) it pauses those timers (P2-5a).
+//   - Each pod drives the timer of rooms it holds the lease for (room:{id}:owner): sends each
+//     team's canvas to the AI every second, ends rounds on time, starts the next one. Every pod
+//     judges the ai_guess it receives (one script, idempotent). While the AI circuit is open
+//     (no worker heartbeat in ai:last_ok for 5 s) the owner pauses its rooms (P2-5a).
 //   - Nothing about a room lives only in this process: a killed pod loses only its sockets.
 import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
@@ -17,13 +18,16 @@ import type { Config } from './config.ts';
 import type { Log } from './logger.ts';
 import type { Metrics } from './metrics.ts';
 import type { Scores } from './scores.ts';
-import type { Phase, PlayerList, RoomState, Store } from './store.ts';
+import type { Phase, PlayerList, RoundEnd, RoomState, Store } from './store.ts';
 
 const JOIN_TIMEOUT_MS = 5000; // I1: join within 5 s of opening
 const PING_MS = 2000; // D15
 const SILENT_CLOSE_MS = 10_000; // nothing heard (no pong either) for this long: the path is dead
 const TICK_MS = 250;
 const MIN_RESUME_MS = 2000; // a resumed drawing round has at least this long, so the AI sees the latest canvas once
+// a waiting snapshot whose ai:pending key is gone this long is given up (the worker publishes its
+// answer before deleting the key: this leaves the answer time to be judged) and the canvas is sent again
+const PENDING_GRACE_MS = 1000;
 // ai:last_ok is read this often; a change of the circuit runs the owned rooms' ticks at once, so
 // ai_status follows about 5.1-5.2 s after the last heartbeat (seen <= 100 ms after it was written)
 const AI_CHECK_MS = 100;
@@ -85,6 +89,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
   const byPlayer = new Map<string, Conn>(); // room\nplayerId -> its newest connection on this pod
   const owned = new Set<string>(); // rooms this pod holds the lease for
   const busy = new Set<string>(); // rooms whose tick is running
+  let judging = 0; // ai_guess judgements in flight
   const strokeStart = new Map<string, number>(); // room\ncid -> receive time, for the fan-out histogram
   const timers: NodeJS.Timeout[] = [];
   let shuttingDown = false;
@@ -261,7 +266,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       return;
     }
     if ((msg.type === 'ai_guess') !== origin.startsWith('ai-inference/')) return;
-    if (msg.type === 'ai_guess') onGuess(room, msg).catch((e: Error) => log('error', 'judging ai_guess failed', { room, error: e.message }));
+    if (msg.type === 'ai_guess') onGuess(room, msg).catch((e: Error) => logOnce('judge', 'judging ai_guess failed', e)); // every pod judges: another may succeed
     const entry = rooms.get(room);
     if (!entry) return;
     followTeams(entry, msg); // before delivering: a team change applies to what follows it
@@ -427,7 +432,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
   // conditions, changes the room and publishes players (and round_start for start).
   async function lobby(conn: Conn, j: Joined, msg: Ready | Start | TeamMsg) {
     const value = msg.type === 'team' ? msg.team : msg.type === 'ready' ? (msg.ready ? '1' : '0') : '';
-    const r = await store.lobby(j.room, msg.type, j.playerId, conn.token, now(), value, twoWords(null), cfg.roundMs, aiOpen === true);
+    const r = await store.lobby(j.room, msg.type, j.playerId, conn.token, now(), value, twoWords(null), cfg.roundMs); // a start while the room is paused starts frozen (in Lua)
     if (r === -7) return sendError(conn, 'match_in_progress', 'only in the lobby, between matches');
     if (r === -8) return sendError(conn, 'team_full', 'that team has 4 players');
     if (r === -9) return sendError(conn, 'not_host', 'only the host can start');
@@ -528,8 +533,8 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       const cut = setTimeout(() => conn.ws.terminate(), REPLAY_TOTAL_MS); // frees the slot in time
       try {
         await sendState(conn, room, playerId, team, snap.state, snap.seq, snap.strokes, players);
-        // as the mock: the AI is down -> tell the joiner right after its state
-        if (aiOpen === true) sendMsg(conn, { type: 'ai_status', available: false });
+        // the room is paused for the AI (P2-5a; the same on every pod) -> tell the joiner right after its state
+        if (snap.state.paused) sendMsg(conn, { type: 'ai_status', available: false });
       } finally {
         clearTimeout(cut);
       }
@@ -683,31 +688,40 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     const n = now();
     if (aiOpen !== null && aiOpen !== t.paused) {
       // P2-5a: pause or resume with the AI circuit; the script publishes the room's ai_status
-      const done = aiOpen ? await store.pause(room, n, aiAliveAt() || n, cfg.roundMs, cfg.breakMs) : await store.resume(room, n, MIN_RESUME_MS);
+      const done = aiOpen ? await store.pause(room, n, aiAliveAt() || n, cfg.roundMs, cfg.breakMs) : await store.resume(room, n, MIN_RESUME_MS, PENDING_GRACE_MS);
       if (done) log('info', aiOpen ? 'timer paused: AI unavailable' : 'timer resumed: AI available', { room, round: t.round });
       return;
     }
-    const action = due(t, n);
-    // The AI may have died before the deadline (no heartbeat seen since): the timeout waits for
-    // the circuit; if it opens, the pause gives back the time since the AI was last seen.
-    if (action === 'end' && holding(t.deadlineMs)) return;
-    if (action === 'end') {
-      const r = await store.endRound(room, t.round, n, cfg.breakMs);
-      if (r) {
-        scores?.record(room, r.startedAt, r.msg); // the script published round_end and players
-        log('info', 'round ended', { room, round: t.round, reason: 'timeout' });
-      }
-    } else if (action === 'start') {
-      // a round that starts while the AI is down starts frozen (mock startRound)
-      const r = await store.startRound(room, t.round, twoWords(t.word), n, cfg.roundMs, aiOpen === true);
+    if (t.phase === 'drawing') {
+      // One script: snapshots given up, settle, the deadline, the next snapshots. The AI may have
+      // died before the deadline (no heartbeat seen since): the timeout waits for the circuit; if
+      // it opens, the pause gives back the time since the AI was last seen.
+      const r = await store.tick(room, n, holding(t.deadlineMs), cfg.breakMs, cfg.roundMs, cfg.snapshotIntervalMs, PENDING_GRACE_MS);
+      if (r.ended) roundEnded(room, r.ended);
+    } else if (due(t, n) === 'start') {
+      const r = await store.startRound(room, t.round, twoWords(t.word), n, cfg.roundMs);
       if (r) log('info', 'round started', { room, round: r });
     }
-    // snapshots every second per team: stage 3
+  }
+  function roundEnded(room: string, r: { msg: RoundEnd; startedAt: number }) {
+    scores?.record(room, r.startedAt, r.msg); // the script published round_end and players
+    log('info', 'round ended', { room, round: r.msg.round, reason: r.msg.reason, winner: r.msg.winner });
   }
 
-  // Judging the AI's answers (earliest correct canvas wins) is stage 3; until then a guess is
-  // only forwarded to its team.
-  async function onGuess(_room: string, _msg: ServerMsg) {}
+  // An ai_guess: judged in one script on every pod that receives it (idempotent; the earliest
+  // correct canvas wins, C's rules on PR #2), so a guess is never lost with an owner change.
+  async function onGuess(room: string, msg: ServerMsg) {
+    const top = msg.guesses?.[0];
+    if (shuttingDown || !top || !msg.team || typeof msg.round !== 'number' || typeof msg.seq !== 'number') return;
+    judging++; // shutdown waits for these
+    try {
+      const r = await store.judge(room, msg.team, msg.round, msg.seq, top.label, now(), cfg.breakMs);
+      if (r) roundEnded(room, r);
+      recovered('judge');
+    } finally {
+      judging--;
+    }
+  }
   // Every 2 s: pings first (never delayed by Redis: I1 clients count 5 s of silence as dead),
   // then the seats of all rooms renewed in parallel.
   async function presence() {
@@ -846,7 +860,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
         ws.send(JSON.stringify({ type: 'reconnect', reason: 'server shutting down' }));
         ws.close(1012, 'reconnect');
       }
-      while (busy.size > 0) await new Promise((r) => setTimeout(r, 20));
+      while (busy.size > 0 || judging > 0) await new Promise((r) => setTimeout(r, 20));
       await Promise.allSettled([...owned].map((room) => store.release(room)));
       owned.clear();
       const closing = new Promise<void>((resolve) => wss.close(() => resolve()));

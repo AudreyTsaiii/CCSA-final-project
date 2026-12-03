@@ -108,10 +108,10 @@ async function listen(room) {
 
 // What lane A's game-server does for a room: state, pending flag, then the stream entry.
 // stateRound differs from round to make the entry stale; extra adds fields to the entry.
-// proto 2: one entry per submission of a team.
+// proto 2: one entry per snapshot of a team's canvas; the pending key holds its seq (request id).
 async function enqueue(room, round, seq, { word = 'cat', stateRound = round, extra = [], team = 'a' } = {}) {
   await redis.hset(k(`room:${room}:state`), 'round', String(stateRound), 'word', word);
-  await redis.set(k(`ai:pending:${room}:${team}`), '1', 'EX', 5);
+  await redis.set(k(`ai:pending:${room}:${team}`), String(seq), 'EX', 5);
   return redis.xadd(k('ai:snapshots'), '*', 'room', room, 'team', team, 'round', String(round), 'seq', String(seq), 'enqueuedAt', String(Date.now()), ...extra);
 }
 
@@ -177,6 +177,17 @@ test('team b: the guess goes to team b and only its pending flag is cleared (pro
     assert.deepEqual([env.msg.team, env.msg.seq], ['b', 9]);
     assert.ok(await eventually(async () => !(await redis.exists(k('ai:pending:r2b:b')))));
     assert.equal(await redis.exists(k('ai:pending:r2b:a')), 1, "team a's flag must not be touched");
+  }));
+
+test('a late answer does not delete the pending key of a newer snapshot (compare and delete)', { skip }, () =>
+  withAi({ pCorrect: 1 }, 'r2c', async (ai, l) => {
+    await enqueue('r2c', 1, 5);
+    await redis.set(k('ai:pending:r2c:a'), '8', 'EX', 5); // meanwhile a newer snapshot (seq 8) holds the key
+    const env = await l.next(1000);
+    assert.equal(env?.msg.seq, 5);
+    await eventually(async () => (await pendingCount()) === 0);
+    await sleep(100);
+    assert.equal(await redis.get(k('ai:pending:r2c:a')), '8');
   }));
 
 test('an entry with an unknown extra field is still answered (lenient receiver)', { skip }, () =>

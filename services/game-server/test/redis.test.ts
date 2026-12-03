@@ -644,29 +644,161 @@ test('two players joining a new room at the same moment: one per team, each draw
     b.close();
   }));
 
-test('Pub/Sub input: guesses only from workers and only for the current round; junk is ignored', { skip: skip || 'team mode: rewritten in stage 3 (snapshots, judging)' }, () =>
-  withServer({}, async (srv) => {
-    const a = await client(srv.port);
-    const pa = pid();
-    const st = await a.join('pub', pa, 'A');
-    a.send(stroke(pa, 1)); // seq 1: the guesses below saw it
-    await a.waitFor((m) => m.type === 'stroke');
+// The snapshot entries of a room in ai:snapshots, oldest first.
+async function snapshotsOf(room: string) {
+  const entries = await redis.xrange(`${prefix}ai:snapshots`, '-', '+');
+  return entries
+    .map(([, f]) => Object.fromEntries(Array.from({ length: f.length / 2 }, (_, i) => [f[2 * i]!, f[2 * i + 1]!])) as Record<string, string>)
+    .filter((e) => e.room === room);
+}
+async function untilSnapshot(room: string, team: string, seq: number, ms = 3000) {
+  const t0 = mono();
+  for (;;) {
+    if ((await snapshotsOf(room)).some((e) => e.team === team && Number(e.seq) === seq)) return;
+    if (mono() - t0 > ms) throw new Error(`no snapshot of team ${team} at seq ${seq}: ${JSON.stringify(await snapshotsOf(room))}`);
+    await sleep(25);
+  }
+}
+const guessMsg = (round: number, team: string, seq: number, label: string) => ({
+  type: 'ai_guess',
+  round,
+  team,
+  seq,
+  guesses: [{ label, confidence: 0.9 }, { label: 'x', confidence: 0.05 }, { label: 'y', confidence: 0.01 }],
+});
+const publishGuess = (room: string, msg: object, origin = 'ai-inference/w1') => redis.publish(`${prefix}room:${room}`, JSON.stringify({ origin, msg }));
+
+test('Pub/Sub input: guesses only from workers, for this round and a canvas the team has; junk is ignored; a correct one wins the round', { skip }, () =>
+  withServer({ aiDelayMs: 0, snapshotIntervalMs: 200 }, async (srv) => {
+    const { cs: [a0, b0], ids: [pa, pb], start } = await playing(srv.port, 'pub');
+    const [a, b] = [a0!, b0!];
+    const word = start.word as string;
+    a.send(stroke(pa!, 1));
+    const s = (await a.waitFor((m) => m.type === 'stroke')).seq as number;
     const ch = `${prefix}room:pub`;
-    const guess = (round: number) => ({ type: 'ai_guess', round, seq: 1, guesses: [{ label: st.word, confidence: 0.9 }, { label: 'x', confidence: 0.05 }, { label: 'y', confidence: 0.01 }] });
     await redis.publish(ch, 'null');
     await redis.publish(ch, '[1,2]');
-    await redis.publish(ch, JSON.stringify({ origin: 'game-server/someone', msg: guess(1) })); // not a worker
-    await redis.publish(ch, JSON.stringify({ origin: 'ai-inference/w1', msg: guess(99) })); // another round
-    await redis.publish(ch, JSON.stringify({ origin: 'ai-inference/w1', msg: { type: 'chat', by: pid(), name: 'x', text: 'x', ts: 1 } })); // a worker chatting (valid message, wrong origin)
+    await publishGuess('pub', guessMsg(1, 'a', s, word), 'game-server/someone'); // not a worker
+    await publishGuess('pub', guessMsg(99, 'a', s, word)); // another round
+    await publishGuess('pub', { ...guessMsg(1, 'a', s + 50, word), model: 'v2' }); // a canvas the team does not have yet (shown, not judged); extra field
+    await publishGuess('pub', guessMsg(1, 'b', s, word)); // team b has no stroke at s
+    await publishGuess('pub', { type: 'chat', by: pid(), name: 'x', text: 'x', ts: 1 }); // a worker chatting
     await redis.publish(ch, JSON.stringify({ origin: 'nope', msg: { type: 'ai_status', available: true } })); // bad origin
+    const g = await a.waitFor((m) => m.type === 'ai_guess' && m.seq === s + 50, 2000);
+    assert.equal('model' in g, false); // the lenient reader dropped it
     await sleep(600);
-    assert.deepEqual(a.got.filter((m) => ['ai_guess', 'round_end', 'chat', 'ai_status'].includes(m.type)), []);
-    await redis.publish(ch, JSON.stringify({ origin: 'ai-inference/w1', msg: { ...guess(1), model: 'v2' } })); // valid, extra field
-    const g = await a.waitFor((m) => m.type === 'ai_guess', 2000);
-    assert.equal('model' in g, false);
-    const end = await a.waitFor((m) => m.type === 'round_end', 2000);
-    assert.equal(end.reason, 'guessed');
-    a.close();
+    assert.deepEqual([...a.got, ...b.got].filter((m) => ['round_end', 'chat', 'ai_status'].includes(m.type)), []);
+    assert.deepEqual(b.got.filter((m) => m.type === 'ai_guess' && m.team === 'a'), []); // team a's guesses are not b's
+    // the right answer (trimmed, any case) about the canvas a has: a wins (not shown again: older than the one shown)
+    await publishGuess('pub', guessMsg(1, 'a', s, ` ${word.toUpperCase()} `));
+    const end = await b.waitFor((m) => m.type === 'round_end', 2000);
+    assert.deepEqual([end.reason, end.winner, end.teamScores], ['guessed', 'a', { a: 1, b: 0 }]);
+    assert.deepEqual(end.scores, [{ playerId: pa, name: 'P0', score: 1, delta: 1 }, { playerId: pb, name: 'P1', score: 0, delta: 0 }]);
+    const players = await b.waitFor((m) => m.type === 'players' && listed(m).some((p) => p.score === 1), 2000);
+    assert.deepEqual(listed(players).map((p) => p.score), [1, 0]);
+  }));
+
+test('the earliest correct canvas wins: a later correct answer waits for the other team\'s earlier snapshot', { skip }, () =>
+  withServer({ aiDelayMs: 0, snapshotIntervalMs: 200, breakMs: 300 }, async (srv) => {
+    const { cs: [a0, b0], ids: [pa0, pb0], start } = await playing(srv.port, 'first');
+    const [a, b, pa, pb] = [a0!, b0!, pa0!, pb0!];
+    for (const [round, word, answerFirst] of [[1, start.word as string, 'b'], [2, '', 'b']] as const) {
+      const w = round === 1 ? word : ((await a.waitFor((m) => m.type === 'round_start' && m.round === 2, 3000)).word as string);
+      const n = a.got.length;
+      a.send(stroke(pa, round * 10));
+      const sa = (await a.waitFor((m) => m.type === 'stroke', 2000, n)).seq as number;
+      await untilSnapshot('first', 'a', sa);
+      const nb = b.got.length;
+      b.send(stroke(pb, round * 10));
+      const sb = (await b.waitFor((m) => m.type === 'stroke', 2000, nb)).seq as number;
+      await untilSnapshot('first', 'b', sb);
+      assert.ok(sa < sb);
+      // b answered correctly first, but a's earlier snapshot is still waiting: no result yet
+      await publishGuess('first', guessMsg(round, answerFirst, sb, w));
+      await sleep(400);
+      assert.equal(a.got.filter((m) => m.type === 'round_end' && m.round === round).length, 0, `round ${round} ended before a's answer`);
+      if (round === 1) {
+        await publishGuess('first', guessMsg(round, 'a', sa, 'not it')); // a was wrong: b wins
+        const end = await a.waitFor((m) => m.type === 'round_end' && m.round === 1, 2000);
+        assert.deepEqual([end.winner, end.teamScores], ['b', { a: 0, b: 1 }]);
+      } else {
+        await publishGuess('first', guessMsg(round, 'a', sa, w)); // a was right too, with the earlier canvas: a wins
+        const end = await a.waitFor((m) => m.type === 'round_end' && m.round === 2, 2000);
+        assert.deepEqual([end.winner, end.teamScores], ['a', { a: 1, b: 1 }]);
+      }
+    }
+    // the pending keys hold the snapshot seq (contracts pendingValue) and are gone after the round
+    assert.equal(await redis.exists(`${prefix}ai:pending:first:a`, `${prefix}ai:pending:first:b`), 0);
+  }));
+
+test('snapshots: not before aiDelayMs, not of an empty or unchanged canvas, one waiting per team, valid entries; a lost answer -> the canvas is sent again', { skip }, () =>
+  withServer({ aiDelayMs: 1000, snapshotIntervalMs: 300 }, async (srv) => {
+    const { cs: [a0], ids: [pa0], start } = await playing(srv.port, 'snaps');
+    const [a, pa] = [a0!, pa0!];
+    const t0 = mono();
+    a.send(stroke(pa, 1));
+    const s1 = (await a.waitFor((m) => m.type === 'stroke')).seq as number;
+    await untilSnapshot('snaps', 'a', s1, 3000);
+    assert.ok(mono() - t0 >= 700, `a snapshot ${mono() - t0} ms into the round (aiDelayMs 1000; the server's wall clock may jump)`);
+    assert.equal(await redis.get(`${prefix}ai:pending:snaps:a`), String(s1)); // the request id
+    // while it waits, a new stroke does not send a second snapshot
+    a.send(stroke(pa, 2));
+    const s2 = (await a.waitFor((m) => m.type === 'stroke' && m.cid === `${pa}:2`)).seq as number;
+    await sleep(700);
+    assert.deepEqual((await snapshotsOf('snaps')).map((e) => Number(e.seq)), [s1]);
+    // the answer comes (wrong): the newer canvas goes next
+    await publishGuess('snaps', guessMsg(1, 'a', s1, 'nope'));
+    await untilSnapshot('snaps', 'a', s2);
+    // an unchanged canvas is not sent again, even when nothing waits
+    await publishGuess('snaps', guessMsg(1, 'a', s2, 'nope'));
+    await sleep(800);
+    assert.deepEqual((await snapshotsOf('snaps')).map((e) => Number(e.seq)), [s1, s2]);
+    // team b never drew: no snapshot of its empty canvas
+    assert.ok((await snapshotsOf('snaps')).every((e) => e.team === 'a'));
+    for (const e of await snapshotsOf('snaps')) {
+      assert.equal(checkShared('snapshotEntry', e), null, JSON.stringify(e));
+      assert.equal(e.round, String(start.round));
+    }
+    // a lost answer: the key disappears without an ai_guess -> after the grace the canvas is sent again
+    a.send(stroke(pa, 3));
+    const s3 = (await a.waitFor((m) => m.type === 'stroke' && m.cid === `${pa}:3`)).seq as number;
+    await untilSnapshot('snaps', 'a', s3);
+    await redis.del(`${prefix}ai:pending:snaps:a`);
+    const t1 = mono();
+    for (let i = 0; (await snapshotsOf('snaps')).filter((e) => Number(e.seq) === s3).length < 2; i++) {
+      if (i > 120) throw new Error('the canvas was not sent again');
+      await sleep(25);
+    }
+    assert.ok(mono() - t1 >= 700, `sent again after ${mono() - t1} ms (grace 1000 ms; the server's wall clock may jump)`);
+  }));
+
+test('at the deadline waiting snapshots are dropped: a correct answer that waited for them wins; without one it is a timeout', { skip }, () =>
+  withServer({ aiDelayMs: 0, snapshotIntervalMs: 200, roundMs: 2500, breakMs: 300 }, async (srv) => {
+    const { cs: [a0, b0], ids: [pa0, pb0], start } = await playing(srv.port, 'dead');
+    const [a, b, pa, pb] = [a0!, b0!, pa0!, pb0!];
+    a.send(stroke(pa, 1));
+    const sa = (await a.waitFor((m) => m.type === 'stroke')).seq as number;
+    await untilSnapshot('dead', 'a', sa);
+    b.send(stroke(pb, 1));
+    const sb = (await b.waitFor((m) => m.type === 'stroke')).seq as number;
+    await untilSnapshot('dead', 'b', sb);
+    await publishGuess('dead', guessMsg(1, 'b', sb, start.word as string)); // waits for a's earlier snapshot, which never gets an answer
+    const end = await a.waitFor((m) => m.type === 'round_end', 4000);
+    assert.deepEqual([end.reason, end.winner], ['guessed', 'b']);
+    // round 2: a draws, its snapshot gets no answer in time -> timeout, nobody scores
+    const r2 = await a.waitFor((m) => m.type === 'round_start' && m.round === 2, 3000);
+    const n2 = a.got.length;
+    a.send(stroke(pa, 2));
+    const sa2 = (await a.waitFor((m) => m.type === 'stroke', 2000, n2)).seq as number;
+    await untilSnapshot('dead', 'a', sa2);
+    const end2 = await a.waitFor((m) => m.type === 'round_end' && m.round === 2, 5000);
+    assert.deepEqual([end2.reason, end2.winner, end2.teamScores], ['timeout', null, { a: 0, b: 1 }]);
+    // the right answer to that snapshot, arriving after the deadline, is ignored
+    const n = a.got.length;
+    await publishGuess('dead', guessMsg(2, 'a', sa2, r2.word as string));
+    await sleep(300);
+    assert.equal(a.got.slice(n).filter((m) => m.type === 'round_end').length, 0);
+    assert.deepEqual(JSON.parse((await redis.hget(`${prefix}room:dead:state`, 'scoreA'))!), 0);
   }));
 
 test('the same player joining again: the new connection wins, the old one is closed with 4001', { skip }, () =>
@@ -834,7 +966,22 @@ test('a connection whose seat is gone cannot draw, clear or chat: reconnect; one
     assert.deepEqual([a, b, c, d, e].flatMap((x) => x.got).filter((m) => ['chat', 'stroke', 'clear'].includes(m.type)), []);
   }));
 
-test.todo('a guess that saw the canvas before the last clear cannot end the round (stage 3: JUDGE)');
+test('a correct answer about a canvas cleared since does not count (checked atomically with the clear)', { skip }, () =>
+  withServer({ aiDelayMs: 0, snapshotIntervalMs: 200 }, async (srv) => {
+    const { cs: [a0], ids: [pa0], start } = await playing(srv.port, 'clr');
+    const [a, pa] = [a0!, pa0!];
+    a.send(stroke(pa, 1));
+    const s = (await a.waitFor((m) => m.type === 'stroke')).seq as number;
+    await untilSnapshot('clr', 'a', s);
+    a.send({ type: 'clear', cid: `${pa}:2` });
+    await a.waitFor((m) => m.type === 'clear');
+    await publishGuess('clr', guessMsg(1, 'a', s, start.word as string));
+    await a.waitFor((m) => m.type === 'ai_guess', 1000); // shown to the team
+    await sleep(400);
+    assert.deepEqual(a.got.filter((m) => m.type === 'round_end'), []);
+    // the answer released the waiting snapshot all the same
+    assert.equal(await redis.hget(`${prefix}room:clr:state`, 'pend_a'), '');
+  }));
 
 test('a connected player whose record was lost (Redis data loss) is asked to join again', { skip }, () =>
   withServer({}, async (srv) => {
@@ -956,7 +1103,7 @@ test('round timer: the round ends on timeout (nobody wins) and the next one star
     a.close();
   }));
 
-test('with the fake AI: a snapshot is enqueued, its correct guess ends the round, everyone scores 10 + seconds left', { skip: skip || 'team mode: rewritten in stage 3 (snapshots, judging)' }, async () => {
+test('with the fake AI: each team\'s canvas is guessed, the earliest correct canvas wins the round', { skip }, async () => {
   // imported here, not at the top: CI installs each project separately and skips this file
   const fakeAi = '../../../tools/fake-ai/src/fake-ai.js';
   const { startFakeAi } = (await import(fakeAi)) as {
@@ -967,26 +1114,22 @@ test('with the fake AI: a snapshot is enqueued, its correct guess ends the round
   await ai.ready;
   try {
     await waitForFakeBeat();
-    await withServer({}, async (srv) => {
-      const a = await client(srv.port);
-      const b = await client(srv.port);
-      const pa = pid();
-      await a.join('ai', pa, 'A');
-      await b.join('ai', pid(), 'B');
-      a.send(stroke(pa, 1));
-      const guess = await a.waitFor((m) => m.type === 'ai_guess', 3000);
+    await withServer({ aiDelayMs: 300, snapshotIntervalMs: 200 }, async (srv) => {
+      const { cs: [a0, b0], ids: [pa, pb] } = await playing(srv.port, 'ai');
+      const [a, b] = [a0!, b0!];
+      a.send(stroke(pa!, 1));
+      b.send(stroke(pb!, 1));
+      const sa = (await a.waitFor((m) => m.type === 'stroke')).seq as number;
+      const sb = (await b.waitFor((m) => m.type === 'stroke')).seq as number;
       const end = await a.waitFor((m) => m.type === 'round_end', 3000);
-      assert.equal(end.reason, 'guessed');
-      const scores = end.scores as { delta: number; score: number }[];
-      assert.equal(scores.length, 2);
-      assert.ok(scores.every((s) => s.delta >= 10 + 55 && s.delta <= 70 && s.score === s.delta), JSON.stringify(scores));
-      assert.equal((guess.guesses as { label: string }[])[0]?.label, end.word);
-      const players = await b.waitFor((m) => m.type === 'players' && (m.players as { score: number }[]).every((p) => p.score > 0), 2000);
-      assert.equal((players.players as unknown[]).length, 2);
-      const entries = await redis.xrange(`${prefix}ai:snapshots`, '-', '+');
-      const mine = entries.map(([, f]) => Object.fromEntries(Array.from({ length: f.length / 2 }, (_, i) => [f[2 * i], f[2 * i + 1]]))).filter((e) => e.room === 'ai');
+      const first = sa < sb ? 'a' : 'b';
+      assert.deepEqual([end.reason, end.winner], ['guessed', first]); // both canvases are right: the earlier one wins
+      const guess = await (first === 'a' ? a : b).waitFor((m) => m.type === 'ai_guess', 1000);
+      assert.deepEqual([guess.team, (guess.guesses as { label: string }[])[0]?.label], [first, end.word]);
+      const mine = await snapshotsOf('ai');
       assert.ok(mine.length >= 1);
       for (const e of mine) assert.equal(checkShared('snapshotEntry', e), null, JSON.stringify(e));
+      // (the fake's compare-and-delete of ai:pending is tested in tools/fake-ai)
       a.close();
       b.close();
     });
@@ -996,7 +1139,7 @@ test('with the fake AI: a snapshot is enqueued, its correct guess ends the round
   }
 });
 
-test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused, drawing and chat work; back -> resumes, AI guesses the latest canvas', { skip: skip || 'team mode: rewritten in stage 3 (AI outage with teams)' }, async () => {
+test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused, drawing and chat work; back -> resumes, AI guesses the latest canvas', { skip }, async () => {
   const fakeAi = '../../../tools/fake-ai/src/fake-ai.js';
   const { startFakeAi } = (await import(fakeAi)) as {
     startFakeAi: (o: object) => { ready: Promise<void>; stop: () => Promise<void>; setMode: (m: string) => void };
@@ -1008,14 +1151,10 @@ test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused
     await ai.ready;
     env = await watchEnvelopes();
     await waitForFakeBeat();
-    await withServer({ roundMs: 8000, breakMs: 500 }, async (srv) => {
-      const a = await client(srv.port);
-      const b = await client(srv.port);
-      const pa = pid();
-      const st = await a.join('degrade', pa, 'A');
-      const deadline = Date.now() + (st.timeLeftMs as number); // when the round would have ended (wall clock, like the server)
-      await b.join('degrade', pid(), 'B');
-      assert.equal(st.paused, false);
+    await withServer({ roundMs: 8000, breakMs: 500, aiDelayMs: 0, snapshotIntervalMs: 200 }, async (srv) => {
+      const { cs: [a0, b0], ids: [pa0] } = await playing(srv.port, 'degrade');
+      const deadline = Date.now() + 8000; // when the round would have ended (wall clock, like the server)
+      const [a, b, pa] = [a0!, b0!, pa0!];
       a.send(stroke(pa, 1));
       await a.waitFor((m) => m.type === 'ai_guess', 3000); // the AI works
       const down = Date.now();
@@ -1032,13 +1171,15 @@ test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused
       const c = await client(srv.port);
       const s1 = await c.join('degrade', pid(), 'C');
       assert.equal(s1.paused, true);
+      await c.waitFor((m) => m.type === 'ai_status' && m.available === false, 1000); // told right after its state
       const left = s1.timeLeftMs as number;
       assert.ok(left >= deadline - down - 1600 && left <= deadline - down + 2500, `frozen ${left} ms; ${deadline - down} ms were left when the AI stopped`);
-      const entries = async () => (await redis.xrange(`${prefix}ai:snapshots`, '-', '+')).filter(([, f]) => f[1] === 'degrade').length;
-      const queued = await entries();
+      const queued = (await snapshotsOf('degrade')).length;
       // drawing and chat keep working
       a.send(stroke(pa, 2));
-      await b.waitFor((m) => m.type === 'stroke' && m.cid === `${pa}:2`, 2000);
+      const latest = (await a.waitFor((m) => m.type === 'stroke' && m.cid === `${pa}:2`, 2000)) as Msg; // (team b never sees a's canvas)
+      assert.equal(latest.team, 'a');
+      await sleep(1100); // the lobby messages of the start used this second's chat allowance
       a.send({ type: 'chat', text: 'still here' });
       await b.waitFor((m) => m.type === 'chat' && m.text === 'still here', 2000);
       // past the original deadline: no round_end, the time left did not move, no snapshot queued
@@ -1048,14 +1189,14 @@ test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused
       const s2 = await d.join('degrade', pid(), 'D');
       assert.deepEqual([s2.paused, s2.timeLeftMs], [true, left]);
       assert.deepEqual(a.got.slice(off).filter((m) => m.type === 'ai_guess'), [], 'no guesses while the AI is down');
-      assert.equal(await entries(), queued, `no snapshots are enqueued while paused: ${JSON.stringify((await redis.xrange(`${prefix}ai:snapshots`, '-', '+')).filter(([, f]) => f[1] === 'degrade'))}, paused at seq ${s1.seq as number}`);
+      assert.equal((await snapshotsOf('degrade')).length, queued, 'no snapshots are enqueued while paused');
       // back: resumed with the same time left; the AI then guesses the latest canvas
       ai.setMode('ok');
       const on = a.got.length;
       await a.waitFor((m) => m.type === 'ai_status' && m.available === true, 3000, on);
       const resumed = mono();
       const g = await a.waitFor((m) => m.type === 'ai_guess', 4000, on);
-      assert.equal(g.seq, s2.seq, 'the guess after recovery saw the canvas drawn during the outage');
+      assert.equal(g.seq, latest.seq, 'the guess after recovery saw the canvas drawn during the outage');
       const end = await a.waitFor((m) => m.type === 'round_end', left + 3000, on);
       assert.equal(end.reason, 'timeout');
       assert.ok(mono() - resumed >= left - 1600, `round ended ${mono() - resumed} ms after resuming, ${left} ms were left`);
@@ -1072,90 +1213,149 @@ test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused
   }
 });
 
-test('P2-5a: a timeout waits while the heartbeat is late; the pause gives the time back; a paused room survives an empty moment; an unchanged canvas is sent again', { skip: skip || 'team mode: rewritten in stage 3 (AI outage with teams)' }, async () => {
+test('P2-5a: a timeout waits while the heartbeat is late; the pause gives the time back; a paused room survives an empty moment; an unchanged canvas is sent again', { skip }, async () => {
   try {
-    await withServer({ roundMs: 3000, breakMs: 500 }, async (srv) => {
-      const a = await client(srv.port);
-      const pa = pid();
-      const st = await a.join('late', pa, 'A');
-      const deadline = Date.now() + (st.timeLeftMs as number);
+    await withServer({ roundMs: 3000, breakMs: 500, aiDelayMs: 0, snapshotIntervalMs: 200 }, async (srv) => {
+      const { cs: [a0, b0], ids: [pa0, pb0], start } = await playing(srv.port, 'late');
+      const deadline = Date.now() + 3000;
+      const [a, b, pa, pb] = [a0!, b0!, pa0!, pb0!];
       a.send(stroke(pa, 1));
       const s = await a.waitFor((m) => m.type === 'stroke');
       // let the stroke's snapshot be enqueued while the AI is fine; stopping the heartbeat ~1.5 s
       // into the 3 s round keeps the circuit (open ~5 s after the last beat) clear of the checks
       // just after the deadline, even when a wall-clock jump stretches the wait for it
-      await sleep(1500);
+      await untilSnapshot('late', 'a', s.seq as number);
+      await sleep(1300);
       heartbeat.on = false; // the worker "dies" (its last heartbeat stays in Redis for up to 10 s)
       const died = Date.now();
       // after the deadline, before the circuit opens: a correct guess does not end the round either
       await untilWall(deadline + 1000); // > one wall-clock jump past the server's deadline
       assert.deepEqual(a.got.filter((m) => m.type === 'ai_status'), [], 'the circuit opened too early for this check');
-      const guesses = [{ label: st.word, confidence: 0.9 }, { label: 'x', confidence: 0.05 }, { label: 'y', confidence: 0.01 }];
-      await redis.publish(`${prefix}room:late`, JSON.stringify({ origin: 'ai-inference/w1', msg: { type: 'ai_guess', round: 1, seq: s.seq, guesses } }));
+      await publishGuess('late', guessMsg(1, 'a', s.seq as number, start.word as string));
       await a.waitFor((m) => m.type === 'ai_guess', 1000);
       await sleep(300);
-      assert.deepEqual(a.got.filter((m) => m.type === 'round_end'), [], `a late guess while the timeout is held must wait for the circuit; got ${JSON.stringify(a.got.filter((m) => m.type !== 'ping').map((m) => [m.type, m.available ?? m.reason ?? m.seq ?? '']))}, died ${died - (deadline - (st.timeLeftMs as number))} ms after the state, deadline ${st.timeLeftMs as number}; now ${Date.now() % 100_000}; server: ${serverTrace.join(" | ")}`);
+      assert.deepEqual(a.got.filter((m) => m.type === 'round_end'), [], `a late guess while the timeout is held must wait for the circuit; server: ${serverTrace.join(' | ')}`);
       await a.waitFor((m) => m.type === 'ai_status' && m.available === false, 7000);
       assert.deepEqual(a.got.filter((m) => m.type === 'round_end'), [], 'the deadline passed during detection, but the timeout waited');
-      const b = await client(srv.port);
-      const s1 = await b.join('late', pid(), 'B');
+      const w = await client(srv.port);
+      const s1 = await w.join('late', pid(), 'W');
       assert.equal(s1.paused, true);
       assert.ok((s1.timeLeftMs as number) >= deadline - died - 1600, `frozen ${s1.timeLeftMs as number} ms, ${deadline - died} ms were left when the AI stopped`);
       // everyone leaves and comes back while paused, more than 6 s after the stale deadlineMs:
       // same round, same canvas
       await untilWall(deadline + 6500);
-      a.close();
-      b.close();
-      for (let i = 0; (await redis.zcard(`${prefix}room:late:conn`)) > 0; i++) {
-        if (i > 60) throw new Error('the seats were not freed');
-        await sleep(50);
-      }
+      for (const x of [a, b, w]) x.close();
+      await untilSeats('late', 0);
       const c = await client(srv.port);
-      const s2 = await c.join('late', pid(), 'C');
+      const s2 = await c.join('late', pa, 'P0');
       assert.deepEqual([s2.round, s2.paused, s2.timeLeftMs, (s2.strokes as unknown[]).length], [1, true, s1.timeLeftMs, 1]);
+      const cb = await client(srv.port);
+      await cb.join('late', pb, 'P1');
       // back: the canvas (unchanged since before the outage) is enqueued again
-      const before = (await redis.xrange(`${prefix}ai:snapshots`, '-', '+')).filter(([, f]) => f[1] === 'late').length;
-      // a pending flag left by a job the dead worker never finished must not block it
-      await redis.set(`${prefix}ai:pending:late`, '1', 'EX', 5);
+      const before = (await snapshotsOf('late')).length;
+      // a pending key left by a job the dead worker never finished must not block it
+      await redis.set(`${prefix}ai:pending:late:a`, '1', 'EX', 5);
       await setHeartbeat(true);
       await c.waitFor((m) => m.type === 'ai_status' && m.available === true, 2000);
       await sleep(600);
-      const after = (await redis.xrange(`${prefix}ai:snapshots`, '-', '+')).filter(([, f]) => f[1] === 'late');
+      const after = await snapshotsOf('late');
       assert.equal(after.length, before + 1, 'the latest canvas was enqueued again after the outage');
-      assert.equal(after[after.length - 1]![1][5], String(s.seq));
+      assert.equal(after[after.length - 1]!.seq, String(s.seq));
       await c.waitFor((m) => m.type === 'round_end' && m.reason === 'timeout', (s1.timeLeftMs as number) + 3000);
       c.close();
+      cb.close();
     });
   } finally {
     await setHeartbeat(true);
   }
 });
 
-test('P2-5a: while paused a correct guess scores with the frozen time left, and the break waits for the AI', { skip: skip || 'team mode: rewritten in stage 3 (AI outage with teams)' }, async () => {
+test('P2-5a: while paused a correct guess still wins the round, and the break waits for the AI', { skip }, async () => {
   await setHeartbeat(false);
   try {
-    await withServer({ roundMs: 30_000, breakMs: 300 }, async (srv) => {
-      const a = await client(srv.port);
-      const pa = pid();
-      const st = await a.join('frozen', pa, 'A');
+    await withServer({ roundMs: 30_000, breakMs: 300, aiDelayMs: 0, snapshotIntervalMs: 200 }, async (srv) => {
+      const { cs: [a0, b0], ids: [pa0], start } = await playing(srv.port, 'frozen');
+      const [a, b, pa] = [a0!, b0!, pa0!];
       await a.waitFor((m) => m.type === 'ai_status' && m.available === false, 2000); // no heartbeat at all: open at once
       a.send(stroke(pa, 1));
       const s = await a.waitFor((m) => m.type === 'stroke');
-      await sleep(2500); // frozen: still ~30 s left
-      const ch = `${prefix}room:frozen`;
-      const guesses = [{ label: st.word, confidence: 0.9 }, { label: 'x', confidence: 0.05 }, { label: 'y', confidence: 0.01 }];
-      await redis.publish(ch, JSON.stringify({ origin: 'ai-inference/w1', msg: { type: 'ai_guess', round: 1, seq: s.seq, guesses } }));
-      const end = await a.waitFor((m) => m.type === 'round_end', 2000);
-      assert.equal(end.reason, 'guessed');
-      const delta = (end.scores as { delta: number }[])[0]?.delta ?? 0;
-      assert.ok(delta >= 10 + 28, `delta ${delta}: the paused seconds must not count`);
+      await sleep(1000);
+      assert.deepEqual(await snapshotsOf('frozen'), [], 'no snapshots while paused');
+      await publishGuess('frozen', guessMsg(start.round as number, 'a', s.seq as number, start.word as string));
+      const end = await b.waitFor((m) => m.type === 'round_end', 2000);
+      assert.deepEqual([end.reason, end.winner], ['guessed', 'a']);
       await sleep(1000); // the 300 ms break is paused too
-      assert.deepEqual(a.got.filter((m) => m.type === 'round_start'), []);
+      assert.deepEqual(a.got.filter((m) => m.type === 'round_start' && m.round === 2), []);
       await setHeartbeat(true);
       await a.waitFor((m) => m.type === 'ai_status' && m.available === true, 2000);
-      const next = await a.waitFor((m) => m.type === 'round_start', 2000);
-      assert.equal(next.round, 2);
+      const next = await a.waitFor((m) => m.type === 'round_start' && m.round === 2, 2000);
+      assert.equal(next.matchRound, 2);
       a.close();
+      b.close();
+    });
+  } finally {
+    await setHeartbeat(true);
+  }
+});
+
+test('P2-5a: a match started while the AI is down starts frozen; the lobby follows the AI status too', { skip }, async () => {
+  await setHeartbeat(false);
+  try {
+    await withServer({ roundMs: 5000 }, async (srv) => {
+      const a = await client(srv.port);
+      const b = await client(srv.port);
+      await a.join('lobby-down', pid(), 'A');
+      await b.join('lobby-down', pid(), 'B');
+      await a.waitFor((m) => m.type === 'ai_status' && m.available === false, 2000);
+      for (let i = 0; (await redis.hget(`${prefix}room:lobby-down:state`, 'paused')) !== '1'; i++) {
+        if (i > 60) throw new Error('the lobby was not paused');
+        await sleep(50);
+      }
+      const late = await client(srv.port);
+      await late.join('lobby-down', pid(), 'L');
+      await late.waitFor((m) => m.type === 'ai_status' && m.available === false, 1000); // the room is paused: told after its state
+      const [st] = await startMatch([a, b, late]);
+      assert.ok(st);
+      const w = await client(srv.port);
+      const s = await w.join('lobby-down', pid(), 'W');
+      assert.deepEqual([s.phase, s.paused, s.timeLeftMs], ['drawing', true, 5000]);
+      await setHeartbeat(true);
+      await a.waitFor((m) => m.type === 'ai_status' && m.available === true, 2000);
+      for (const c of [a, b, late, w]) c.close();
+    });
+  } finally {
+    await setHeartbeat(true);
+  }
+});
+
+test('P2-5a: an earlier snapshot left unanswered by an outage keeps its chance: no win on it while paused, sent again on resume', { skip }, async () => {
+  try {
+    await withServer({ roundMs: 30_000, aiDelayMs: 0, snapshotIntervalMs: 200 }, async (srv) => {
+      const { cs: [a0, b0], ids: [pa0, pb0], start } = await playing(srv.port, 'outage');
+      const [a, b, pa, pb] = [a0!, b0!, pa0!, pb0!];
+      const word = start.word as string;
+      a.send(stroke(pa, 1));
+      const sa = (await a.waitFor((m) => m.type === 'stroke')).seq as number;
+      await untilSnapshot('outage', 'a', sa);
+      b.send(stroke(pb, 1));
+      const sb = (await b.waitFor((m) => m.type === 'stroke')).seq as number;
+      await untilSnapshot('outage', 'b', sb);
+      await publishGuess('outage', guessMsg(1, 'b', sb, word)); // b is right, a's earlier canvas is waiting
+      await setHeartbeat(false); // the AI dies before answering a
+      await a.waitFor((m) => m.type === 'ai_status' && m.available === false, 3000);
+      await sleep(7000); // a's ai:pending key expires (EX 5) while paused
+      assert.deepEqual(a.got.filter((m) => m.type === 'round_end'), [], 'b won on a snapshot nobody judged');
+      const before = (await snapshotsOf('outage')).filter((e) => e.team === 'a').length;
+      await setHeartbeat(true);
+      await a.waitFor((m) => m.type === 'ai_status' && m.available === true, 3000);
+      for (let i = 0; (await snapshotsOf('outage')).filter((e) => e.team === 'a').length === before; i++) {
+        if (i > 80) throw new Error("a's canvas was not sent again");
+        await sleep(25);
+      }
+      assert.deepEqual(a.got.filter((m) => m.type === 'round_end'), []);
+      await publishGuess('outage', guessMsg(1, 'a', sa, word)); // a's earlier canvas was right too: a wins
+      const end = await b.waitFor((m) => m.type === 'round_end', 2000);
+      assert.deepEqual([end.reason, end.winner], ['guessed', 'a']);
     });
   } finally {
     await setHeartbeat(true);
