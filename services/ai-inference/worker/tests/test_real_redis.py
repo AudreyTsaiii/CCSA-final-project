@@ -47,11 +47,12 @@ def test_cat_in_top3_within_one_second(real_classifier, metrics, logger, cat, co
             await sub.get_message(timeout=1)
             await asyncio.sleep(0.2)  # the worker creates the group
             await r.hset(f"room:{ROOM}:state", "round", "1")
-            await r.rpush(f"room:{ROOM}:strokes", *[json.dumps(s) for s in cat["strokes"]])
+            await r.rpush(f"room:{ROOM}:strokes:a",
+                          *[json.dumps({**s, "team": "a"}) for s in cat["strokes"]])
             t0 = time.perf_counter()
-            await r.set(f"ai:pending:{ROOM}", "1", nx=True, ex=5)
-            await r.xadd("ai:snapshots", {"room": ROOM, "round": "1",
-                                          "seq": str(len(cat["strokes"])),
+            await r.set(f"ai:pending:{ROOM}:a", "1", nx=True, ex=5)
+            await r.xadd("ai:snapshots", {"room": ROOM, "team": "a", "round": "1",
+                                          "seq": str(len(cat["strokes"]) + 1),
                                           "enqueuedAt": str(int(time.time() * 1000))})
             msg = None
             while msg is None and time.perf_counter() - t0 < 1.0:
@@ -64,14 +65,15 @@ def test_cat_in_top3_within_one_second(real_classifier, metrics, logger, cat, co
             print(f"\nai_guess after {took * 1000:.1f} ms: {envelope['msg']['guesses']}")
             assert "cat" in labels
             assert took < 1.0
-            assert await r.exists(f"ai:pending:{ROOM}") == 0
+            assert envelope["msg"]["team"] == "a"
+            assert await r.exists(f"ai:pending:{ROOM}:a") == 0
             assert (await r.xpending("ai:snapshots", "ai-workers"))["pending"] == 0
         finally:
             stop.set()
             await asyncio.wait_for(task, 5)
             await sub.aclose()
-            await r.delete(f"room:{ROOM}:state", f"room:{ROOM}:strokes", f"ai:pending:{ROOM}",
-                           "ai:snapshots", "ai:last_ok")
+            await r.delete(f"room:{ROOM}:state", f"room:{ROOM}:strokes:a",
+                           f"ai:pending:{ROOM}:a", "ai:snapshots", "ai:last_ok")
             await r.aclose()
 
     asyncio.run(go())

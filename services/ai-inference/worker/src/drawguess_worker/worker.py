@@ -1,4 +1,8 @@
-"""The ai:snapshots consumer (docs/phase-0.5-design.md §3, steps 1-5) and the heartbeat."""
+"""The ai:snapshots consumer (docs/phase-0.5-design.md §3, steps 1-5) and the heartbeat.
+
+Team mode (proto 2): one entry per submission, with the team; the worker reads that team's
+canvas and keeps only the strokes drawn before the submission (seq smaller than the entry's).
+"""
 
 from __future__ import annotations
 
@@ -22,6 +26,7 @@ from .metrics import Metrics
 LAST_OK = "ai:last_ok"
 LAST_OK_TTL_S = 10
 ROOM_RE_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
+TEAMS = ("a", "b")
 
 
 def _room_ok(room: str | None) -> bool:
@@ -72,26 +77,31 @@ class Worker:
     async def process(self, entry_id: str, fields: dict[str, str]) -> str:
         """Handle one entry. Returns guessed, stale or bad. Raises on Redis or model errors:
         the entry then stays pending for recovery (P2-5b) and is not XACKed."""
-        room = fields.get("room")
+        room, team = fields.get("room"), fields.get("team")
         rnd, seq = _decimal(fields.get("round")), _decimal(fields.get("seq"))
-        if not _room_ok(room) or rnd is None or rnd < 1 or seq is None:
+        if not _room_ok(room) or team not in TEAMS or rnd is None or rnd < 1 or not seq:
             self.log.warn("bad snapshot entry, dropped", id=entry_id, fields=fields)
-            await self._done(entry_id, room if _room_ok(room) else None)
+            ok = _room_ok(room) and team in TEAMS
+            await self._done(entry_id, room if ok else None, team if ok else None)
             return "bad"
         current = await self.r.hget(f"room:{room}:state", "round")
         if current != str(rnd):
-            self.log.debug("stale snapshot, dropped", room=room, round=rnd, current=current)
-            await self._done(entry_id, room)
+            self.log.debug("stale snapshot, dropped", room=room, team=team, round=rnd,
+                           current=current)
+            await self._done(entry_id, room, team)
             return "stale"
 
-        raw = await self.r.lrange(f"room:{room}:strokes", 0, -1)
+        raw = await self.r.lrange(f"room:{room}:strokes:{team}", 0, -1)
         strokes = []
         for item in raw:
             try:
                 s = json.loads(item)
             except ValueError:
                 continue
-            if isinstance(s, dict) and isinstance(s.get("points"), list):
+            # Only what the canvas looked like at the submission: strokes drawn while the AI
+            # worked (larger seq) belong to the next submission.
+            if (isinstance(s, dict) and isinstance(s.get("points"), list)
+                    and isinstance(s.get("seq"), int) and s["seq"] < seq):
                 strokes.append(s)
 
         loop = asyncio.get_running_loop()
@@ -100,24 +110,26 @@ class Worker:
         took = time.perf_counter() - t0
         self.metrics.inference.observe(took)
 
-        msg: dict[str, Any] = {"type": "ai_guess", "round": rnd, "seq": seq, "guesses": guesses}
+        msg: dict[str, Any] = {
+            "type": "ai_guess", "round": rnd, "team": team, "seq": seq, "guesses": guesses,
+        }
         envelope = {"origin": self.origin, "msg": msg}
         await self.r.publish(f"room:{room}", json.dumps(envelope, separators=(",", ":")))
-        await self._done(entry_id, room)
+        await self._done(entry_id, room, team)
         self.metrics.processed.inc()
         enq = _decimal(fields.get("enqueuedAt"))
         self.log.info(
-            "ai_guess published", room=room, round=rnd, seq=seq, top=guesses[0]["label"],
+            "ai_guess published", room=room, team=team, round=rnd, seq=seq, top=guesses[0]["label"],
             confidence=guesses[0]["confidence"], strokes=len(strokes),
             inferenceMs=round(took * 1000, 2),
             queueMs=None if enq is None else max(0, round(self.clock() * 1000) - enq),
         )
         return "guessed"
 
-    async def _done(self, entry_id: str, room: str | None) -> None:
+    async def _done(self, entry_id: str, room: str | None, team: str | None) -> None:
         await self.r.xack(self.cfg.stream, self.cfg.group, entry_id)
-        if room:
-            await self.r.delete(f"ai:pending:{room}")
+        if room and team:
+            await self.r.delete(f"ai:pending:{room}:{team}")
 
     async def consume(self) -> None:
         """XREADGROUP loop until stopping. The entry in hand is always finished first."""

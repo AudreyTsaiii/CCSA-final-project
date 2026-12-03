@@ -14,7 +14,7 @@ def test_dummy_model_gives_three_valid_guesses_best_first(dummy_classifier, cate
     assert conf == sorted(conf, reverse=True)
     assert 0 <= sum(conf) <= 1.0001
     contract("ws-protocol.schema.json#/$defs/s2c_ai_guess",
-             {"type": "ai_guess", "round": 1, "seq": 13, "guesses": guesses})
+             {"type": "ai_guess", "round": 1, "team": "a", "seq": 14, "guesses": guesses})
 
 
 def test_empty_canvas_still_answers(dummy_classifier):

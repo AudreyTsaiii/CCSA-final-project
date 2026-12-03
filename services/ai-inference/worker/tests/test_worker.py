@@ -18,13 +18,14 @@ def run(coro):
     return asyncio.run(coro)
 
 
-async def seed(r, strokes, round_="1", state_round="1"):
+async def seed(r, strokes, round_="1", state_round="1", team="a"):
+    """The team's canvas holds `strokes` (seq 1..n); the submission gets seq n + 1."""
     await r.hset(f"room:{ROOM}:state", "round", state_round)
     for s in strokes:
-        await r.rpush(f"room:{ROOM}:strokes", json.dumps(s))
-    await r.set(f"ai:pending:{ROOM}", "1", nx=True, ex=5)
+        await r.rpush(f"room:{ROOM}:strokes:{team}", json.dumps({**s, "team": team}))
+    await r.set(f"ai:pending:{ROOM}:{team}", "1", nx=True, ex=5)
     return await r.xadd("ai:snapshots", {
-        "room": ROOM, "round": round_, "seq": str(len(strokes)),
+        "room": ROOM, "team": team, "round": round_, "seq": str(len(strokes) + 1),
         "enqueuedAt": str(int(time.time() * 1000)),
     })
 
@@ -62,9 +63,10 @@ def test_snapshot_becomes_a_valid_ai_guess(cfg, dummy_classifier, metrics, logge
         contract("ai-stream.schema.json#/$defs/aiGuessEnvelope", envelope)
         contract("ai-stream.schema.json#/$defs/pubsubEnvelope", envelope)
         assert envelope["origin"] == f"ai-inference/{cfg.pod}"
-        assert envelope["msg"]["round"] == 1 and envelope["msg"]["seq"] == len(cat["strokes"])
+        assert envelope["msg"]["round"] == 1 and envelope["msg"]["seq"] == len(cat["strokes"]) + 1
+        assert envelope["msg"]["team"] == "a"
         assert await pending_count(r) == 0  # XACKed
-        assert await r.exists(f"ai:pending:{ROOM}") == 0
+        assert await r.exists(f"ai:pending:{ROOM}:a") == 0
         assert metrics.processed._value.get() == 1
         assert metrics.inference._sum.get() > 0
 
@@ -81,7 +83,7 @@ def test_stale_round_is_acked_without_a_guess(cfg, dummy_classifier, metrics, lo
         assert await w.process(*await read_one(w)) == "stale"
         assert await sub.get_message(ignore_subscribe_messages=True, timeout=0.2) is None
         assert await pending_count(r) == 0
-        assert await r.exists(f"ai:pending:{ROOM}") == 0
+        assert await r.exists(f"ai:pending:{ROOM}:a") == 0
         assert metrics.processed._value.get() == 0
 
     run(go())
@@ -91,6 +93,8 @@ def test_bad_entry_is_dropped(cfg, dummy_classifier, metrics, logger, log_buf):
     async def go():
         r, w = await setup(cfg, dummy_classifier, metrics, logger)
         await r.xadd("ai:snapshots", {"room": "Bad Room!", "round": "x"})
+        assert await w.process(*await read_one(w)) == "bad"
+        await r.xadd("ai:snapshots", {"room": ROOM, "team": "c", "round": "1", "seq": "3"})
         assert await w.process(*await read_one(w)) == "bad"
         assert await pending_count(r) == 0
         assert "bad snapshot entry" in log_buf.getvalue()
@@ -109,7 +113,7 @@ def test_model_error_leaves_the_entry_pending(cfg, metrics, logger, cat):
         with pytest.raises(RuntimeError):
             await w.process(*await read_one(w))
         assert await pending_count(r) == 1  # for XAUTOCLAIM / dead-letter (P2-5b)
-        assert await r.exists(f"ai:pending:{ROOM}") == 1
+        assert await r.exists(f"ai:pending:{ROOM}:a") == 1
 
     run(go())
 
@@ -189,5 +193,30 @@ def test_redis_down_at_start_then_back(cfg, dummy_classifier, metrics, logger, c
         assert metrics.processed._value.get() == 1
         stop.set()
         assert await asyncio.wait_for(task, 5) == 0
+
+    run(go())
+
+
+def test_only_the_team_canvas_before_the_submission_is_seen(cfg, metrics, logger, cat):
+    """Strokes with a seq >= the submission's (drawn while the AI works) and the other team's
+    canvas are not part of the snapshot."""
+    seen = []
+
+    class Spy:
+        def guess(self, strokes):
+            seen.append([s["seq"] for s in strokes])
+            return [{"label": "cat", "confidence": 0.9}, {"label": "dog", "confidence": 0.05},
+                    {"label": "pig", "confidence": 0.01}]
+
+    async def go():
+        r, w = await setup(cfg, Spy(), metrics, logger)
+        strokes = cat["strokes"][:3]  # seq 1, 2, 3; the submission is seq 4
+        await seed(r, strokes, team="b")
+        late = {**cat["strokes"][3], "seq": 5, "team": "b"}  # drawn after submitting
+        await r.rpush(f"room:{ROOM}:strokes:b", json.dumps(late))
+        await r.rpush(f"room:{ROOM}:strokes:a", json.dumps({**cat["strokes"][4], "team": "a"}))
+        assert await w.process(*await read_one(w)) == "guessed"
+        assert seen == [[1, 2, 3]]
+        assert await r.exists(f"ai:pending:{ROOM}:b") == 0
 
     run(go())
