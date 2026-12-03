@@ -7,8 +7,10 @@
 {"why":"envelope without origin","expect":"required  origin","ch":"pubsub","channel":"room:demo-1","msg":{"msg":{"type":"ai_status","available":true}}}
 {"why":"envelope carrying a client message","expect":"oneOf /msg","ch":"pubsub","channel":"room:demo-1","msg":{"origin":"game-server/pod-1","msg":{"type":"pong","t":1}}}
 {"why":"bare ai_guess without the envelope","expect":"required  origin","ch":"pubsub","channel":"room:demo-1","msg":{"type":"ai_guess","round":1,"seq":1,"guesses":[{"label":"cat","confidence":0.5},{"label":"dog","confidence":0.2},{"label":"lion","confidence":0.1}],"msg":null}}
-{"why":"/internal/rooms with a negative count","expect":"minimum /activeRooms","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":-1}}
-{"why":"/internal/rooms with the count as a string","expect":"type /activeRooms","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":"3"}}
+{"why":"/internal/rooms with a negative count","expect":"minimum /activeRooms","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":-1,"activeCanvases":0}}
+{"why":"/internal/rooms with the count as a string","expect":"type /activeRooms","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":"3","activeCanvases":0}}
+{"why":"/internal/rooms without activeCanvases","expect":"required  activeCanvases","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":3}}
+{"why":"/internal/rooms with a negative activeCanvases","expect":"minimum /activeCanvases","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":3,"activeCanvases":-1}}
 {"why":"log line without pod","expect":"required  pod","ch":"log","value":{"ts":"2026-12-01T08:00:00.000Z","level":"info","msg":"listening","component":"game-server","version":"6ad11a2"}}
 {"why":"log level fatal","expect":"enum /level","ch":"log","value":{"ts":"2026-12-01T08:00:00.000Z","level":"fatal","msg":"x","pod":"p","component":"game-server","version":"6ad11a2"}}
 {"why":"log ts not ISO 8601","expect":"pattern /ts","ch":"log","value":{"ts":"x","level":"info","msg":"x","pod":"p","component":"game-server","version":"6ad11a2"}}

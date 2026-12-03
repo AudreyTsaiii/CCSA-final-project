@@ -8,7 +8,7 @@
     "roomId": { "$ref": "ws-protocol.schema.json#/$defs/roomId" },
 
     "snapshotEntry": {
-      "description": "XADD ai:snapshots MAXLEN ~ 10000 * room <id> team <a|b> round <n> seq <n> enqueuedAt <ms>: one submission (I1 submit). seq is the submission's seq: the worker rasterizes the team's strokes with a smaller seq. Written by A only after SET ai:pending:{id}:{team} 1 NX EX 5 succeeds; read by B (group ai-workers).",
+      "description": "XADD ai:snapshots MAXLEN ~ 10000 * room <id> team <a|b> round <n> seq <n> enqueuedAt <ms>: one snapshot of a team's canvas. The room's game-server enqueues one per team about every second from aiDelayMs on, only when the canvas is not empty and changed since the last snapshot. seq = the seq of the canvas' last change (stroke or clear): the worker rasterizes the team's strokes with seq <= it (that is the canvas then), and the ai_guess carries it back. Written by A only after SET ai:pending:{id}:{team} <seq> NX EX 5 succeeds; read by B (group ai-workers).",
       "type": "object",
       "additionalProperties": false,
       "required": ["room", "team", "round", "seq", "enqueuedAt"],
@@ -43,15 +43,15 @@
       "$ref": "#/$defs/decimal"
     },
     "pendingValue": {
-      "description": "ai:pending:{id}:{team}, one per canvas: A sets it with SET ai:pending:{id}:{team} 1 NX EX 5 before XADD; B deletes it (DEL) after XACK, also after dead-lettering an entry.",
-      "const": "1"
+      "description": "ai:pending:{id}:{team}, one per canvas: A sets it with SET ai:pending:{id}:{team} <seq> NX EX 5 before XADD (value = the entry's seq, the request id); B deletes it after XACK, also after dead-lettering an entry, only while it still holds that entry's seq (compare and delete, e.g. a Lua script), so a late worker never deletes a newer snapshot's key.",
+      "$ref": "#/$defs/decimal"
     },
     "stateRound": {
       "description": "Field round of the hash room:{id}:state (written by A). B reads it (HGET) to drop stale snapshot entries whose round is not the current round.",
       "$ref": "#/$defs/decimal"
     },
     "pubsubEnvelope": {
-      "description": "Every message on channel room:{id}. msg is an I1 server message, forwarded by each game-server pod to its own clients in the room: stroke, clear and ai_guess only to the players of msg.team. origin = <component>/<pod>. Workers publish only ai_guess, and only workers publish ai_guess (both enforced here).",
+      "description": "Every message on channel room:{id}. msg is an I1 server message, forwarded by each game-server pod to its own clients in the room: stroke, clear and ai_guess only to the players of msg.team (watchers get none). origin = <component>/<pod>. Workers publish only ai_guess, and only workers publish ai_guess (both enforced here).",
       "type": "object",
       "additionalProperties": false,
       "required": ["origin", "msg"],

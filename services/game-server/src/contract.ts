@@ -10,7 +10,7 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 export const MAX_FRAME_BYTES = 16 * 1024; // I1: one text frame is at most 16 KB
 const BASE = 'https://drawguess.local/contracts/';
 const FILES = ['ws-protocol.schema.json', 'ai-stream.schema.json'];
-const CLIENT_TYPES = ['join', 'stroke', 'clear', 'chat', 'pong', 'pass', 'submit'] as const; // proto 2
+const CLIENT_TYPES = ['join', 'stroke', 'clear', 'chat', 'pong', 'ready', 'start', 'team'] as const; // proto 2
 export type ClientType = (typeof CLIENT_TYPES)[number];
 
 function load(opts: object): Ajv2020 {
@@ -26,9 +26,10 @@ export type Stroke = { type: 'stroke'; cid: string; points: [number, number][]; 
 export type Clear = { type: 'clear'; cid: string };
 export type Chat = { type: 'chat'; text: string };
 export type Pong = { type: 'pong'; t: number };
-export type Pass = { type: 'pass'; cid: string };
-export type Submit = { type: 'submit'; cid: string };
-export type ClientMessage = Join | Stroke | Clear | Chat | Pong | Pass | Submit;
+export type Ready = { type: 'ready'; ready: boolean };
+export type Start = { type: 'start' };
+export type TeamMsg = { type: 'team'; team: 'a' | 'b' };
+export type ClientMessage = Join | Stroke | Clear | Chat | Pong | Ready | Start | TeamMsg;
 
 export type Parsed =
   | { ok: true; msg: ClientMessage }
@@ -60,7 +61,7 @@ export function parseClient(text: string): Parsed {
 
 // Lenient reading of a server message received over Pub/Sub (from another pod or a worker):
 // a known type with its unknown fields dropped, or null (unknown type or invalid).
-const SERVER_TYPES = ['stroke', 'clear', 'chat', 'players', 'round_start', 'round_end', 'ai_guess', 'ai_status', 'turn', 'submitted', 'match_end'] as const;
+const SERVER_TYPES = ['stroke', 'clear', 'chat', 'players', 'round_start', 'round_end', 'ai_guess', 'ai_status', 'match_end'] as const;
 export function readServer(msg: unknown): { type: string; [k: string]: unknown } | null {
   if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return null;
   const type = (msg as { type?: unknown }).type;

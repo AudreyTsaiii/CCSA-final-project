@@ -1,9 +1,10 @@
-// Team-mode rule tables (proto 2, design §10), written from lane B's mock (tools/mock-ws/src/server.js).
-// test/unit.test.ts checks the pure functions in src/room.ts against them; the Redis tests check the
-// Lua versions in src/store.ts against the same tables, so both always agree with the mock.
-import type { Judged, Relay, Team, TurnCause } from '../src/room.ts';
+// Team-mode rule tables (proto 2 as revised by C on PR #2), written from C's rules.
+// test/unit.test.ts checks the pure functions in src/room.ts against them; test/redis.test.ts checks
+// the Lua versions in src/store.ts against the same tables (PICK_TEAM now; the others as their Lua
+// versions arrive in stages 2 and 3), so both agree.
+import type { LobbyPlayer, Team } from '../src/room.ts';
 
-// pickTeam(known, connected others per team) -> team | null (T1, room 8, team 4)
+// pickTeam(known, connected others per team) -> team | null (lobby T1, room 8, team 4)
 export const PICK_TEAM: { why: string; known: Team | null; others: Record<Team, number>; want: Team | null }[] = [
   { why: 'empty room: a', known: null, others: { a: 0, b: 0 }, want: 'a' },
   { why: 'tie goes to a', known: null, others: { a: 2, b: 2 }, want: 'a' },
@@ -13,41 +14,48 @@ export const PICK_TEAM: { why: string; known: Team | null; others: Record<Team, 
   { why: 'b full', known: null, others: { a: 3, b: 4 }, want: 'a' },
   { why: 'room full', known: null, others: { a: 4, b: 4 }, want: null },
   { why: 'reconnect keeps its team though b is smaller', known: 'a', others: { a: 3, b: 0 }, want: 'a' },
-  { why: 'reconnect: its team full -> room_full, never switched', known: 'a', others: { a: 4, b: 1 }, want: null },
+  { why: 'reconnect: its team full -> the other team (switching is allowed in the lobby)', known: 'a', others: { a: 4, b: 1 }, want: 'b' },
   { why: 'reconnect to b', known: 'b', others: { a: 0, b: 3 }, want: 'b' },
   { why: 'reconnect but 8 others connected', known: 'b', others: { a: 4, b: 4 }, want: null },
   { why: 'reconnect: own team 3, the other full', known: 'a', others: { a: 3, b: 4 }, want: 'a' },
   { why: 'new player, b has one more', known: null, others: { a: 0, b: 1 }, want: 'a' },
 ];
 
-// startTurn(relay, index, cause, left players) -> relay | null (the mock's startTurn loop, T6)
-export const START_TURN: { why: string; relay: Relay; index: number; cause: TurnCause; left: string[]; want: Relay | null }[] = [
-  { why: 'next drawer is here', relay: { order: ['p1', 'p2', 'p3'], index: 0, cause: 'round_start' }, index: 1, cause: 'pass', left: [], want: { order: ['p1', 'p2', 'p3'], index: 1, cause: 'pass' } },
-  { why: 'timeout to the last drawer', relay: { order: ['p1', 'p2'], index: 0, cause: 'round_start' }, index: 1, cause: 'timeout', left: [], want: { order: ['p1', 'p2'], index: 1, cause: 'timeout' } },
-  { why: 'next drawer left: skipped', relay: { order: ['p1', 'p2', 'p3'], index: 0, cause: 'round_start' }, index: 1, cause: 'pass', left: ['p2'], want: { order: ['p1', 'p2', 'p3'], index: 2, cause: 'left' } },
-  { why: 'current drawer left (re-start the same index)', relay: { order: ['p1', 'p2', 'p3'], index: 1, cause: 'pass' }, index: 1, cause: 'left', left: ['p2'], want: { order: ['p1', 'p2', 'p3'], index: 2, cause: 'left' } },
-  { why: 'last drawer left: removed, previous drawer becomes last', relay: { order: ['p1', 'p2', 'p3'], index: 2, cause: 'timeout' }, index: 2, cause: 'left', left: ['p3'], want: { order: ['p1', 'p2'], index: 1, cause: 'left' } },
-  { why: 'last two left: both removed, the first drawer becomes last', relay: { order: ['p1', 'p2', 'p3'], index: 1, cause: 'pass' }, index: 2, cause: 'timeout', left: ['p2', 'p3'], want: { order: ['p1'], index: 0, cause: 'left' } },
-  { why: 'skipping lands on the last, who left: removed until a drawer still here', relay: { order: ['p1', 'p2', 'p3'], index: 0, cause: 'round_start' }, index: 1, cause: 'pass', left: ['p2', 'p3'], want: { order: ['p1'], index: 0, cause: 'left' } },
-  { why: 'everyone left: no turn', relay: { order: ['p1', 'p2'], index: 0, cause: 'round_start' }, index: 0, cause: 'left', left: ['p1', 'p2'], want: null },
-  { why: 'an earlier drawer and the last drawer left: only the tail is removed', relay: { order: ['p1', 'p2', 'p3'], index: 1, cause: 'pass' }, index: 2, cause: 'timeout', left: ['p1', 'p3'], want: { order: ['p1', 'p2'], index: 1, cause: 'left' } },
-  { why: 'relay of one, the drawer left', relay: { order: ['p1'], index: 0, cause: 'round_start' }, index: 0, cause: 'left', left: ['p1'], want: null },
-  { why: 'cause round_start kept when nobody left', relay: { order: ['p1', 'p2'], index: 0, cause: 'round_start' }, index: 0, cause: 'round_start', left: [], want: { order: ['p1', 'p2'], index: 0, cause: 'round_start' } },
+const p = (playerId: string, team: Team | null, ready: boolean, since: number, connected = true): LobbyPlayer => ({ playerId, team, ready, since, connected });
+
+// hostOf(players) -> playerId | null
+export const HOST: { why: string; players: LobbyPlayer[]; want: string | null }[] = [
+  { why: 'nobody', players: [], want: null },
+  { why: 'the first to join', players: [p('p2', 'a', false, 20), p('p1', 'b', false, 10)], want: 'p1' },
+  { why: 'the first one left: the next', players: [p('p1', 'a', false, 10, false), p('p2', 'b', false, 20), p('p3', 'a', false, 30)], want: 'p2' },
+  { why: 'same join time: smaller playerId', players: [p('p9', 'a', false, 10), p('p3', 'b', false, 10)], want: 'p3' },
+  { why: 'nobody connected', players: [p('p1', 'a', false, 10, false)], want: null },
+  { why: 'a watcher can be host', players: [p('p1', null, false, 5), p('p2', 'a', false, 9)], want: 'p1' },
 ];
 
-// settle(closed, waiting submission seqs, judged submissions) -> outcome | null
-export const SETTLE: { why: string; closed: boolean; waiting: number[]; judged: Judged[]; want: { reason: 'guessed'; winner: Team } | { reason: 'timeout'; winner: null } | null }[] = [
-  { why: 'nothing yet', closed: false, waiting: [], judged: [], want: null },
-  { why: 'wrong answer, round goes on', closed: false, waiting: [], judged: [{ team: 'a', seq: 5, correct: false }], want: null },
-  { why: 'correct answer, nothing waiting', closed: false, waiting: [], judged: [{ team: 'b', seq: 9, correct: true }], want: { reason: 'guessed', winner: 'b' } },
-  { why: 'correct answer but an earlier submission still waits', closed: false, waiting: [7], judged: [{ team: 'b', seq: 9, correct: true }], want: null },
-  { why: 'a later submission waiting does not hold back an earlier correct one', closed: false, waiting: [12], judged: [{ team: 'a', seq: 9, correct: true }], want: { reason: 'guessed', winner: 'a' } },
-  { why: 'two correct: the smaller seq wins even if answered later', closed: false, waiting: [], judged: [{ team: 'b', seq: 11, correct: true }, { team: 'a', seq: 8, correct: true }], want: { reason: 'guessed', winner: 'a' } },
-  { why: 'deadline passed, nothing waiting, nothing correct: timeout', closed: true, waiting: [], judged: [{ team: 'a', seq: 4, correct: false }], want: { reason: 'timeout', winner: null } },
-  { why: 'deadline passed, a submission still waits: undecided', closed: true, waiting: [6], judged: [], want: null },
-  { why: 'deadline passed, a correct answer but an earlier submission still waits', closed: true, waiting: [7], judged: [{ team: 'b', seq: 9, correct: true }], want: null },
-  { why: 'deadline passed, nothing submitted at all: timeout', closed: true, waiting: [], judged: [], want: { reason: 'timeout', winner: null } },
-  { why: 'a waiting submission between two correct ones does not hold back the earliest', closed: false, waiting: [9], judged: [{ team: 'a', seq: 8, correct: true }, { team: 'b', seq: 11, correct: true }], want: { reason: 'guessed', winner: 'a' } },
-  { why: 'deadline passed, the earlier submission was wrong: the later correct one wins', closed: true, waiting: [], judged: [{ team: 'a', seq: 7, correct: false }, { team: 'b', seq: 9, correct: true }], want: { reason: 'guessed', winner: 'b' } },
-  { why: 'deadline passed, the waiting one was correct', closed: true, waiting: [], judged: [{ team: 'b', seq: 6, correct: true }], want: { reason: 'guessed', winner: 'b' } },
+// canStart(players) -> boolean
+export const CAN_START: { why: string; players: LobbyPlayer[]; want: boolean }[] = [
+  { why: 'everyone ready, both teams', players: [p('p1', 'a', true, 1), p('p2', 'b', true, 2)], want: true },
+  { why: 'one not ready', players: [p('p1', 'a', true, 1), p('p2', 'b', false, 2)], want: false },
+  { why: 'only team a', players: [p('p1', 'a', true, 1), p('p2', 'a', true, 2)], want: false },
+  { why: 'alone', players: [p('p1', 'a', true, 1)], want: false },
+  { why: 'a disconnected player does not count', players: [p('p1', 'a', true, 1), p('p2', 'b', true, 2), p('p3', 'b', false, 3, false)], want: true },
+  { why: 'the only b player is disconnected', players: [p('p1', 'a', true, 1), p('p2', 'b', true, 2, false)], want: false },
+];
+
+type Outcome = { reason: 'guessed'; winner: Team } | { reason: 'timeout'; winner: null } | null;
+const none = { a: null, b: null };
+// settle(smallest correct seq per team, waiting snapshot seq per team, deadline passed) -> outcome | null
+export const SETTLE: { why: string; corr: Record<Team, number | null>; pend: Record<Team, number | null>; closed: boolean; want: Outcome }[] = [
+  { why: 'nothing yet', corr: none, pend: none, closed: false, want: null },
+  { why: 'snapshots waiting, nothing correct', corr: none, pend: { a: 5, b: 6 }, closed: false, want: null },
+  { why: 'correct, nothing waiting', corr: { a: null, b: 9 }, pend: none, closed: false, want: { reason: 'guessed', winner: 'b' } },
+  { why: 'correct, but the other team has an earlier snapshot waiting', corr: { a: null, b: 9 }, pend: { a: 7, b: null }, closed: false, want: null },
+  { why: 'correct, the other team waits with a later snapshot', corr: { a: 9, b: null }, pend: { a: null, b: 12 }, closed: false, want: { reason: 'guessed', winner: 'a' } },
+  { why: 'own later snapshot waiting does not matter', corr: { a: 9, b: null }, pend: { a: 14, b: null }, closed: false, want: { reason: 'guessed', winner: 'a' } },
+  { why: 'both correct: the smaller seq wins', corr: { a: 8, b: 11 }, pend: none, closed: false, want: { reason: 'guessed', winner: 'a' } },
+  { why: 'both correct, b smaller', corr: { a: 15, b: 11 }, pend: none, closed: false, want: { reason: 'guessed', winner: 'b' } },
+  { why: 'deadline, nothing correct: timeout', corr: none, pend: none, closed: true, want: { reason: 'timeout', winner: null } },
+  { why: 'deadline, snapshots still waiting are dropped: timeout', corr: none, pend: { a: 6, b: 4 }, closed: true, want: { reason: 'timeout', winner: null } },
+  { why: 'deadline, correct but an earlier snapshot waited: dropped, the correct one wins', corr: { a: null, b: 9 }, pend: { a: 7, b: null }, closed: true, want: { reason: 'guessed', winner: 'b' } },
 ];

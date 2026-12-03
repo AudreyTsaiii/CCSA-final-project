@@ -14,6 +14,7 @@ import { startServer } from '../src/main.ts';
 import { checkServer, checkShared, MAX_FRAME_BYTES } from '../src/contract.ts';
 import type { Config } from '../src/config.ts';
 import type { Log } from '../src/logger.ts';
+import { PICK_TEAM } from './rules.ts';
 
 const url = process.env.REDIS_URL;
 if (!url && process.env.REQUIRE_REDIS === '1') throw new Error('REQUIRE_REDIS=1 but REDIS_URL is not set');
@@ -109,8 +110,10 @@ function config(over: Partial<Config> = {}): Config {
     logLevel: 'error',
     keyPrefix: prefix,
     roundMs: 60_000,
+    aiDelayMs: 5000,
     breakMs: 5000,
     strokeCap: 2000,
+    pointsCap: 30_000,
     ...over,
   };
 }
@@ -200,8 +203,8 @@ async function watchEnvelopes() {
 const pid = () => randomUUID();
 const stroke = (playerId: string, n: number, points: [number, number][] = [[0.1, 0.2], [0.3, 0.4]]) => ({ type: 'stroke', cid: `${playerId}:${n}`, points, color: '#000000', width: 3 });
 
-// Team mode: players 1 and 3 of a room are team a, player 2 is team b (T1); the first player of a
-// team that has nobody drawing gets a relay of one (the mock's convenience), so they may draw.
+// Team mode: players 1 and 3 of a room are team a, player 2 is team b (T1); everyone of a team
+// draws on its canvas. (Stage 1: a join still starts the round; the lobby is stage 2.)
 test('acceptance (team mode): strokes go to the drawer\'s team only; seq is shared', { skip }, () =>
   withServer({}, async (srv) => {
     const a1 = await client(srv.port);
@@ -213,20 +216,18 @@ test('acceptance (team mode): strokes go to the drawer\'s team only; seq is shar
     const s1 = await a1.join('two', pa1, 'Alice');
     assert.equal(s1.type, 'state');
     assert.deepEqual([s1.round, s1.matchRound, s1.matchRounds, s1.phase, (s1.strokes as unknown[]).length, s1.you], [1, 1, 5, 'drawing', 0, { playerId: pa1, team: 'a' }]);
-    assert.deepEqual([(s1.turn as { drawer: string }).drawer, (s1.turn as { order: string[] }).order], [pa1, [pa1]]);
-    assert.deepEqual([s1.teamScores, s1.pendingSubmit], [{ a: 0, b: 0 }, null]);
+    assert.deepEqual([s1.teamScores, s1.hostId, s1.aiDelayMs], [{ a: 0, b: 0 }, pa1, 5000]);
     const s2 = await b1.join('two', pb1, 'Bob');
-    assert.deepEqual(s2.you, { playerId: pb1, team: 'b' });
-    assert.equal((s2.turn as { drawer: string }).drawer, pb1); // team b had nobody drawing
+    assert.deepEqual([s2.you, s2.hostId], [{ playerId: pb1, team: 'b' }, pa1]);
     const s3 = await a2.join('two', pa2, 'Carol');
-    assert.deepEqual([s3.you, s3.turn], [{ playerId: pa2, team: 'a' }, null]); // T7: not in this round's order
-    // the joiner's own relay is in its state: no extra turn message (the other team's turn is hidden)
-    await sleep(200);
-    assert.deepEqual(a1.got.filter((m) => m.type === 'turn'), [], 'a1 got a turn message besides its state');
-    assert.deepEqual(b1.got.filter((m) => m.type === 'turn'), [], 'b1 got a turn message besides its state');
+    assert.deepEqual(s3.you, { playerId: pa2, team: 'a' });
+    a2.send(stroke(pa2, 1)); // the whole team draws
+    await a1.waitFor((m) => m.type === 'stroke' && m.by === pa2);
+    const n1 = a1.got.length;
+    const n3 = a2.got.length;
     a1.send(stroke(pa1, 1));
-    const g1 = await a1.waitFor((m) => m.type === 'stroke');
-    const g3 = await a2.waitFor((m) => m.type === 'stroke');
+    const g1 = await a1.waitFor((m) => m.type === 'stroke' && m.by === pa1, 2000, n1);
+    const g3 = await a2.waitFor((m) => m.type === 'stroke' && m.by === pa1, 2000, n3);
     assert.deepEqual([g1.seq, g1.by, g1.cid, g1.team], [g3.seq, pa1, `${pa1}:1`, 'a']);
     b1.send(stroke(pb1, 1));
     const gb = await b1.waitFor((m) => m.type === 'stroke');
@@ -235,13 +236,14 @@ test('acceptance (team mode): strokes go to the drawer\'s team only; seq is shar
     assert.deepEqual(b1.got.filter((m) => m.type === 'stroke' && m.team === 'a'), [], 'team b saw team a\'s canvas');
     assert.deepEqual([...a1.got, ...a2.got].filter((m) => m.type === 'stroke' && m.team === 'b'), [], 'team a saw team b\'s canvas');
     const players = await a1.waitFor((m) => m.type === 'players' && (m.players as unknown[]).length === 3);
-    const list = players.players as { playerId: string; team: string; connected: boolean }[];
-    assert.ok(list.every((p) => p.connected));
-    assert.deepEqual(Object.fromEntries(list.map((p) => [p.playerId, p.team])), { [pa1]: 'a', [pb1]: 'b', [pa2]: 'a' });
-    // a reconnect replays only the own team's canvas
+    const list = players.players as { playerId: string; team: string; connected: boolean; ready: boolean }[];
+    assert.ok(list.every((p) => p.connected && !p.ready));
+    assert.deepEqual(list.map((p) => [p.playerId, p.team]), [[pa1, 'a'], [pb1, 'b'], [pa2, 'a']]); // oldest join first
+    assert.equal(players.hostId, pa1);
+    // a reconnect replays only the own team's canvas, all of it whatever lastSeq says (PR #1 Q2)
     const again = await client(srv.port);
-    const s4 = await again.join('two', pa2, 'Carol', 0);
-    assert.deepEqual((s4.strokes as { team: string }[]).map((s) => s.team), ['a']);
+    const s4 = await again.join('two', pa2, 'Carol', g1.seq as number);
+    assert.deepEqual((s4.strokes as { team: string; by: string }[]).map((s) => [s.team, s.by]), [['a', pa2], ['a', pa1]]);
     for (const c of [a1, b1, again]) c.close();
   }));
 const seatsIn = (room: string) => redis.zcard(`${prefix}room:${room}:conn`);
@@ -252,7 +254,7 @@ async function untilSeats(room: string, n: number) {
   }
 }
 
-test('team mode: clear, ai_guess, submitted and turn reach only their team; a repeated ai_guess is sent once', { skip }, () =>
+test('team mode: clear and ai_guess reach only their team; a repeated ai_guess is sent once', { skip }, () =>
   withServer({}, async (srv) => {
     const a = await client(srv.port);
     const b = await client(srv.port);
@@ -266,27 +268,90 @@ test('team mode: clear, ai_guess, submitted and turn reach only their team; a re
     const guesses = [{ label: 'x', confidence: 0.5 }, { label: 'y', confidence: 0.3 }, { label: 'z', confidence: 0.1 }];
     const pub = (origin: string, msg: object) => redis.publish(ch, JSON.stringify({ origin, msg }));
     for (const team of ['a', 'b'] as const) {
-      const drawer = team === 'a' ? pa : pb;
       await pub('ai-inference/w1', { type: 'ai_guess', round: 1, team, seq: 100, guesses });
       await pub('ai-inference/w1', { type: 'ai_guess', round: 1, team, seq: 100, guesses }); // the same answer again
-      await pub('game-server/other', { type: 'submitted', round: 1, team, seq: 101, cid: `${drawer}:9`, by: drawer });
-      await pub('game-server/other', { type: 'turn', round: 1, team, order: [drawer], index: 0, drawer, cause: 'pass', durationMs: 1000, leftMs: 1000 });
+      await pub('ai-inference/w1', { type: 'ai_guess', round: 1, team, seq: 101, guesses }); // a newer canvas
     }
-    await a.waitFor((m) => m.type === 'turn' && m.cause === 'pass');
-    await b.waitFor((m) => m.type === 'turn' && m.cause === 'pass');
+    await a.waitFor((m) => m.type === 'ai_guess' && m.seq === 101);
+    await b.waitFor((m) => m.type === 'ai_guess' && m.seq === 101);
     await sleep(200);
     for (const [c, team] of [[a, 'a'], [b, 'b']] as const) {
-      const got = c.got.filter((m) => ['clear', 'ai_guess', 'submitted', 'turn'].includes(m.type));
+      const got = c.got.filter((m) => ['clear', 'ai_guess'].includes(m.type));
       assert.ok(got.every((m) => m.team === team), `${team} got another team's message: ${JSON.stringify(got)}`);
-      assert.equal(got.filter((m) => m.type === 'ai_guess').length, 1, `${team}: the repeated ai_guess must be sent once`);
-      assert.equal(got.filter((m) => m.type === 'submitted').length, 1);
+      assert.deepEqual(got.filter((m) => m.type === 'ai_guess').map((m) => m.seq), [100, 101], `${team}: the repeated ai_guess must be sent once`);
     }
     assert.equal(b.got.filter((m) => m.type === 'clear').length, 0);
     a.close();
     b.close();
   }));
 
-test('team mode joins: a reconnect keeps its team (T1), a full known team gives room_full, an empty room past its deadline starts a fresh round', { skip }, () =>
+test('two pods: each team on its own pod; strokes, clears and guesses never reach the other team, also while joining', { skip }, () =>
+  withServer({}, (srv1) =>
+    withServer({ pod: `${POD}-2` }, async (srv2) => {
+      const a = await client(srv1.port);
+      const b = await client(srv2.port);
+      const pa = pid();
+      const pb = pid();
+      assert.equal(((await a.join('pods', pa, 'A')).you as { team: string }).team, 'a');
+      assert.equal(((await b.join('pods', pb, 'B')).you as { team: string }).team, 'b');
+      // team a keeps drawing while a second team-a player and a team-b player join on pod 2
+      let drawing = true;
+      const drawer = (async () => {
+        for (let i = 1; drawing && i < 200; i++) {
+          a.send(stroke(pa, i));
+          await sleep(40);
+        }
+      })();
+      const a2 = await client(srv2.port);
+      const b2 = await client(srv1.port);
+      const pa2 = pid();
+      const s2 = await a2.join('pods', pa2, 'A2');
+      const sb2 = await b2.join('pods', pid(), 'B2');
+      assert.deepEqual([(s2.you as { team: string }).team, (sb2.you as { team: string }).team], ['a', 'b']);
+      await sleep(300);
+      drawing = false;
+      await drawer;
+      b.send(stroke(pb, 1));
+      b.send({ type: 'clear', cid: `${pb}:2` });
+      const guesses = [{ label: 'x', confidence: 0.5 }, { label: 'y', confidence: 0.3 }, { label: 'z', confidence: 0.1 }];
+      for (const team of ['a', 'b']) await redis.publish(`${prefix}room:pods`, JSON.stringify({ origin: 'ai-inference/w1', msg: { type: 'ai_guess', round: 1, team, seq: 10_000, guesses } }));
+      for (const c of [a, a2, b, b2]) await c.waitFor((m) => m.type === 'ai_guess', 2000);
+      await b2.waitFor((m) => m.type === 'clear', 2000);
+      await sleep(200);
+      for (const [c, team] of [[a, 'a'], [a2, 'a'], [b, 'b'], [b2, 'b']] as const) {
+        const got = [...c.got, ...(((c.got.find((m) => m.type === 'state')?.strokes as Msg[] | undefined) ?? []))];
+        const foreign = got.filter((m) => ['stroke', 'clear', 'ai_guess'].includes(m.type ?? 'stroke') && 'team' in m && m.team !== team);
+        assert.deepEqual(foreign, [], `a ${team} player got the other team's messages`);
+      }
+      // the team-a joiner on pod 2 has every stroke of its canvas exactly once (state + live)
+      const seen = [...((s2.strokes as { seq: number }[]) ?? []), ...(a2.got.filter((m) => m.type === 'stroke') as unknown as { seq: number }[])].map((s) => s.seq);
+      assert.equal(new Set(seen).size, seen.length, 'a stroke reached the joiner twice');
+      assert.equal(seen.length, await redis.llen(`${prefix}room:pods:strokes:a`));
+      for (const c of [a, b, a2, b2]) c.close();
+    })));
+
+test('the Lua team pick follows the PICK_TEAM table', { skip }, () =>
+  withServer({}, async (srv) => {
+    for (const [i, c] of PICK_TEAM.entries()) {
+      const room = `pick-${i}`;
+      const now = Date.now();
+      const m = redis.multi();
+      for (const team of ['a', 'b'] as const) {
+        for (let n = 0; n < c.others[team]; n++) {
+          const id = pid();
+          m.zadd(`${prefix}room:${room}:conn`, now, id);
+          m.hset(`${prefix}room:${room}:players`, id, JSON.stringify({ name: 'x', team, ready: false, since: now }));
+        }
+      }
+      const me = pid();
+      if (c.known) m.hset(`${prefix}room:${room}:players`, me, JSON.stringify({ name: 'me', team: c.known, ready: false, since: now }));
+      await m.exec();
+      const r = await srv.store.join(room, me, 'me', 'tok', now, ['w1', 'w2'], 60_000, false);
+      assert.deepEqual(r, c.want ? { result: 'ok', team: c.want } : { result: 'full' }, c.why);
+    }
+  }));
+
+test('team mode joins: a reconnect keeps its team (T1) unless it is full, an empty room past its deadline starts a fresh round', { skip }, () =>
   withServer({ roundMs: 1500, breakMs: 300 }, async (srv) => {
     // six players: a b a b a b
     const ids = Array.from({ length: 6 }, () => pid());
@@ -304,7 +369,7 @@ test('team mode joins: a reconnect keeps its team (T1), a full known team gives 
     await untilSeats('teams', 3);
     const back = await client(srv.port);
     assert.equal(((await back.join('teams', ids[5]!, 'P5')).you as { team: string }).team, 'b');
-    // fill team a to 4 (a new player goes to the smaller team), then the first player of a comes back: full
+    // fill team a to 4 (a new player goes to the smaller team), then the first player of a comes back: team b
     const fill: Awaited<ReturnType<typeof client>>[] = [];
     for (let i = 0; i < 3; i++) {
       const c = await client(srv.port);
@@ -313,8 +378,10 @@ test('team mode joins: a reconnect keeps its team (T1), a full known team gives 
     }
     const again = await client(srv.port);
     const r = await again.join('teams', ids[0]!, 'P0');
-    assert.deepEqual([r.type, r.code], ['error', 'room_full']); // team a is full, b has room: never switched
-    for (const c of [cs[1]!, cs[3]!, cs[4]!, back, ...fill, again]) c.close();
+    assert.deepEqual([r.type, (r.you as { team: string }).team], ['state', 'b']); // its team a is full: switched to b (pickTeam)
+    const ninth = await client(srv.port);
+    assert.deepEqual((await ninth.join('teams', pid(), 'Nine')).code, 'room_full');
+    for (const c of [cs[1]!, cs[3]!, cs[4]!, back, ...fill, again, ninth]) c.close();
     await untilSeats('teams', 0);
     // nobody drives the timer now; past the deadline the next joiner gets a fresh round
     const [r0, deadline] = await redis.hmget(`${prefix}room:teams:state`, 'round', 'deadlineMs');
@@ -322,7 +389,6 @@ test('team mode joins: a reconnect keeps its team (T1), a full known team gives 
     const late = await client(srv.port);
     const s = await late.join('teams', pid(), 'Late');
     assert.deepEqual([s.round, s.phase, (s.strokes as unknown[]).length], [Number(r0) + 1, 'drawing', 0]);
-    assert.equal((s.turn as { order: string[] }).order.length, 1); // its own relay of one
     late.close();
   }));
 test('what the server writes to Redis matches I2: envelopes, strokes list items', { skip }, () =>
@@ -388,7 +454,7 @@ test('two players joining a new room at the same moment: one per team, each draw
     b.close();
   }));
 
-test('Pub/Sub input: guesses only from workers and only for the current round; junk is ignored', { skip: skip || 'team mode: rewritten in stage 4 (submit, judge, round end)' }, () =>
+test('Pub/Sub input: guesses only from workers and only for the current round; junk is ignored', { skip: skip || 'team mode: rewritten in stage 3 (snapshots, judging)' }, () =>
   withServer({}, async (srv) => {
     const a = await client(srv.port);
     const pa = pid();
@@ -413,7 +479,7 @@ test('Pub/Sub input: guesses only from workers and only for the current round; j
     a.close();
   }));
 
-test('the same player joining again: the new connection wins, the old one is closed with 1000', { skip }, () =>
+test('the same player joining again: the new connection wins, the old one is closed with 4001', { skip }, () =>
   withServer({}, async (srv) => {
     const p = pid();
     const old = await client(srv.port);
@@ -425,7 +491,7 @@ test('the same player joining again: the new connection wins, the old one is clo
     const fresh = await client(srv.port);
     assert.equal((await fresh.join('twice', p, 'A')).type, 'state');
     await old.waitFor(() => old.closed() !== null, 2000);
-    assert.equal(old.closed()?.code, 1000);
+    assert.equal(old.closed()?.code, 4001);
     fresh.send(stroke(p, 1));
     const got = await other.waitFor((m) => m.type === 'stroke');
     assert.equal(got.by, p);
@@ -485,7 +551,7 @@ test('a client that stops answering pings is cut off and loses its seat (D15)', 
     a.close();
   }));
 
-test('join replays the canvas; lastSeq gets only newer strokes; a clear resets the canvas', { skip }, () =>
+test('join replays the whole canvas, also with lastSeq (PR #1 Q2); a clear resets the canvas', { skip }, () =>
   withServer({}, async (srv) => {
     const a = await client(srv.port);
     const pa = pid();
@@ -500,7 +566,7 @@ test('join replays the canvas; lastSeq gets only newer strokes; a clear resets t
     b.close();
     const c = await client(srv.port);
     const part = await c.join('replay', pa, 'A', seq2);
-    assert.deepEqual((part.strokes as { seq: number }[]).map((s) => s.seq), [third.seq]);
+    assert.deepEqual((part.strokes as { seq: number }[]).map((s) => s.seq), [seq2 - 1, seq2, third.seq]);
     c.send({ type: 'clear', cid: `${pa}:4` });
     const cleared = await c.waitFor((m) => m.type === 'clear');
     c.send(stroke(pa, 5));
@@ -542,7 +608,7 @@ test('strokes sent right after join (before its state) wait for the join; anothe
     a.close();
   }));
 
-test('a connection whose seat is gone cannot draw, clear or chat: reconnect; one replaced elsewhere is closed with 1000', { skip }, () =>
+test('a connection whose seat is gone cannot draw, clear or chat: reconnect; one replaced elsewhere is closed with 4001', { skip }, () =>
   withServer({}, async (srv) => {
     const [a, b, c, d, e] = await Promise.all([client(srv.port), client(srv.port), client(srv.port), client(srv.port), client(srv.port)]);
     const [pa, pb, pc, pd, pe] = [pid(), pid(), pid(), pid(), pid()];
@@ -568,41 +634,62 @@ test('a connection whose seat is gone cannot draw, clear or chat: reconnect; one
       assert.equal(x.closed()?.code, 1012);
     }
     await d.waitFor(() => d.closed() !== null);
-    assert.equal(d.closed()?.code, 1000);
+    assert.equal(d.closed()?.code, 4001);
     assert.equal(d.got.some((m) => m.type === 'reconnect'), false);
     assert.equal(await redis.get(`${prefix}room:gone:seq`), '0'); // nothing was accepted
     assert.deepEqual([a, b, c, d, e].flatMap((x) => x.got).filter((m) => ['chat', 'stroke', 'clear'].includes(m.type)), []);
   }));
 
-test('a guess that saw the canvas before the last clear cannot end the round (checked atomically)', { skip: skip || 'team mode: rewritten in stage 4 (submit, judge, round end)' }, () =>
-  withServer({}, async (srv) => {
-    const a = await client(srv.port);
-    const pa = pid();
-    await a.join('clr', pa, 'A');
-    a.send(stroke(pa, 1));
-    a.send({ type: 'clear', cid: `${pa}:2` });
-    const cleared = await a.waitFor((m) => m.type === 'clear');
-    const seq = cleared.seq as number;
-    assert.equal(await srv.store.endRound('clr', 1, 'guessed', Date.now(), 5000, seq - 1), null);
-    assert.equal(await srv.store.endRound('clr', 1, 'guessed', Date.now(), 5000, seq), null);
-    a.send(stroke(pa, 3));
-    const after = await a.waitFor((m) => m.type === 'stroke' && m.cid === `${pa}:3`);
-    assert.equal(await srv.store.endRound('clr', 1, 'guessed', Date.now(), 5000, (after.seq as number) + 1), null); // beyond the room seq
-    const r =await srv.store.endRound('clr', 1, 'guessed', Date.now(), 5000, after.seq as number);
-    assert.equal(r?.msg.reason, 'guessed');
-    a.close();
-  }));
+test.todo('a guess that saw the canvas before the last clear cannot end the round (stage 3: JUDGE)');
 
-test('a player forgotten at a round end but still connected is listed again at once', { skip }, () =>
+test('a connected player whose record was lost (Redis data loss) is asked to join again', { skip }, () =>
   withServer({}, async (srv) => {
     const a = await client(srv.port);
     const pa = pid();
     await a.join('relist', pa, 'A');
     await a.waitFor((m) => m.type === 'players');
-    const n = a.got.length;
     await redis.hdel(`${prefix}room:relist:players`, pa);
-    const p = await a.waitFor((m) => m.type === 'players' && (m.players as { playerId: string }[]).some((x) => x.playerId === pa), 5000, n);
-    assert.ok(p);
+    await a.waitFor((m) => m.type === 'reconnect', 5000);
+    await a.waitFor(() => a.closed() !== null, 2000);
+    assert.equal(a.closed()?.code, 1012);
+  }));
+
+test('the points cap counts the points on a canvas (PR #1 Q12): a clear starts again from 0', { skip }, () =>
+  withServer({ pointsCap: 5 }, async (srv) => {
+    const a = await client(srv.port);
+    const pa = pid();
+    await a.join('pts', pa, 'A');
+    const three: [number, number][] = [[0.1, 0.1], [0.2, 0.2], [0.3, 0.3]];
+    a.send(stroke(pa, 1, three));
+    a.send(stroke(pa, 2, three)); // 6 > 5
+    const err = await a.waitFor((m) => m.type === 'error');
+    assert.deepEqual([err.code, err.message], ['too_large', 'at most 5 points per canvas']);
+    a.send(stroke(pa, 3, [[0.5, 0.5], [0.6, 0.6]])); // exactly 5
+    await a.waitFor((m) => m.type === 'stroke' && m.cid === `${pa}:3`);
+    a.send({ type: 'clear', cid: `${pa}:4` });
+    await a.waitFor((m) => m.type === 'clear');
+    const n = a.got.length;
+    a.send(stroke(pa, 5, three));
+    await a.waitFor((m) => m.type === 'stroke' && m.cid === `${pa}:5`, 2000, n);
+    assert.equal(await redis.hget(`${prefix}room:pts:state`, 'pts_a'), '3');
+    a.close();
+  }));
+
+test('strokes and clears outside a running round are refused with not_drawing; lobby messages wait for stage 2', { skip }, () =>
+  withServer({ roundMs: 1000, breakMs: 60_000 }, async (srv) => {
+    const a = await client(srv.port);
+    const pa = pid();
+    await a.join('nd', pa, 'A');
+    await a.waitFor((m) => m.type === 'round_end', 3000);
+    a.send(stroke(pa, 1));
+    assert.equal((await a.waitFor((m) => m.type === 'error')).code, 'not_drawing');
+    let n = a.got.length;
+    a.send({ type: 'clear', cid: `${pa}:2` });
+    assert.equal((await a.waitFor((m) => m.type === 'error', 2000, n)).code, 'not_drawing');
+    n = a.got.length;
+    a.send({ type: 'ready', ready: true });
+    assert.equal((await a.waitFor((m) => m.type === 'error', 2000, n)).code, 'match_in_progress');
+    assert.equal(await redis.get(`${prefix}room:nd:seq`), '0');
     a.close();
   }));
 
@@ -653,21 +740,22 @@ test('a client that does not join within 5 s is closed with 1008', { skip }, () 
     assert.equal(a.closed()?.code, 1008);
   }));
 
-test('round timer: the round ends on timeout and the next one starts after the break with a new word', { skip: skip || 'team mode: rewritten in stage 4 (submit, judge, round end)' }, () =>
+test('round timer: the round ends on timeout (nobody wins) and the next one starts after the break with a new word', { skip }, () =>
   withServer({ roundMs: 1500, breakMs: 500 }, async (srv) => {
     const a = await client(srv.port);
-    const st = await a.join('timer', pid(), 'A');
+    const pa = pid();
+    const st = await a.join('timer', pa, 'A');
     const end = await a.waitFor((m) => m.type === 'round_end', 3000);
-    assert.deepEqual([end.round, end.reason, end.word], [1, 'timeout', st.word]);
-    assert.equal((end.scores as { delta: number }[])[0]?.delta, 0);
+    assert.deepEqual([end.round, end.reason, end.word, end.winner, end.teamScores], [1, 'timeout', st.word, null, { a: 0, b: 0 }]);
+    assert.deepEqual(end.scores, [{ playerId: pa, name: 'A', score: 0, delta: 0 }]);
     const next = await a.waitFor((m) => m.type === 'round_start', 2000);
-    assert.equal(next.round, 2);
+    assert.deepEqual([next.round, next.matchRound, next.durationMs, next.aiDelayMs], [2, 2, 1500, 5000]);
     assert.notEqual(next.word, st.word);
     assert.deepEqual(a.problems, []);
     a.close();
   }));
 
-test('with the fake AI: a snapshot is enqueued, its correct guess ends the round, everyone scores 10 + seconds left', { skip: skip || 'team mode: rewritten in stage 4 (submit, judge, round end)' }, async () => {
+test('with the fake AI: a snapshot is enqueued, its correct guess ends the round, everyone scores 10 + seconds left', { skip: skip || 'team mode: rewritten in stage 3 (snapshots, judging)' }, async () => {
   // imported here, not at the top: CI installs each project separately and skips this file
   const fakeAi = '../../../tools/fake-ai/src/fake-ai.js';
   const { startFakeAi } = (await import(fakeAi)) as {
@@ -707,7 +795,7 @@ test('with the fake AI: a snapshot is enqueued, its correct guess ends the round
   }
 });
 
-test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused, drawing and chat work; back -> resumes, AI guesses the latest canvas', { skip: skip || 'team mode: rewritten in stage 5 (AI outage with teams)' }, async () => {
+test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused, drawing and chat work; back -> resumes, AI guesses the latest canvas', { skip: skip || 'team mode: rewritten in stage 3 (AI outage with teams)' }, async () => {
   const fakeAi = '../../../tools/fake-ai/src/fake-ai.js';
   const { startFakeAi } = (await import(fakeAi)) as {
     startFakeAi: (o: object) => { ready: Promise<void>; stop: () => Promise<void>; setMode: (m: string) => void };
@@ -783,7 +871,7 @@ test('P2-5a acceptance: fake AI down -> ai_status false within 6 s, timer paused
   }
 });
 
-test('P2-5a: a timeout waits while the heartbeat is late; the pause gives the time back; a paused room survives an empty moment; an unchanged canvas is sent again', { skip: skip || 'team mode: rewritten in stage 5 (AI outage with teams)' }, async () => {
+test('P2-5a: a timeout waits while the heartbeat is late; the pause gives the time back; a paused room survives an empty moment; an unchanged canvas is sent again', { skip: skip || 'team mode: rewritten in stage 3 (AI outage with teams)' }, async () => {
   try {
     await withServer({ roundMs: 3000, breakMs: 500 }, async (srv) => {
       const a = await client(srv.port);
@@ -842,7 +930,7 @@ test('P2-5a: a timeout waits while the heartbeat is late; the pause gives the ti
   }
 });
 
-test('P2-5a: while paused a correct guess scores with the frozen time left, and the break waits for the AI', { skip: skip || 'team mode: rewritten in stage 5 (AI outage with teams)' }, async () => {
+test('P2-5a: while paused a correct guess scores with the frozen time left, and the break waits for the AI', { skip: skip || 'team mode: rewritten in stage 3 (AI outage with teams)' }, async () => {
   await setHeartbeat(false);
   try {
     await withServer({ roundMs: 30_000, breakMs: 300 }, async (srv) => {
@@ -913,10 +1001,10 @@ test('a replay larger than one 16 KB frame is split into state + stroke messages
     assert.deepEqual(seqs, [...seqs].sort((x, y) => x - y));
     assert.equal(new Set(seqs).size, 25);
     b.close();
-    // reconnecting with state.seq as lastSeq gets exactly the strokes after the state
+    // reconnecting with state.seq as lastSeq gets the whole canvas again (PR #1 Q2)
     const c = await client(srv.port);
     const again = await c.join('big', pa, 'A', st.seq as number);
-    await c.waitFor(() => (again.strokes as unknown[]).length + c.got.filter((m) => m.type === 'stroke').length === 25 - inState, 2000);
+    await c.waitFor(() => (again.strokes as unknown[]).length + c.got.filter((m) => m.type === 'stroke').length === 25, 2000);
     c.close();
   }));
 
@@ -974,7 +1062,22 @@ test('Redis unreachable at start: /healthz answers, /readyz is 503, no WebSocket
   }
 });
 
-test('scores of a finished round are written to PostgreSQL (own schema)', { skip: skip || 'team mode: rewritten in stage 4 (round end)' || (!process.env.PGHOST && 'PGHOST not set') }, async () => {
+test('a match is 5 rounds: the last round_end is followed by players, then match_end; the next round starts a new match', { skip }, () =>
+  withServer({ roundMs: 400, breakMs: 100 }, async (srv) => {
+    const a = await client(srv.port);
+    await a.join('match', pid(), 'A');
+    const me = await a.waitFor((m) => m.type === 'match_end', 6000);
+    assert.deepEqual([me.winner, me.teamScores], [null, { a: 0, b: 0 }]); // nobody guessed: a tie
+    const msgs = a.got.filter((m) => m.type !== 'ping'); // a ping may fall between them
+    const i = msgs.indexOf(me);
+    assert.deepEqual([msgs[i - 2]?.type, msgs[i - 2]?.round, msgs[i - 1]?.type], ['round_end', 5, 'players']);
+    assert.equal(a.got.filter((m) => m.type === 'round_end').length, 5);
+    const next = await a.waitFor((m) => m.type === 'round_start' && m.round === 6, 2000);
+    assert.equal(next.matchRound, 1);
+    a.close();
+  }));
+
+test('scores of a finished round are written to PostgreSQL (own schema)', { skip: skip || (!process.env.PGHOST && 'PGHOST not set') }, async () => {
   const schema = `t_${randomUUID().replaceAll('-', '')}`;
   const admin = new pg.Client();
   await admin.connect();

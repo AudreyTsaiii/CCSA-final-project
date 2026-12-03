@@ -15,8 +15,9 @@
         { "$ref": "#/$defs/c2s_clear" },
         { "$ref": "#/$defs/c2s_chat" },
         { "$ref": "#/$defs/c2s_pong" },
-        { "$ref": "#/$defs/c2s_submit" },
-        { "$ref": "#/$defs/c2s_pass" }
+        { "$ref": "#/$defs/c2s_ready" },
+        { "$ref": "#/$defs/c2s_start" },
+        { "$ref": "#/$defs/c2s_team" }
       ]
     },
     "serverMessage": {
@@ -28,8 +29,6 @@
         { "$ref": "#/$defs/s2c_players" },
         { "$ref": "#/$defs/s2c_round_start" },
         { "$ref": "#/$defs/s2c_round_end" },
-        { "$ref": "#/$defs/s2c_turn" },
-        { "$ref": "#/$defs/s2c_submitted" },
         { "$ref": "#/$defs/s2c_ai_guess" },
         { "$ref": "#/$defs/s2c_match_end" },
         { "$ref": "#/$defs/s2c_ai_status" },
@@ -107,49 +106,34 @@
       "minimum": 1
     },
     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-    "turnOrder": {
-      "description": "Shuffled at round start: the team's players connected then.",
-      "type": "array",
-      "items": { "$ref": "#/$defs/playerId" },
-      "minItems": 1,
-      "maxItems": 4,
-      "uniqueItems": true
+    "teamOrNull": {
+      "description": "null: joined during a match, watching until the next one (gets a team when the room is back in the lobby).",
+      "anyOf": [{ "$ref": "#/$defs/team" }, { "type": "null" }]
     },
-    "turnIndex": { "type": "integer", "minimum": 0, "maximum": 3 },
-    "turnCause": {
-      "description": "Why this turn started: the round began, the previous drawer passed, their time ran out, or they disconnected.",
-      "enum": ["round_start", "pass", "timeout", "left"]
+    "hostId": {
+      "description": "The host: the connected player who joined first (on reconnect a player keeps their join time). Only the host may send start. null when nobody is connected.",
+      "anyOf": [{ "$ref": "#/$defs/playerId" }, { "type": "null" }]
     },
-    "turnInfo": {
-      "description": "Relay inside one team: order is shuffled at round start (team members connected then, 1-4), each draws once, drawer = order[index]. durationMs is the most this turn may last: 20000 / order length for every drawer but the last, who keeps the turn until the round ends (so time saved by early passes is theirs for fixing and resubmitting). A drawer may pass early. Only the drawer may stroke or clear; only the last one (index = length - 1) may submit.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["round", "team", "order", "index", "drawer", "cause", "durationMs", "leftMs"],
-      "properties": {
-        "round": { "$ref": "#/$defs/round" },
-        "team": { "$ref": "#/$defs/team" },
-        "order": { "$ref": "#/$defs/turnOrder" },
-        "index": { "$ref": "#/$defs/turnIndex" },
-        "drawer": { "$ref": "#/$defs/playerId" },
-        "cause": { "$ref": "#/$defs/turnCause" },
-        "durationMs": { "$ref": "#/$defs/ms" },
-        "leftMs": { "$ref": "#/$defs/ms" }
-      }
+    "aiDelayMs": {
+      "description": "The AI does not guess before this much of the round has passed (5000), so the team can draw first.",
+      "$ref": "#/$defs/ms"
     },
     "playerInfo": {
+      "description": "score: the points of the player's team in the current match (rounds won), 0 for a watcher and in the lobby. ready: pressed ready in the lobby (false during a match).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["playerId", "name", "team", "score", "connected"],
+      "required": ["playerId", "name", "team", "score", "ready", "connected"],
       "properties": {
         "playerId": { "$ref": "#/$defs/playerId" },
         "name": { "$ref": "#/$defs/name" },
-        "team": { "$ref": "#/$defs/team" },
+        "team": { "$ref": "#/$defs/teamOrNull" },
         "score": { "type": "integer", "minimum": 0 },
+        "ready": { "type": "boolean" },
         "connected": { "type": "boolean" }
       }
     },
     "playerList": {
-      "description": "At most 8 players connected at once (room size; the 9th gets error room_full), at most 4 per team. Whether disconnected players stay listed is an open question, so the list length itself is not capped.",
+      "description": "At most 8 players connected at once, watchers included (room size; the 9th gets error room_full; during a match the roster's seats stay reserved), at most 4 per team.",
       "type": "array",
       "items": { "$ref": "#/$defs/playerInfo" },
       "contains": {
@@ -214,6 +198,7 @@
       }
     },
     "c2s_stroke": {
+      "description": "Drawing phase only, and only by a player with a team (else not_drawing); everyone of the team may draw at any time, also while the timer is paused. Goes on the sender's team's canvas. At most 2000 strokes and a total number of points per canvas (else too_large; a clear starts again from 0).",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "cid", "points", "color", "width"],
@@ -252,32 +237,41 @@
         "t": { "$ref": "#/$defs/ms" }
       }
     },
-    "c2s_pass": {
-      "description": "The current drawer is done: the next turn starts now. Not for the last drawer (cannot_pass) and only on one's own turn (not_your_turn). cid as for strokes, so a resend after reconnect is dropped.",
+    "c2s_ready": {
+      "description": "Lobby only (else match_in_progress): ready or not. Everyone's ready goes back to false when anyone changes team and when a match ends. Counts against the chat rate limit.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "cid"],
+      "required": ["type", "ready"],
       "properties": {
-        "type": { "const": "pass" },
-        "cid": { "$ref": "#/$defs/cid" }
+        "type": { "const": "ready" },
+        "ready": { "type": "boolean" }
       }
     },
-    "c2s_submit": {
-      "description": "Ask the AI to guess the team's canvas as it is now. Only the last drawer of the relay, during their turn (else not_your_turn). Rejected (error) while the team's previous submission has no result yet, less than 3 s after it, on an empty canvas, or outside the drawing phase. cid as for strokes, so a resend after reconnect is dropped.",
+    "c2s_start": {
+      "description": "Lobby only (else match_in_progress), host only (else not_host): starts the match when every connected player is ready and each team has at least one (else not_ready). The players connected then are the match's roster. Counts against the chat rate limit.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "cid"],
+      "required": ["type"],
       "properties": {
-        "type": { "const": "submit" },
-        "cid": { "$ref": "#/$defs/cid" }
+        "type": { "const": "start" }
+      }
+    },
+    "c2s_team": {
+      "description": "Lobby only (else match_in_progress): switch to this team (team_full when it has 4 connected players). Everyone's ready goes back to false. Counts against the chat rate limit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "team"],
+      "properties": {
+        "type": { "const": "team" },
+        "team": { "$ref": "#/$defs/team" }
       }
     },
 
     "s2c_state": {
-      "description": "Reply to join. strokes: the current round's strokes of the player's own team's canvas only (the other canvas is hidden) after lastSeq, or all of them on a fresh join.",
+      "description": "Reply to join. phase waiting = the lobby (no match running): no word, round = the last round played (0 in a new room), matchRound 1, timeLeftMs 0. strokes: always the whole current canvas of the player's own team (the other canvas is hidden; lastSeq does not shorten it), empty in the lobby and for a watcher (you.team null). A canvas larger than one 16 KB frame continues in stroke messages right after the state; merge by seq.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "room", "you", "round", "matchRound", "matchRounds", "word", "phase", "timeLeftMs", "paused", "players", "teamScores", "strokes", "seq", "pendingSubmit", "turn"],
+      "required": ["type", "room", "you", "hostId", "round", "matchRound", "matchRounds", "phase", "timeLeftMs", "aiDelayMs", "paused", "players", "teamScores", "strokes", "seq"],
       "properties": {
         "type": { "const": "state" },
         "room": { "$ref": "#/$defs/roomId" },
@@ -287,15 +281,17 @@
           "required": ["playerId", "team"],
           "properties": {
             "playerId": { "$ref": "#/$defs/playerId" },
-            "team": { "$ref": "#/$defs/team" }
+            "team": { "$ref": "#/$defs/teamOrNull" }
           }
         },
+        "hostId": { "$ref": "#/$defs/hostId" },
         "round": { "$ref": "#/$defs/round" },
         "matchRound": { "$ref": "#/$defs/matchRound" },
         "matchRounds": { "$ref": "#/$defs/matchRounds" },
         "word": { "$ref": "#/$defs/word" },
-        "phase": { "enum": ["drawing", "between"] },
+        "phase": { "enum": ["waiting", "drawing", "between"] },
         "timeLeftMs": { "$ref": "#/$defs/ms" },
+        "aiDelayMs": { "$ref": "#/$defs/aiDelayMs" },
         "paused": { "type": "boolean" },
         "players": { "$ref": "#/$defs/playerList" },
         "teamScores": { "$ref": "#/$defs/teamScores" },
@@ -305,19 +301,14 @@
           "items": { "$ref": "#/$defs/strokeRecord" }
         },
         "seq": {
-          "description": "Current value of room:{id}:seq (0 before the first stroke).",
+          "description": "The highest seq this state covers: room:{id}:seq, or the last stroke in strokes when the canvas continues in stroke messages (0 before the first stroke).",
           "type": "integer",
           "minimum": 0
-        },
-        "pendingSubmit": {
-          "description": "seq of the player's team's submission still waiting for the AI, or null.",
-          "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }]
-        },
-        "turn": {
-          "description": "The player's team's current turn, or null between rounds or when the player is not in this round's order (joined mid-round: they play from the next round).",
-          "anyOf": [{ "$ref": "#/$defs/turnInfo" }, { "type": "null" }]
         }
-      }
+      },
+      "if": { "type": "object", "properties": { "phase": { "const": "waiting" } }, "required": ["phase"] },
+      "then": { "type": "object", "properties": { "word": false } },
+      "else": { "type": "object", "properties": { "word": { "$ref": "#/$defs/word" } }, "required": ["word"] }
     },
     "s2c_stroke": {
       "description": "Every accepted stroke, to the players of its team only, including back to its sender (the acknowledgement). team = the canvas it is on.",
@@ -361,31 +352,33 @@
       }
     },
     "s2c_players": {
-      "description": "Sent when anyone joins, leaves or scores.",
+      "description": "Sent when anyone joins, leaves, changes team, presses ready, or scores, and when the host changes. Listed: the connected players, and during a match also the roster's disconnected players.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "players"],
+      "required": ["type", "players", "hostId"],
       "properties": {
         "type": { "const": "players" },
-        "players": { "$ref": "#/$defs/playerList" }
+        "players": { "$ref": "#/$defs/playerList" },
+        "hostId": { "$ref": "#/$defs/hostId" }
       }
     },
     "s2c_round_start": {
       "type": "object",
       "additionalProperties": false,
-      "description": "durationMs is 20000. matchRound 1 starts a new match: teamScores are back to 0. Each team then gets its first turn.",
-      "required": ["type", "round", "matchRound", "matchRounds", "word", "durationMs"],
+      "description": "durationMs is 35000, including the first aiDelayMs (5000) in which the AI does not guess. matchRound 1 starts a new match (the host pressed start): teamScores are back to 0. The whole team draws together on its canvas.",
+      "required": ["type", "round", "matchRound", "matchRounds", "word", "durationMs", "aiDelayMs"],
       "properties": {
         "type": { "const": "round_start" },
         "round": { "$ref": "#/$defs/round" },
         "matchRound": { "$ref": "#/$defs/matchRound" },
         "matchRounds": { "$ref": "#/$defs/matchRounds" },
         "word": { "$ref": "#/$defs/word" },
-        "durationMs": { "$ref": "#/$defs/ms" }
+        "durationMs": { "$ref": "#/$defs/ms" },
+        "aiDelayMs": { "$ref": "#/$defs/aiDelayMs" }
       }
     },
     "s2c_round_end": {
-      "description": "winner: the team of the earliest correct submission (by seq), even if a later one got its answer first; null when no submission was correct in time (nobody scores). It gets 1 point in teamScores, and each of its players connected at that moment gets 1 in score (delta 1).",
+      "description": "winner: the team whose canvas the AI got right first by seq (the snapshot of the earlier canvas wins, even if a later one got its answer first); null when the time ran out with no correct answer (snapshots still waiting are dropped). The winner gets 1 point in teamScores. scores: the match's roster, score = their team's points, delta 1 for the winner's players (connected or not).",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "round", "word", "reason", "winner", "teamScores", "scores"],
@@ -415,39 +408,8 @@
       "then": { "type": "object", "properties": { "winner": { "$ref": "#/$defs/team" } } },
       "else": { "type": "object", "properties": { "winner": { "type": "null" } } }
     },
-    "s2c_turn": {
-      "description": "A turn starts (including the first one, right after round_start); sent to that team only. leftMs equals durationMs here.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["type", "round", "team", "order", "index", "drawer", "cause", "durationMs", "leftMs"],
-      "properties": {
-        "type": { "const": "turn" },
-        "round": { "$ref": "#/$defs/round" },
-        "team": { "$ref": "#/$defs/team" },
-        "order": { "$ref": "#/$defs/turnOrder" },
-        "index": { "$ref": "#/$defs/turnIndex" },
-        "drawer": { "$ref": "#/$defs/playerId" },
-        "cause": { "$ref": "#/$defs/turnCause" },
-        "durationMs": { "$ref": "#/$defs/ms" },
-        "leftMs": { "$ref": "#/$defs/ms" }
-      }
-    },
-    "s2c_submitted": {
-      "description": "A submission was accepted; sent to the submitting team only (the sender's acknowledgement, and the teammates' 'waiting for the AI'). seq comes from room:{id}:seq, so it orders submissions of both teams and marks the snapshot: the AI sees the team's strokes with a smaller seq.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["type", "round", "team", "seq", "cid", "by"],
-      "properties": {
-        "type": { "const": "submitted" },
-        "round": { "$ref": "#/$defs/round" },
-        "team": { "$ref": "#/$defs/team" },
-        "seq": { "$ref": "#/$defs/seq" },
-        "cid": { "$ref": "#/$defs/cid" },
-        "by": { "$ref": "#/$defs/playerId" }
-      }
-    },
     "s2c_ai_guess": {
-      "description": "The AI's answer to one submission: top 3 guesses, best first; seq = the submission's seq. Sent to that team only. Correct when guesses[0].label equals the word (case-insensitive); the round then ends unless the other team has an earlier submission still waiting.",
+      "description": "The AI's answer to one snapshot of a team's canvas (about one per second from aiDelayMs on, while the canvas changes): top 3 guesses, best first; seq = the snapshot's seq (the canvas up to that seq). Sent to that team only. Correct when guesses[0].label equals the word (case-insensitive); the round then ends unless the other team has an earlier snapshot still waiting.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "round", "team", "seq", "guesses"],
@@ -476,7 +438,7 @@
       }
     },
     "s2c_match_end": {
-      "description": "After the last round of a match (right after its round_end). winner: the team with more points; null on a tie (no extra round).",
+      "description": "After the last round of a match (right after its round_end and players). winner: the team with more points; null on a tie (no extra round). The room is then back in the lobby: everyone not ready, watchers get a team, the host starts the next match.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "winner", "teamScores"],
@@ -523,7 +485,7 @@
       "properties": {
         "type": { "const": "error" },
         "code": {
-          "enum": ["bad_message", "unsupported_protocol", "not_joined", "room_full", "too_large", "rate_limited", "submit_pending", "submit_too_soon", "empty_canvas", "not_drawing", "not_your_turn", "cannot_pass"]
+          "enum": ["bad_message", "unsupported_protocol", "not_joined", "room_full", "too_large", "rate_limited", "not_drawing", "not_host", "not_ready", "team_full", "match_in_progress"]
         },
         "message": { "type": "string", "maxLength": 200 }
       }

@@ -1,8 +1,8 @@
 // WebSocket side of I1 and the per-pod room loops.
 //   - Every room-wide message goes through Redis Pub/Sub (room:{id}), also back to the pod
 //     that published it, so one path serves one pod or many (P2-3 verifies multi-replica).
-//   - Each pod drives the timer of rooms it holds the lease for (room:{id}:owner): ends rounds,
-//     starts the next one, enqueues AI snapshots, and judges ai_guess. While the AI circuit is
+//   - Each pod drives the timer of rooms it holds the lease for (room:{id}:owner): ends rounds
+//     and starts the next one (AI snapshots and judging: stage 3). While the AI circuit is
 //     open (no worker heartbeat in ai:last_ok for 5 s) it pauses those timers (P2-5a).
 //   - Nothing about a room lives only in this process: a killed pod loses only its sockets.
 import { performance } from 'node:perf_hooks';
@@ -17,7 +17,7 @@ import type { Config } from './config.ts';
 import type { Log } from './logger.ts';
 import type { Metrics } from './metrics.ts';
 import type { Scores } from './scores.ts';
-import { turnInfo, type RoomState, type Store } from './store.ts';
+import type { Phase, PlayerList, RoomState, Store } from './store.ts';
 
 const JOIN_TIMEOUT_MS = 5000; // I1: join within 5 s of opening
 const PING_MS = 2000; // D15
@@ -38,6 +38,7 @@ const REPLAY_TOTAL_MS = 30_000; // a whole replay taking longer: the client read
 const RATE_CLOSE_GRACE_MS = 200; // after the last accepted message, time for its echo before 1008
 const SHUTDOWN_CLOSE_MS = 2000; // after reconnect + close, sockets still open are terminated
 const ORIGIN = /^[a-z][a-z0-9-]*\/[A-Za-z0-9._-]+$/; // I2 envelope origin <component>/<pod>
+const REPLACED = 4001; // close code: a newer connection of the same player took the seat (PR #1 §3: the client does not reconnect)
 
 class ReplayBusy extends Error {
   constructor() {
@@ -45,7 +46,7 @@ class ReplayBusy extends Error {
   }
 }
 
-type Joined = { room: string; playerId: string; name: string; team: Team };
+type Joined = { room: string; playerId: string; name: string };
 type Conn = {
   ws: WebSocket;
   token: string; // identifies this connection's seat in Redis (room:{id}:token)
@@ -57,23 +58,21 @@ type Conn = {
   backlog: string[]; // room messages that arrived while the state was being built and sent
   backlogBytes: number;
   sentSeq: number; // highest stroke/clear seq this client has
-  stateSeq: number; // the seq of its state (submitted messages up to it are already reflected)
   guessSeq: number; // highest ai_guess seq sent (a repeated or stale answer is not forwarded)
-  team: Team | null; // from store.join on (team mode: stroke, clear, ai_guess, submitted, turn go to one team)
-  stateTurn: string; // the team's relay when its state was read (JSON, before T7), to compare after the join
-  turnsSent: number; // live turn messages sent (resendTurn must not send an older one after a newer)
-  turnDirty: boolean; // a turn message arrived while joining (not buffered: re-read after the flush)
-  round: number; // the round and phase this client is in (from its state, then round_start/end)
-  phase: 'drawing' | 'between';
+  // the player's team as Redis last told this pod (join reply, then every players message);
+  // only for filtering what it gets: writes read the team in Redis. null: watching.
+  team: Team | null;
+  round: number; // the round and phase this client is in (from its state, then round_start/end, match_end)
+  phase: Phase;
   limit: ReturnType<typeof createLimiter>;
   queue: Promise<void>; // messages of one connection are handled in order
   queued: number;
   lastHeard: number; // ms of the last frame received (any type, pong included)
   joinTimer: NodeJS.Timeout | undefined;
 };
-type ServerMsg = { type: string; seq?: number; round?: number; cid?: string; team?: Team; guesses?: { label: string; confidence: number }[] };
-// Team-only messages (design §10 Hidden): only the players of msg.team get them.
-const TEAM_ONLY = new Set(['stroke', 'clear', 'ai_guess', 'submitted', 'turn']);
+type ServerMsg = { type: string; seq?: number; round?: number; cid?: string; team?: Team; guesses?: { label: string; confidence: number }[]; players?: { playerId: string; team: Team | null }[] };
+// Team-only messages (design §10 Hidden): only the players of msg.team get them (watchers none).
+const TEAM_ONLY = new Set(['stroke', 'clear', 'ai_guess']);
 // subscribed: confirmed on the subscriber connection of generation `epoch` (a reconnect of the
 // subscriber starts a new generation, and joiners then wait for a fresh confirmation).
 type RoomEntry = { conns: Set<Conn>; subscribed: Promise<void>; epoch: number };
@@ -185,7 +184,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
   }
 
   async function publishPlayers(room: string) {
-    await store.publish(room, { type: 'players', players: await store.players(room, now()) });
+    await store.publishPlayers(room, now());
   }
 
   // ---- Pub/Sub fan-out ------------------------------------------------------------------
@@ -195,9 +194,9 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     if ((msg.type === 'stroke' || msg.type === 'clear') && typeof msg.seq === 'number') return msg.seq > conn.sentSeq;
     if (msg.type === 'round_start') return (msg.round ?? 0) > conn.round;
     if (msg.type === 'round_end') return (msg.round ?? 0) > conn.round || (msg.round === conn.round && conn.phase === 'drawing');
-    if (msg.type === 'turn') return msg.round === conn.round && conn.phase === 'drawing';
-    if (msg.type === 'submitted') return msg.round === conn.round && conn.phase === 'drawing' && (msg.seq ?? 0) > conn.stateSeq;
-    // one answer per submission: a repeated or older answer would clear the client's newer pending one
+    // a client whose state already showed the lobby has seen the match end
+    if (msg.type === 'match_end') return conn.phase !== 'waiting';
+    // one answer per snapshot, newer canvases only (a repeated answer is not shown twice)
     if (msg.type === 'ai_guess') return msg.round === conn.round && conn.phase === 'drawing' && (msg.seq ?? 0) > conn.guessSeq;
     return true;
   }
@@ -212,19 +211,23 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       conn.round = msg.round ?? conn.round;
       conn.phase = 'between';
     }
+    if (msg.type === 'match_end') conn.phase = 'waiting'; // back in the lobby (stage 1: the next round still starts by itself)
+  }
+  // Every players message carries each listed player's team as Redis has it: the pod's filter follows.
+  function followTeams(entry: RoomEntry, msg: ServerMsg) {
+    if (msg.type !== 'players' || !msg.players) return;
+    const teams = new Map(msg.players.map((p) => [p.playerId, p.team]));
+    for (const c of entry.conns) {
+      const id = c.seat?.playerId;
+      if (id !== undefined && teams.has(id)) c.team = teams.get(id) ?? null;
+    }
   }
   // Returns true only when the message was handed to this client's socket now.
   function deliver(conn: Conn, msg: ServerMsg, text: string): boolean {
     if (conn.joining) {
       if (conn.ws.readyState !== WebSocket.OPEN) return false;
       // the other team's messages are never for this client: not buffered (they would only fill the backlog)
-      if (conn.team && TEAM_ONLY.has(msg.type) && msg.team !== conn.team) return false;
-      // a turn has no order key (its index can go back when a drawer leaves): not buffered; the
-      // team's turn is read again after the backlog (join)
-      if (msg.type === 'turn') {
-        conn.turnDirty = true;
-        return false;
-      }
+      if (conn.seat && TEAM_ONLY.has(msg.type) && msg.team !== conn.team) return false;
       const bytes = Buffer.byteLength(text);
       if (conn.backlogBytes + bytes > MAX_BACKLOG_BYTES) {
         conn.backlog = [];
@@ -238,7 +241,6 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     }
     if (!conn.joined || !wanted(conn, msg)) return false;
     note(conn, msg);
-    if (msg.type === 'turn') conn.turnsSent++;
     return send(conn, text);
   }
 
@@ -266,6 +268,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     if (msg.type === 'ai_guess') onGuess(room, msg).catch((e: Error) => log('error', 'judging ai_guess failed', { room, error: e.message }));
     const entry = rooms.get(room);
     if (!entry) return;
+    followTeams(entry, msg); // before delivering: a team change applies to what follows it
     const text = JSON.stringify(msg);
     let sent = 0;
     for (const c of entry.conns) if (deliver(c, msg, text)) sent++;
@@ -309,12 +312,8 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       backlog: [],
       backlogBytes: 0,
       sentSeq: 0,
-      stateSeq: 0,
       guessSeq: 0,
       team: null,
-      stateTurn: 'null',
-      turnDirty: false,
-      turnsSent: 0,
       round: 0,
       phase: 'drawing',
       limit: createLimiter(),
@@ -356,7 +355,9 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       else {
         if (!conn.joined && !conn.joinQueued) return sendError(conn, 'not_joined', 'send join first');
         if (msg.type === 'pong') return;
-        if (msg.type === 'chat' ? limited('chat', 'at most 2 chat messages per second') : limited('draw', 'at most 30 strokes per second')) return;
+        // ready / start / team share the chat bucket (C's rules on PR #2)
+        const chatLike = msg.type === 'chat' || msg.type === 'ready' || msg.type === 'start' || msg.type === 'team';
+        if (chatLike ? limited('chat', 'at most 2 chat or lobby messages per second') : limited('draw', 'at most 30 strokes per second')) return;
       }
       if (conn.queued >= MAX_QUEUED) {
         ws.close(1013, 'server busy'); // overloaded (e.g. Redis slow), not the client's fault
@@ -403,30 +404,32 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       seatLost(conn, await store.chat(j.room, j.playerId, conn.token, { type: 'chat', by: j.playerId, name: j.name, text: msg.text, ts: now() }));
       return;
     }
-    // stroke / clear / pass / submit: `by` is the connection's player; the cid is stored as sent
-    // (D5) and must be this player's, so nobody can take another player's cid and get theirs dropped
+    if (msg.type === 'ready' || msg.type === 'start' || msg.type === 'team') return sendError(conn, 'match_in_progress', 'the lobby is not implemented yet'); // stage 2
+    // stroke / clear: `by` is the connection's player; the cid is stored as sent (D5) and must be
+    // this player's, so nobody can take another player's cid and get theirs dropped
     if (!msg.cid.startsWith(`${j.playerId}:`)) return sendError(conn, 'bad_message', 'cid must start with your playerId');
-    if (msg.type === 'pass' || msg.type === 'submit') return sendError(conn, 'not_your_turn', 'relay turns are not implemented yet'); // stages 3-4
     if (msg.type === 'stroke') strokeStart.set(`${j.room}\n${msg.cid}`, performance.now() - (now() - arrived));
-    // always the sender's own team's canvas (design §10 Canvas choice)
+    // the canvas is the sender's team's, as Redis has it (the script adds seq and team)
     const rest =
       msg.type === 'stroke'
-        ? JSON.stringify({ cid: msg.cid, team: j.team, by: j.playerId, points: msg.points, color: msg.color, width: msg.width }).slice(1)
-        : JSON.stringify({ cid: msg.cid, team: j.team, by: j.playerId }).slice(1);
+        ? JSON.stringify({ cid: msg.cid, by: j.playerId, points: msg.points, color: msg.color, width: msg.width }).slice(1)
+        : JSON.stringify({ cid: msg.cid, by: j.playerId }).slice(1);
     const seq =
       msg.type === 'stroke'
-        ? await store.addStroke(j.room, j.team, j.playerId, conn.token, msg.cid, rest, now())
-        : await store.clear(j.room, j.team, j.playerId, conn.token, msg.cid, rest, now());
+        ? await store.addStroke(j.room, j.playerId, conn.token, msg.cid, rest, msg.points.length, now())
+        : await store.clear(j.room, j.playerId, conn.token, msg.cid, rest, now());
     if (seq <= 0 && msg.type === 'stroke') strokeStart.delete(`${j.room}\n${msg.cid}`);
     if (seq === -1) return sendError(conn, 'too_large', `at most ${cfg.strokeCap} strokes per canvas`);
+    if (seq === -6) return sendError(conn, 'too_large', `at most ${cfg.pointsCap} points per canvas`);
+    if (seq === -5) return sendError(conn, 'not_drawing', 'no round is running for your team');
     if (seq === -2) return dropForReplay(conn, 'room state expired');
     seatLost(conn, seq);
     // seq 0: a cid already seen this round, dropped (design §2)
   }
-  // -3: the seat is gone (join again); -4: a newer connection of the player has it (1000)
+  // -3: the seat is gone (join again); -4: a newer connection of the player has it (4001)
   function seatLost(conn: Conn, code: number) {
     if (code === -3) dropForReplay(conn, 'seat lost; join again');
-    else if (code === -4) conn.ws.close(1000, 'replaced by a newer connection');
+    else if (code === -4) conn.ws.close(REPLACED, 'replaced by a newer connection');
   }
 
   function roomEntry(room: string): RoomEntry {
@@ -463,7 +466,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     // (the seat moves to this connection in store.join). If this join then fails, the player
     // simply reconnects; nothing is handed back.
     const previous = byPlayer.get(key);
-    if (previous && previous !== conn) previous.ws.close(1000, 'replaced by a newer connection');
+    if (previous && previous !== conn) previous.ws.close(REPLACED, 'replaced by a newer connection');
     byPlayer.set(key, conn);
     const entry = roomEntry(room);
     entry.conns.add(conn); // live messages are buffered from now on, so none falls between state and live
@@ -476,7 +479,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       conn.backlogBytes = 0;
       if (byPlayer.get(key) === conn) byPlayer.delete(key);
       // frees the seat only if this connection holds it (the token decides), then tells the room
-      if (joinSent && (await store.leave(room, playerId, conn.token, now()).catch(() => false))) await publishPlayers(room).catch(() => {});
+      if (joinSent && (await store.leave(room, playerId, conn.token).catch(() => false))) await publishPlayers(room).catch(() => {});
       conn.seat = null;
       // not awaited: it waits for the room's subscription, which may be what failed
       void forgetRoomIfEmpty(room).catch(() => {});
@@ -504,7 +507,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       }
       const team = result.team;
       conn.team = team;
-      conn.seat = { room, playerId, name, team };
+      conn.seat = { room, playerId, name };
       await replaySlot();
       slot = true;
       if (conn.ws.readyState !== WebSocket.OPEN) throw new Error('socket closed while waiting to join');
@@ -512,7 +515,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       if (!snap.state) throw new Error('room state missing right after join');
       const cut = setTimeout(() => conn.ws.terminate(), REPLAY_TOTAL_MS); // frees the slot in time
       try {
-        await sendState(conn, room, playerId, team, snap.state, snap.seq, snap.strokes, players, msg.lastSeq);
+        await sendState(conn, room, playerId, team, snap.state, snap.seq, snap.strokes, players);
         // as the mock: the AI is down -> tell the joiner right after its state
         if (aiOpen === true) sendMsg(conn, { type: 'ai_status', available: false });
       } finally {
@@ -526,11 +529,11 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
         await undo();
         return;
       }
-      conn.joined = { room, playerId, name, team };
+      conn.joined = { room, playerId, name };
       conn.lastHeard = now(); // it was busy reading the replay, not silent
       conn.sentSeq = snap.seq;
-      conn.stateSeq = snap.seq;
-      conn.guessSeq = snap.state.pending[team] ? snap.state.pending[team].seq - 1 : snap.seq;
+      // answers about the canvas it has (snapshots after the round start / last clear) are shown
+      conn.guessSeq = team ? snap.state.base[team] : snap.seq;
       conn.round = snap.state.round;
       conn.phase = snap.state.phase;
       if (msg.lastSeq !== undefined) metrics.reconnects.inc();
@@ -541,7 +544,6 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       conn.backlog = [];
       conn.backlogBytes = 0;
       for (const text of late) deliver(conn, JSON.parse(text) as ServerMsg, text);
-      if (conn.turnDirty) await resendTurn(conn, room, team);
       await publishPlayers(room);
       log('info', 'player joined', { room, playerId, lastSeq: msg.lastSeq ?? null });
     } catch (e) {
@@ -560,39 +562,28 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     }
   }
 
-  // The `state` reply: strokes after lastSeq when lastSeq lies within the current canvas
-  // (baseSeq..seq), otherwise all of them (fresh join, lastSeq from before the round start or
-  // last clear, or from an older incarnation of the room; open question 2 of the P0.5-1 PR).
-  // One frame is at most 16 KB (I1): what does not fit follows as stroke messages, sent with
-  // back-pressure, and state.seq is then the last stroke in the state, so a client that drops
-  // mid-replay reconnects from what it really has (open question 1).
-  // Team mode: only the player's own team's canvas (strokes, base) and turn / pending submission.
-  async function sendState(conn: Conn, room: string, playerId: string, team: Team, st: RoomState, seq: number, strokes: string[], players: object[], lastSeq?: number) {
-    const base = st.base[team];
-    const from = lastSeq !== undefined && lastSeq >= base && lastSeq <= seq ? lastSeq : -1;
-    const items = strokes.filter((s) => seqOf(s) > from);
-    const n = now();
-    const drawing = st.phase === 'drawing';
-    const relay = drawing ? st.turn[team] : null;
-    // T7: a player who is not in this round's order gets no turn (they play from the next round)
-    const turn = relay && relay.order.includes(playerId) ? turnInfo(st.round, team, relay, n) : null;
-    // the team's relay as read (before T7), for resendTurn's comparison
-    conn.stateTurn = JSON.stringify(relay ? { ...turnInfo(st.round, team, relay, n), leftMs: 0 } : null);
+  // The `state` reply: always the whole canvas of the player's own team (PR #1 Q2: lastSeq does
+  // not shorten it), nothing for a watcher or in the lobby. One frame is at most 16 KB (I1): what
+  // does not fit follows as stroke messages, sent with back-pressure, and state.seq is then the
+  // last stroke in the state (open question 1).
+  async function sendState(conn: Conn, room: string, playerId: string, team: Team | null, st: RoomState, seq: number, strokes: string[], list: PlayerList) {
+    const items = team && st.phase !== 'waiting' ? strokes : [];
+    const base = team ? st.base[team] : 0;
     const fields = {
       type: 'state',
       room,
       you: { playerId, team },
+      hostId: list.hostId,
       round: st.round,
       matchRound: st.matchRound,
       matchRounds: MATCH_ROUNDS,
-      word: st.word,
+      ...(st.phase === 'waiting' ? {} : { word: st.word }), // the lobby has no word
       phase: st.phase,
-      timeLeftMs: timeLeftMs(st, n),
-      paused: st.paused && drawing, // a frozen drawing round (P2-5a; the break is never frozen)
-      players,
+      timeLeftMs: timeLeftMs(st, now()),
+      aiDelayMs: cfg.aiDelayMs,
+      paused: st.paused,
+      players: list.players,
       teamScores: st.teamScores,
-      pendingSubmit: drawing ? (st.pending[team]?.seq ?? null) : null,
-      turn,
     };
     const head = `${JSON.stringify(fields).slice(0, -1)},"strokes":[`;
     let budget = MAX_FRAME_BYTES - Buffer.byteLength(head) - Buffer.byteLength(`],"seq":${seq}}`);
@@ -605,7 +596,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       inState.push(items[i]!);
     }
     const split = i < items.length;
-    const stateSeq = !split ? seq : inState.length ? seqOf(inState[inState.length - 1]!) : Math.max(0, from === -1 ? base : from);
+    const stateSeq = !split ? seq : inState.length ? seqOf(inState[inState.length - 1]!) : base;
     await sendAndWait(conn, `${head}${inState.join(',')}],"seq":${stateSeq}}`);
     for (let n = 0; i < items.length; i++, n++) {
       const text = `{"type":"stroke",${items[i]!.slice(1)}`;
@@ -615,18 +606,6 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     }
   }
 
-  // A turn changed while the player was joining (turn messages are not buffered): send the team's
-  // current turn if it differs from the one in the state.
-  async function resendTurn(conn: Conn, room: string, team: Team) {
-    conn.turnDirty = false;
-    const sent = conn.turnsSent;
-    const st = await store.state(room);
-    if (conn.turnsSent !== sent) return; // a live turn went out meanwhile: it is newer than what was read
-    const relay = st && st.phase === 'drawing' && st.round === conn.round ? st.turn[team] : null;
-    if (!relay) return;
-    const info = turnInfo(st!.round, team, relay, now());
-    if (JSON.stringify({ ...info, leftMs: 0 }) !== conn.stateTurn) send(conn, JSON.stringify({ type: 'turn', ...info }));
-  }
   // Two different words for a new round (the store takes the one that is not the current word).
   function twoWords(previous: string | null): [string, string] {
     const w1 = pickWord(words, previous);
@@ -658,7 +637,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     if (byPlayer.get(key) === conn) byPlayer.delete(key);
     try {
       // frees the seat only if this connection still holds it (not after a reconnect elsewhere)
-      if (!shuttingDown && (await store.leave(j.room, j.playerId, conn.token, now()))) await publishPlayers(j.room);
+      if (!shuttingDown && (await store.leave(j.room, j.playerId, conn.token))) await publishPlayers(j.room);
     } finally {
       await forgetRoomIfEmpty(j.room);
     }
@@ -697,15 +676,14 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       if (done) log('info', aiOpen ? 'timer paused: AI unavailable' : 'timer resumed: AI available', { room, round: t.round });
       return;
     }
-    const action = due({ round: t.round, phase: t.phase === 'between' ? 'between' : 'drawing', deadlineMs: t.deadlineMs, paused: t.paused }, n);
+    const action = due(t, n);
     // The AI may have died before the deadline (no heartbeat seen since): the timeout waits for
     // the circuit; if it opens, the pause gives back the time since the AI was last seen.
     if (action === 'end' && holding(t.deadlineMs)) return;
     if (action === 'end') {
-      const r = await store.endRound(room, t.round, 'timeout', n, cfg.breakMs);
+      const r = await store.endRound(room, t.round, n, cfg.breakMs);
       if (r) {
-        scores?.record(room, r.startedAt, r.msg);
-        await publishPlayers(room);
+        scores?.record(room, r.startedAt, r.msg); // the script published round_end and players
         log('info', 'round ended', { room, round: t.round, reason: 'timeout' });
       }
     } else if (action === 'start') {
@@ -713,11 +691,11 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       const r = await store.startRound(room, t.round, twoWords(t.word), n, cfg.roundMs, aiOpen === true);
       if (r) log('info', 'round started', { room, round: r });
     }
-    // team mode: no periodic snapshots (one per submission, stage 4)
+    // snapshots every second per team: stage 3
   }
 
-  // Team mode: judging submissions (JUDGE on any pod, earliest correct submission wins) is
-  // stage 4; until then a guess is only forwarded to its team.
+  // Judging the AI's answers (earliest correct canvas wins) is stage 3; until then a guess is
+  // only forwarded to its team.
   async function onGuess(_room: string, _msg: ServerMsg) {}
   // Every 2 s: pings first (never delayed by Redis: I1 clients count 5 s of silence as dead),
   // then the seats of all rooms renewed in parallel.
@@ -726,12 +704,12 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     const ping = JSON.stringify({ type: 'ping', t: n });
     const work: Promise<void>[] = [];
     for (const [room, entry] of rooms) {
-      const heard: { playerId: string; token: string; lastHeard: number; name: string; team: Team }[] = [];
+      const heard: { playerId: string; token: string; lastHeard: number }[] = [];
       for (const c of entry.conns) {
         if (!c.seat || c.ws.readyState !== WebSocket.OPEN) continue; // a closed one is not renewed
         if (c.joining) {
           // busy receiving its state: it holds its seat, it is not silent
-          heard.push({ ...c.seat, token: c.token, lastHeard: n });
+          heard.push({ playerId: c.seat.playerId, token: c.token, lastHeard: n });
           continue;
         }
         if (n - c.lastHeard > SILENT_CLOSE_MS) {
@@ -739,16 +717,16 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
           continue;
         }
         send(c, ping);
-        if (n - c.lastHeard <= CONNECTED_TTL_MS) heard.push({ ...c.seat, token: c.token, lastHeard: c.lastHeard });
+        if (n - c.lastHeard <= CONNECTED_TTL_MS) heard.push({ playerId: c.seat.playerId, token: c.token, lastHeard: c.lastHeard });
       }
       work.push(
         store.renew(room, heard, n).then(async ({ replaced, lost, relisted }) => {
           recovered('presence');
           for (const c of entry.conns) {
-            if (replaced.has(c.token)) c.ws.close(1000, 'replaced by a newer connection');
+            if (replaced.has(c.token)) c.ws.close(REPLACED, 'replaced by a newer connection');
             else if (lost.has(c.token)) dropForReplay(c, 'seat lost; join again');
           }
-          if (relisted) await publishPlayers(room); // a player forgotten at a round end is back
+          if (relisted) await publishPlayers(room); // a player whose seat had expired is back
         }),
       );
     }

@@ -1,7 +1,7 @@
 // Configuration from the environment only (contracts/services.md). No hard-coded hosts or
 // ports: local runs get REDIS_URL / PG* from `make dev-env` (Redis 16379, PostgreSQL 15432).
 import os from 'node:os';
-import { MAX_STROKES } from './room.ts';
+import { MAX_POINTS, MAX_STROKES } from './room.ts';
 
 export type Config = {
   port: number;
@@ -16,9 +16,11 @@ export type Config = {
   version: string;
   logLevel: string;
   keyPrefix: string; // tests only: prepended to every key and channel (R3)
-  roundMs: number; // design §9 / §10 (team mode): 20 s; overridable for tests only
+  roundMs: number; // team mode (C's rules on PR #2): 35 s, the first aiDelayMs included; overridable for tests only
+  aiDelayMs: number; // the AI guesses from 5 s into a round on; overridable for tests only
   breakMs: number; // design §9: 5 s; overridable for tests only
-  strokeCap: number; // D10: 2000 strokes per round; overridable for tests only
+  strokeCap: number; // D10: 2000 strokes per canvas; overridable for tests only
+  pointsCap: number; // points per canvas (bounds the worker's raster time, PR #1 Q12); provisional
 };
 
 function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number, max: number): number {
@@ -45,8 +47,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     version: env.VERSION || 'dev',
     logLevel: env.LOG_LEVEL || 'info',
     keyPrefix: env.KEY_PREFIX ?? '',
-    roundMs: int(env, 'ROUND_MS', 20_000, 1000, 600_000),
+    roundMs: int(env, 'ROUND_MS', 35_000, 1000, 600_000),
+    aiDelayMs: int(env, 'AI_DELAY_MS', 5000, 0, 600_000),
     breakMs: int(env, 'BREAK_MS', 5000, 100, 60_000),
     strokeCap: int(env, 'STROKE_CAP', MAX_STROKES, 1, MAX_STROKES),
+    pointsCap: int(env, 'POINTS_CAP', MAX_POINTS, 1, 1_000_000),
   };
 }
