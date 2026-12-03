@@ -61,7 +61,7 @@ try {
 const isStr = (v) => typeof v === 'string';
 const ROOM = /^room:[a-z0-9-]{1,32}$/;
 const ROOM_KEY = (suffix) => new RegExp(`^room:[a-z0-9-]{1,32}:${suffix}$`);
-const PENDING = /^ai:pending:[a-z0-9-]{1,32}$/;
+const PENDING = /^ai:pending:[a-z0-9-]{1,32}:(a|b)$/;
 
 // Which definitions a fixture line is checked against (all must pass), and the value.
 // Returns { error } when the line itself is malformed.
@@ -99,7 +99,7 @@ function route(line) {
       const m = need('value');
       if (m) return m;
       if (!isStr(line.key)) return { error: 'key must be a string' };
-      if (ROOM_KEY('strokes').test(line.key)) return { refs: [`${AI}strokeListItem`], value: line.value };
+      if (ROOM_KEY('strokes:(a|b)').test(line.key)) return { refs: [`${AI}strokeListItem`], value: line.value };
       if (ROOM_KEY('state').test(line.key) && line.field === 'round') return { refs: [`${AI}stateRound`], value: line.value };
       if (line.key === 'ai:last_ok') return { refs: [`${AI}lastOkValue`], value: line.value };
       if (PENDING.test(line.key)) return { refs: [`${AI}pendingValue`], value: line.value };

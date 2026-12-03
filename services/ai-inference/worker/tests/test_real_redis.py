@@ -1,0 +1,79 @@
+"""P1-3 acceptance on a real Redis (make dev-deps): skipped when none is reachable.
+
+R3: uses database TEST_REDIS_DB (default 13) of REDIS_URL (default 127.0.0.1:16379), refuses
+to run if that database is not empty, and deletes only the keys it created.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+
+import pytest
+from redis.asyncio import Redis
+
+from drawguess_worker.config import Config
+from drawguess_worker.worker import Worker
+
+ROOM = "p13-acceptance"
+
+
+def _url() -> str:
+    base = os.environ.get("REDIS_URL", "redis://127.0.0.1:16379").rstrip("/")
+    base = base.rsplit("/", 1)[0] if base.count("/") > 2 else base
+    return f"{base}/{os.environ.get('TEST_REDIS_DB', '13')}"
+
+
+def test_cat_in_top3_within_one_second(real_classifier, metrics, logger, cat, contract):
+    async def go():
+        r = Redis.from_url(_url(), decode_responses=True, socket_connect_timeout=1)
+        try:
+            await r.ping()
+        except Exception:  # noqa: BLE001
+            await r.aclose()
+            pytest.skip(f"no Redis at {_url()} (make dev-deps)")
+        if await r.dbsize() != 0:
+            await r.aclose()
+            pytest.fail(f"refusing to run: {_url()} is not empty (R3)")
+        cfg = Config(redis_url=_url(), pod="p13-test")
+        w = Worker(cfg, r, real_classifier, metrics, logger)
+        stop = asyncio.Event()
+        task = asyncio.create_task(w.run(stop))
+        sub = r.pubsub()
+        try:
+            await sub.subscribe(f"room:{ROOM}")
+            await sub.get_message(timeout=1)
+            await asyncio.sleep(0.2)  # the worker creates the group
+            await r.hset(f"room:{ROOM}:state", "round", "1")
+            await r.rpush(f"room:{ROOM}:strokes:a",
+                          *[json.dumps({**s, "team": "a"}) for s in cat["strokes"]])
+            t0 = time.perf_counter()
+            await r.set(f"ai:pending:{ROOM}:a", "1", nx=True, ex=5)
+            await r.xadd("ai:snapshots", {"room": ROOM, "team": "a", "round": "1",
+                                          "seq": str(len(cat["strokes"]) + 1),
+                                          "enqueuedAt": str(int(time.time() * 1000))})
+            msg = None
+            while msg is None and time.perf_counter() - t0 < 1.0:
+                msg = await sub.get_message(ignore_subscribe_messages=True, timeout=0.05)
+            took = time.perf_counter() - t0
+            assert msg is not None, "no ai_guess within 1 s"
+            envelope = json.loads(msg["data"])
+            contract("ai-stream.schema.json#/$defs/aiGuessEnvelope", envelope)
+            labels = [g["label"] for g in envelope["msg"]["guesses"]]
+            print(f"\nai_guess after {took * 1000:.1f} ms: {envelope['msg']['guesses']}")
+            assert "cat" in labels
+            assert took < 1.0
+            assert envelope["msg"]["team"] == "a"
+            assert await r.exists(f"ai:pending:{ROOM}:a") == 0
+            assert (await r.xpending("ai:snapshots", "ai-workers"))["pending"] == 0
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 5)
+            await sub.aclose()
+            await r.delete(f"room:{ROOM}:state", f"room:{ROOM}:strokes:a",
+                           f"ai:pending:{ROOM}:a", "ai:snapshots", "ai:last_ok")
+            await r.aclose()
+
+    asyncio.run(go())

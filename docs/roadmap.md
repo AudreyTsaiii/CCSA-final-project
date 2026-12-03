@@ -81,10 +81,13 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
   - Acceptance: `make lint` validates every fixture against its schema and fails on an invalid one.
   - Done: `contracts/` is a Node project (`scripts/projects.sh` discovers it), so `make lint` runs `validate.mjs` (valid fixtures pass, every `fixtures/invalid/` line is rejected for the error it names, `fixtures/lenient/` pins the lenient-receiver rule, coverage of every message type, `metrics.json`) and `make test` proves it fails on broken fixtures and schemas. Open questions for B and C are in the PR.
 
-- [ ] **P0.5-2 Mock WebSocket server** (`tools/mock-ws/`) · Owner: B · Needs: P0.5-1
+- [x] **P0.5-2 Mock WebSocket server** (`tools/mock-ws/`) · Owner: B · Needs: P0.5-1
   - Small Node server that speaks the contract protocol: rooms, stroke broadcast with `seq`, `lastSeq` replay, a round timer, a fake `ai_guess` every few seconds, and an admin endpoint that sends `reconnect` to all clients (simulates a pod shutdown).
   - Used by: the frontend (P1-4) and k6 (P3-3) until the real game-server is ready.
   - Acceptance: two `wscat` clients in one room see each other's strokes; every message it sends validates against `ws-protocol.schema.json` in its unit tests.
+  - Done (B, 2026-12-02; details in `tools/mock-ws/README.md`): Node 24 + `ws` + `ajv`, in memory. `npm start` serves `ws://127.0.0.1:8090/ws`. Rooms of 8, `seq` echo to the sender, `cid` dedupe, `lastSeq` replay (split into `state` + `stroke` messages above 16 KB), 60 s rounds / 5 s breaks, a fake `ai_guess` every 3 s once something is drawn (right with `P_CORRECT`, scores 10 + seconds left), `ping` every 2 s, the D14 limits and D10 cap, lenient receiver. Admin: `POST /admin/reconnect` (`reconnect` + close `1012`), `POST /admin/ai?available=false|true` (`ai_status`, timer pause, for the frontend banner), `POST /admin/guess?room=…`, `GET /admin/state`.
+  - Verified: 14 tests (every message sent and received is checked against `ws-protocol.schema.json`, and the server records any violation); two clients against `node src/main.js` saw each other's stroke with `seq` 1 (with the project's `ws` client: fetching `wscat` with `npx` was not allowed in the agent session, so the `wscat` check is left to a human; the commands are in the README). `make test` passes with Node 24.
+  - Human note: this branch starts from lane A's P0.5-1 commit (`contracts/`), so merge A's contracts first.
 
 - [x] **P0.5-3 Fake AI worker** (`tools/fake-ai/`) · Owner: A · Needs: P0.5-1
   - Reads `ai:snapshots` in group `ai-workers`, publishes a random `ai_guess` (the secret word with probability `P_CORRECT`), `XACK`s, clears `ai:pending:{room}`, refreshes `ai:last_ok`. Modes via env: `ok`, `slow` (delay), `down` (stops refreshing `ai:last_ok`).
@@ -97,10 +100,12 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
     - Run `make dev-deps` again after WSL restarts: the dev containers do not come back on their own.
     - `make test` failed once on the development laptop (WSL) right after the Redis stop/start check and was not reproduced in 18 later runs; the failing project was not captured. If it happens again, keep the full output.
 
-- [ ] **P0.5-4 Dummy ONNX model** · Owner: B · Needs: P0.5-1
+- [x] **P0.5-4 Dummy ONNX model** · Owner: B · Needs: P0.5-1
   - Script that writes a random-weight `model.onnx` satisfying `contracts/model.md`.
   - Used by: the AI worker (P1-3) until training (P1-1) produces the real model. The real model must pass the same contract test.
   - Acceptance: ONNX Runtime loads it and returns 50 scores for a 28×28 input.
+  - Done (B, 2026-12-01): `services/ai-inference/training/` (uv project): `dummy_model.py` writes a Flatten → Gemm model (157 KB, opset 17, IR 9) with the `categories` metadata; `model_contract.py` is the I3 contract test (`check_model`), which the trained model (P1-1) must also pass (`MODEL_PATH=… uv run pytest`). Verified: ONNX Runtime 1.32 loads it and returns `[1, 50]`; 4 tests pass, 2 of them negative cases (wrong input name, category mismatch).
+    - `contracts/model.md` itself comes from P0.5-1 (lane A). `check_model` is stricter than its contract test: it also requires ONNX opset 17 / IR ≤ 9 (loads on ONNX Runtime ≥ 1.15) and the metadata property `categories` equal to `categories.txt`, so the worker (P1-3) can refuse a model trained on another word list. Proposed for `model.md` in review.
 
 - [x] **P0.5-5 Local dev dependencies** (`make dev-deps`) · Owner: C · Needs: —
   - Redis 8 on `127.0.0.1:16379` and PostgreSQL 18 on `127.0.0.1:15432` (R3), the same images as the chart; `make dev-env` prints the matching `REDIS_URL` / `PG*` exports; `make dev-deps-down` removes them with their data.
@@ -122,6 +127,12 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
 - [ ] **P1-1 AI model training** (`services/ai-inference/training/`) · Owner: B · Needs: P0.5-1
   - Download QuickDraw simplified data for the categories in `categories.txt` (~50), train a small CNN on 28×28 rasters, export `model.onnx`.
   - Acceptance: top-1 validation accuracy ≥ 80 %; ONNX file < 5 MB; passes the `contracts/model.md` test; a script prints predictions for 5 sample drawings. The model file is published as a release asset or stored via Git LFS — not as a plain git blob.
+  - Progress (B, 2026-12-02; not ticked until the release asset exists):
+    - `services/ai-inference/raster/` (`drawguess_raster.rasterize`): the shared strokes → 28×28 function (bounding box fitted into 24×24 keeping the aspect ratio, stroke width scaled and clamped to 1.5–3 px, anti-aliased). The worker (P1-3) must use it too.
+    - `training/download.py`: first 12 000 `recognized` drawings per category from QuickDraw *simplified*, rasterized with that function (449 MB, < 1 min). `train.py`: PyTorch ResNet-style CNN after Escgot/Sketch-Classifier (722 k parameters), split 80/10/10 per category, export with opset 17. PyTorch is in the optional `train` dependency group, so CI never installs it.
+    - Result (RTX 3080, 30 epochs × 23 s): **test top-1 95.5 %, top-3 99.2 %** (ONNX Runtime on the exported model), **2.89 MB**, 0.83 ms per drawing on one CPU thread; passes `check_model`. Hardest classes: moon 0.83, pizza 0.86, dog 0.88, bird 0.88, cat 0.91. `predict.py` prints 5 test drawings with their top 3 (all correct).
+    - Still to do: publish `model.onnx` as a GitHub release asset (needs the PR merged / repo access).
+    - Human note: accuracy is on QuickDraw test drawings. Drawings made in the game (several players, a mouse) may score lower; check at IC1.
 
 - [x] **P1-2 Game server core** · Owner: A · Needs: P0.5-1, P0.5-3
   - WebSocket server implementing the protocol in `architecture.md` §3; rooms, strokes with `seq`, round timer, scoring; Redis keys per §4.
@@ -140,13 +151,18 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - R3: same port and test-isolation rules as P1-2.
   - Demo pitfall (D12): create the ONNX Runtime session with `intra_op_num_threads=1` (configurable), so each replica uses one core and throughput grows with replicas.
   - Acceptance: with a fake stroke list for "cat" in Redis and an enqueued snapshot, an `ai_guess` containing `cat` in the top 3 is published within 1 s (with the real model; with the dummy model: a valid `ai_guess` within 1 s).
+  - Status (B, 2026-12-03; not ticked yet): implemented in `services/ai-inference/worker/` (README there), for **team mode** (proto 2 proposal, `docs/phase-0.5-design.md` §10: entries carry `team`, keys `room:{id}:strokes:{team}` and `ai:pending:{id}:{team}`, only strokes with a `seq` below the submission's are rasterized). Python 3.12, `redis.asyncio`, ONNX Runtime with `intra_op_num_threads=1` (`ORT_INTRA_OP_THREADS`), inference in one worker thread, probes and metrics on `PORT`, JSON logs, SIGTERM finishes the entry in hand. A stale entry is also `DEL ai:pending:{id}` (not only `XACK`), so the next round is not blocked for 5 s. 16 tests pass: against `fakeredis` with the trained model, a real QuickDraw cat never used in training is the top guess (99.8 %) and the envelope (valid against `aiGuessEnvelope`) arrives well within 1 s; rasterize + model takes 1.1 ms. Run as a process with the trained model: model loads, `/healthz` 200, `/readyz` 503 without Redis, retries, SIGTERM exits 0.
+  - Human note: the acceptance on a **real** Redis (`tests/test_real_redis.py`) was skipped: the agent session has no Docker access for `make dev-deps`. Run `make dev-deps && cd services/ai-inference/worker && uv run pytest -rs tests/test_real_redis.py -s`; if it passes, tick this task. `contracts/services.md` gained two optional ai-inference variables (`CATEGORIES_PATH`, `ORT_INTRA_OP_THREADS`).
 
-- [ ] **P1-4 Frontend** · Owner: B · Needs: P0.5-1, P0.5-2
+- [x] **P1-4 Frontend** · Owner: B · Needs: P0.5-1, P0.5-2
   - Canvas drawing (mouse + touch), join by URL `?room=`, live strokes, AI guesses panel, timer, scores, banner for `ai_status`. Develop against the mock WebSocket server; switch to the real game-server at IC1.
   - Demo pitfall (D5, "0 lost strokes"): `lastSeq` replay only restores strokes the server already has. Strokes the player draws **while disconnected** must be queued in the client and resent after reconnect, each with a client stroke id `cid` so the server can drop duplicates (P2-3).
   - Demo pitfall (D11): reconnect with exponential backoff plus random jitter (e.g. 250 ms base, ×2, cap 5 s, ±50 %), so the clients of a dead pod do not all hit the survivors in the same instant.
   - Demo pitfall (D15): treat ~5 s without any server message (heartbeat) as a dead connection and reconnect; give each connection attempt a ~3 s timeout. On k3d, 2 of 9 open sockets stayed silently open for 77 s after a node stop.
   - Acceptance: two browsers draw together; AI guesses appear; correct guess ends the round; after the mock's `reconnect`, strokes drawn while disconnected appear once.
+  - Done (B, 2026-12-03; details in `services/frontend/README.md`): TypeScript + Vite, no framework, **team mode (proto 2, `docs/phase-0.5-design.md` §10, still a proposal)**. Pointer Events canvas, strokes chunked at 50 ms / 256 points, outbox with `cid` resent after every reconnect (D5), full own-canvas replay on reconnect, backoff 250 ms ×2 cap 5 s ±50 % (D11), 5 s heartbeat and 3 s connect timeout (D15), scoreboard with match dots, relay strip, Pass / Submit, AI result, players by team, chat, `ai_status` banner. `npm run dev` proxies `/ws` to the mock on 8090.
+  - Verified: 24 tests (18 unit, 6 integration against `tools/mock-ws` in-process: teammates share a hidden canvas, relay with pass and submit, wrong and right answers, the right one winning the round, strokes drawn during a forced `reconnect` appear exactly once, heartbeat finds a silently dead socket, clear missed while away, connect timeout with backoff); every client message type validates against the schema. In headless Chrome with four players (two per team): round 1 won by team A after a forced right answer, round 2 relay of two with pass, a wrong answer and the 3 s resubmit wait, team B never received team A's strokes, AI outage banner and paused timer. `npm run build` passes.
+  - Human notes: switch from the mock to the real game-server at IC1. If A and C change the team rules, this client follows the contract.
 
 - [ ] **P1-5 Docker images & Compose** · Owner: C (compose, review) · each service owner writes their Dockerfile · Needs: P0-5
   - Multi-stage, non-root Dockerfiles for all three services; `docker-compose.yml` with Redis + PostgreSQL. Start the compose file with stub images; swap in each real image as it lands.

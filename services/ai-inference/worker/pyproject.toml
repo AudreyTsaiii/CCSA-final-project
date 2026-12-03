@@ -1,0 +1,41 @@
+[project]
+name = "drawguess-worker"
+version = "0.1.0"
+description = "AI worker (P1-3): ai:snapshots consumer group -> rasterize -> ONNX -> ai_guess on room:{id}"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "drawguess-raster",
+    "numpy>=2.1",
+    "onnxruntime>=1.20",
+    "prometheus-client>=0.21",
+    "redis>=5.2",
+]
+
+[project.scripts]
+drawguess-worker = "drawguess_worker.__main__:main"
+
+[dependency-groups]
+dev = [
+    "fakeredis>=2.26",
+    "jsonschema>=4.23",
+    "onnx>=1.17",
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+drawguess-raster = { path = "../raster", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

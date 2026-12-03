@@ -1,0 +1,23 @@
+{
+  "name": "drawguess-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DrawGuess web client (P1-4): canvas, WebSocket client with outbox, backoff and heartbeat, AI guesses, timer, scores.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "lint": "tsc --noEmit",
+    "test": "node test/ensure-mock-deps.mjs && node --test --test-timeout=60000 test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "ajv": "8.20.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.1"
+  }
+}
