@@ -1,7 +1,7 @@
 # Local Redis + PostgreSQL for development and unit tests (P0.5-5, `make dev-deps`).
 # Non-default ports on loopback only (R3: the host may already run its own Redis/PostgreSQL
-# on 6379/5432). Images match the Helm chart (deploy/helm/drawguess/values.yaml); keep them
-# in sync. The password is a fixed local-only value, not a secret: these ports are bound
+# on 6379/5432). Images match the Helm chart (deploy/helm/drawguess/values.yaml) and the CI
+# service containers (.github/workflows/ci.yml); keep all three in sync. The password is a fixed local-only value, not a secret: these ports are bound
 # to 127.0.0.1 and hold throwaway data.
 name: drawguess-dev-deps
 

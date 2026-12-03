@@ -38,7 +38,7 @@ Do not swap these without adding an entry to `docs/decisions.md` and getting a h
 | AI inference | **Python 3.12**, small CNN trained on a QuickDraw subset, exported to **ONNX**, served with **ONNX Runtime (CPU)**. Runs as a queue worker, not an HTTP API |
 | Queue | **Redis Streams** (`ai:snapshots`) with a consumer group — no extra broker |
 | State | Redis (StatefulSet + PVC) for live room state and Pub/Sub; PostgreSQL (StatefulSet + PVC) for players and scores |
-| Autoscaling | HPA for game-server; **KEDA** `ScaledObject` (redis-streams trigger) for ai-inference |
+| Autoscaling | HPA for game-server; **KEDA** `ScaledObject` for ai-inference with two triggers, the higher wins (ADR-008): active rooms (`metrics-api` on `/internal/rooms`) and the `ai:snapshots` consumer-group **lag** (`redis-streams`) |
 | Monitoring | kube-prometheus-stack (Prometheus + Grafana); Loki is a stretch goal |
 | Load testing | **k6** with WebSocket support (`loadtest/`) |
 

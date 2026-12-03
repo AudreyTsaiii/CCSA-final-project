@@ -114,11 +114,11 @@ Histograms use the buckets `0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2
 | Metric | Type | Service |
 |---|---|---|
 | `drawguess_ws_connections` | gauge | game-server |
-| `drawguess_rooms_active` | gauge | game-server |
+| `drawguess_rooms_active` | gauge | game-server; global count (from Redis), so every pod reports the same value: query with `max()`, never `sum()` |
 | `drawguess_stroke_fanout_seconds` | histogram | game-server (receive → forwarded) |
 | `drawguess_reconnects_total` | counter | game-server |
 | `drawguess_rounds_interrupted_total` | counter | game-server (used to prove "0 dropped games") |
 | `drawguess_ai_circuit_open` | gauge 0/1 | game-server |
 | `drawguess_ai_inference_seconds` | histogram | ai-inference |
 | `drawguess_ai_snapshots_processed_total` | counter | ai-inference |
-| `drawguess_ai_queue_pending` | gauge | ai-inference (also what KEDA scales on) |
+| `drawguess_ai_queue_pending` | gauge | ai-inference; consumer-group **lag** of `ai:snapshots` (entries no worker has read yet, the same quantity KEDA's lag trigger reads; not the delivered-but-unacked count, D8); global, query with `max()` |

@@ -2,8 +2,8 @@
 # make lint: static checks, identical locally and in CI (.github/workflows/ci.yml).
 #   - shellcheck for scripts/*.sh
 #   - Makefile contract: every script a target calls exists and is executable
-#   - Node projects (services/*/package.json): `npm run lint`
-#   - Python projects (services/**/pyproject.toml, uv): `uv run ruff check .`
+#   - Node projects (node_projects in scripts/projects.sh): `npm run lint`
+#   - Python projects (python_projects in scripts/projects.sh, uv): `uv run ruff check .`
 #   - Helm chart (deploy/helm/drawguess): `helm lint` + `helm template` per values file
 #   - Grafana dashboards: valid JSON
 # Projects are discovered, so a new service is linted as soon as it exists.
