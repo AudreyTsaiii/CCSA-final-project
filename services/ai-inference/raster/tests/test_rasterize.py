@@ -91,9 +91,12 @@ def test_deterministic():
 
 @pytest.mark.parametrize("n_strokes", [2000])
 def test_worst_case_snapshot_is_fast(n_strokes):
-    # game-server caps (contract): 2000 strokes per round, 256 points per stroke
+    # game-server caps (contract): 2000 strokes per round, 256 points per stroke, i.e. 512 000
+    # points. A guard against accidental quadratic work, not a latency target: Pillow draws a
+    # round joint per point (~1.3 s on an i9-12900K, 2-3 s on a GitHub runner), and real
+    # drawings have tens of strokes. Pixels must not change (training used this function).
     rng = np.random.default_rng(0)
     strokes = [stroke(rng.random((256, 2)).tolist(), width=20) for _ in range(n_strokes)]
     start = time.perf_counter()
     rasterize(strokes)
-    assert time.perf_counter() - start < 2.0
+    assert time.perf_counter() - start < 8.0

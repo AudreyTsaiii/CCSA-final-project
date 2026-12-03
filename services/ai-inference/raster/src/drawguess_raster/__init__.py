@@ -58,7 +58,7 @@ def rasterize(strokes: Iterable[Mapping[str, Any]]) -> np.ndarray:
         w = min(max(width * scale, MIN_WIDTH), MAX_WIDTH) * SUPERSAMPLE
         # round away float noise so the same drawing anywhere on the canvas gives the same pixels
         xy = np.round(((pts - lo) * scale + offset) * SUPERSAMPLE, 6)
-        _draw_stroke(draw, [(float(x), float(y)) for x, y in xy], w)
+        _draw_stroke(draw, [tuple(p) for p in xy.tolist()], w)
 
     small = img.resize((GRID, GRID), Image.Resampling.BOX)
     return np.asarray(small, dtype=np.float32) / 255.0
