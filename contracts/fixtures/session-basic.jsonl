@@ -1,0 +1,22 @@
+{"ch":"ws","dir":"c2s","msg":{"type":"join","proto":1,"room":"demo-1","name":"Alice","playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"state","room":"demo-1","you":{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"},"round":1,"word":"cat","phase":"drawing","timeLeftMs":58000,"paused":false,"players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","score":0,"connected":true}],"strokes":[],"seq":0}}
+{"ch":"ws","dir":"s2c","msg":{"type":"players","players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","score":0,"connected":true},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","score":0,"connected":true}]}}
+{"ch":"ws","dir":"s2c","msg":{"type":"ping","t":1764560000000}}
+{"ch":"ws","dir":"c2s","msg":{"type":"pong","t":1764560000000}}
+{"ch":"ws","dir":"c2s","msg":{"type":"stroke","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:1","points":[[0.1,0.2],[0.15,0.25],[0.2,0.3]],"color":"#1a1a1a","width":4}}
+{"ch":"ws","dir":"s2c","msg":{"type":"stroke","seq":1,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:1","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0.1,0.2],[0.15,0.25],[0.2,0.3]],"color":"#1a1a1a","width":4}}
+{"ch":"ws","dir":"c2s","msg":{"type":"stroke","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:2","points":[[0,0],[1,1]],"color":"#FF0000","width":20}}
+{"ch":"ws","dir":"s2c","msg":{"type":"stroke","seq":2,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:2","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0,0],[1,1]],"color":"#FF0000","width":20}}
+{"ch":"ws","dir":"s2c","msg":{"type":"ai_guess","round":1,"seq":2,"guesses":[{"label":"dog","confidence":0.41},{"label":"cat","confidence":0.33},{"label":"lion","confidence":0.08}]}}
+{"ch":"ws","dir":"c2s","msg":{"type":"chat","text":"draw the ears bigger"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"chat","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","text":"draw the ears bigger","ts":1764560003000}}
+{"ch":"ws","dir":"c2s","msg":{"type":"clear","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:3"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"clear","seq":3,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:3","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"ai_status","available":false}}
+{"ch":"ws","dir":"s2c","msg":{"type":"ai_status","available":true}}
+{"ch":"ws","dir":"c2s","msg":{"type":"stroke","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:4","points":[[0.3,0.3],[0.5,0.2],[0.7,0.3]],"color":"#000000","width":5}}
+{"ch":"ws","dir":"s2c","msg":{"type":"stroke","seq":4,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:4","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0.3,0.3],[0.5,0.2],[0.7,0.3]],"color":"#000000","width":5}}
+{"ch":"ws","dir":"s2c","msg":{"type":"ai_guess","round":1,"seq":4,"guesses":[{"label":"cat","confidence":0.87},{"label":"lion","confidence":0.06},{"label":"dog","confidence":0.03}]}}
+{"ch":"ws","dir":"s2c","msg":{"type":"round_end","round":1,"word":"cat","reason":"guessed","scores":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","score":41,"delta":41},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","score":41,"delta":41}]}}
+{"ch":"ws","dir":"s2c","msg":{"type":"round_start","round":2,"word":"bicycle","durationMs":60000}}
+{"ch":"ws","dir":"s2c","msg":{"type":"round_end","round":2,"word":"bicycle","reason":"timeout","scores":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","score":41,"delta":0}]}}

@@ -1,0 +1,15 @@
+{"why":"snapshot round as a JSON number (stream fields are strings)","expect":"type /round","ch":"stream","key":"ai:snapshots","fields":{"room":"demo-1","round":1,"seq":"1","enqueuedAt":"1764560001000"}}
+{"why":"snapshot without enqueuedAt","expect":"required  enqueuedAt","ch":"stream","key":"ai:snapshots","fields":{"room":"demo-1","round":"1","seq":"1"}}
+{"why":"snapshot seq not a decimal","expect":"pattern /seq","ch":"stream","key":"ai:snapshots","fields":{"room":"demo-1","round":"1","seq":"0x1","enqueuedAt":"1764560001000"}}
+{"why":"dead-letter entry without reason","expect":"required  reason","ch":"stream","key":"ai:dead","fields":{"room":"demo-1","round":"1","seq":"1","enqueuedAt":"1764560001000"}}
+{"why":"strokes list item still carrying type","expect":"additionalProperties  type","ch":"redis","key":"room:demo-1:strokes","value":{"type":"stroke","seq":1,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:1","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0.1,0.2]],"color":"#000000","width":4}}
+{"why":"ai:last_ok not epoch ms","expect":"pattern ","ch":"redis","key":"ai:last_ok","value":"yesterday"}
+{"why":"envelope without origin","expect":"required  origin","ch":"pubsub","channel":"room:demo-1","msg":{"msg":{"type":"ai_status","available":true}}}
+{"why":"envelope carrying a client message","expect":"oneOf /msg","ch":"pubsub","channel":"room:demo-1","msg":{"origin":"game-server/pod-1","msg":{"type":"pong","t":1}}}
+{"why":"bare ai_guess without the envelope","expect":"required  origin","ch":"pubsub","channel":"room:demo-1","msg":{"type":"ai_guess","round":1,"seq":1,"guesses":[{"label":"cat","confidence":0.5},{"label":"dog","confidence":0.2},{"label":"lion","confidence":0.1}]}}
+{"why":"/internal/rooms with a negative count","expect":"minimum /activeRooms","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":-1}}
+{"why":"/internal/rooms with the count as a string","expect":"type /activeRooms","ch":"http","key":"GET /internal/rooms","value":{"activeRooms":"3"}}
+{"why":"log line without pod","expect":"required  pod","ch":"log","value":{"ts":"2026-12-01T08:00:00.000Z","level":"info","msg":"listening","component":"game-server","version":"6ad11a2"}}
+{"why":"log level fatal","expect":"enum /level","ch":"log","value":{"ts":"2026-12-01T08:00:00.000Z","level":"fatal","msg":"x","pod":"p","component":"game-server","version":"6ad11a2"}}
+{"why":"log ts not ISO 8601","expect":"pattern /ts","ch":"log","value":{"ts":"x","level":"info","msg":"x","pod":"p","component":"game-server","version":"6ad11a2"}}
+{"why":"log ts with hour 99","expect":"pattern /ts","ch":"log","value":{"ts":"2026-12-01T99:00:00.000Z","level":"info","msg":"x","pod":"p","component":"game-server","version":"6ad11a2"}}

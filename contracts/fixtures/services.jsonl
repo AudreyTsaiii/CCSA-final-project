@@ -1,0 +1,4 @@
+{"ch":"http","key":"GET /internal/rooms","value":{"activeRooms":0}}
+{"ch":"http","key":"GET /internal/rooms","value":{"activeRooms":40}}
+{"ch":"log","value":{"ts":"2026-12-01T08:00:00.000Z","level":"info","msg":"listening","pod":"drawguess-game-server-5d8b6-qq7rt","component":"game-server","version":"6ad11a2","port":8080}}
+{"ch":"log","value":{"ts":"2026-12-01T08:00:01.000Z","level":"warn","msg":"rate limited","pod":"drawguess-game-server-5d8b6-qq7rt","component":"game-server","version":"6ad11a2","room":"demo-1"}}

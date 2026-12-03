@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawguess.local/contracts/ai-stream.schema.json",
+  "title": "I2 Redis keys shared by lanes A and B, ai:snapshots stream, room:{id} Pub/Sub (docs/phase-0.5-design.md §3)",
+  "description": "Values exactly as they sit in Redis: stream entry fields are strings, so numbers are decimal strings. Keys only lane A reads or writes are in docs/phase-0.5-design.md §3, not here.",
+  "$defs": {
+    "decimal": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "roomId": { "$ref": "ws-protocol.schema.json#/$defs/roomId" },
+
+    "snapshotEntry": {
+      "description": "XADD ai:snapshots MAXLEN ~ 10000 * room <id> round <n> seq <n> enqueuedAt <ms>. Written by A only after SET ai:pending:{id} 1 NX EX 5 succeeds; read by B (group ai-workers).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["room", "round", "seq", "enqueuedAt"],
+      "properties": {
+        "room": { "$ref": "#/$defs/roomId" },
+        "round": { "$ref": "#/$defs/decimal" },
+        "seq": { "$ref": "#/$defs/decimal" },
+        "enqueuedAt": { "$ref": "#/$defs/decimal" }
+      }
+    },
+    "deadEntry": {
+      "description": "XADD ai:dead: the snapshot entry's fields plus why it was dead-lettered (D10, P2-5b). For humans.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["room", "round", "seq", "enqueuedAt", "reason"],
+      "properties": {
+        "room": { "$ref": "#/$defs/roomId" },
+        "round": { "$ref": "#/$defs/decimal" },
+        "seq": { "$ref": "#/$defs/decimal" },
+        "enqueuedAt": { "$ref": "#/$defs/decimal" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "strokeListItem": {
+      "description": "One item of the list room:{id}:strokes (JSON text in Redis, parsed here). Written by A, read by A and B.",
+      "$ref": "ws-protocol.schema.json#/$defs/strokeRecord"
+    },
+    "lastOkValue": {
+      "description": "SET ai:last_ok <epoch ms> EX 10, refreshed by every worker every second, also when idle. A treats the AI as available while the key exists and is younger than 5000 ms.",
+      "$ref": "#/$defs/decimal"
+    },
+    "pendingValue": {
+      "description": "ai:pending:{id}: A sets it with SET ai:pending:{id} 1 NX EX 5 before XADD; B deletes it (DEL) after XACK, also after dead-lettering an entry.",
+      "const": "1"
+    },
+    "stateRound": {
+      "description": "Field round of the hash room:{id}:state (written by A). B reads it (HGET) to drop stale snapshot entries whose round is not the current round.",
+      "$ref": "#/$defs/decimal"
+    },
+    "pubsubEnvelope": {
+      "description": "Every message on channel room:{id}. msg is an I1 server message, forwarded unchanged by each game-server pod to its own clients in the room. origin = <component>/<pod>. Workers publish only ai_guess, and only workers publish ai_guess (both enforced here).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "msg"],
+      "properties": {
+        "origin": { "type": "string", "pattern": "^[a-z][a-z0-9-]*/[A-Za-z0-9._-]+$" },
+        "msg": { "$ref": "ws-protocol.schema.json#/$defs/serverMessage" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": { "msg": { "type": "object", "properties": { "type": { "const": "ai_guess" } }, "required": ["type"] } },
+            "required": ["msg"]
+          },
+          "then": { "type": "object", "properties": { "origin": { "type": "string", "pattern": "^ai-inference/" } } }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "origin": { "type": "string", "pattern": "^ai-inference/" } },
+            "required": ["origin"]
+          },
+          "then": { "type": "object", "properties": { "msg": { "type": "object", "properties": { "type": { "const": "ai_guess" } } } } }
+        }
+      ]
+    },
+    "aiGuessEnvelope": {
+      "description": "What an AI worker publishes: an envelope whose msg is ai_guess.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "msg"],
+      "properties": {
+        "origin": { "type": "string", "pattern": "^ai-inference/[A-Za-z0-9._-]+$" },
+        "msg": { "$ref": "ws-protocol.schema.json#/$defs/s2c_ai_guess" }
+      }
+    }
+  }
+}
