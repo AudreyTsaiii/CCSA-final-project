@@ -15,7 +15,8 @@
         { "$ref": "#/$defs/c2s_clear" },
         { "$ref": "#/$defs/c2s_chat" },
         { "$ref": "#/$defs/c2s_pong" },
-        { "$ref": "#/$defs/c2s_submit" }
+        { "$ref": "#/$defs/c2s_submit" },
+        { "$ref": "#/$defs/c2s_pass" }
       ]
     },
     "serverMessage": {
@@ -115,17 +116,22 @@
       "uniqueItems": true
     },
     "turnIndex": { "type": "integer", "minimum": 0, "maximum": 3 },
+    "turnCause": {
+      "description": "Why this turn started: the round began, the previous drawer passed, their time ran out, or they disconnected.",
+      "enum": ["round_start", "pass", "timeout", "left"]
+    },
     "turnInfo": {
-      "description": "Relay inside one team: order is shuffled at round start (team members connected then, 1-4), each draws once for durationMs = 20000 / order length, drawer = order[index]. Only the drawer may stroke or clear; only the last one (index = length - 1) may submit.",
+      "description": "Relay inside one team: order is shuffled at round start (team members connected then, 1-4), each draws once, drawer = order[index]. durationMs is the most this turn may last: 20000 / order length for every drawer but the last, who keeps the turn until the round ends (so time saved by early passes is theirs for fixing and resubmitting). A drawer may pass early. Only the drawer may stroke or clear; only the last one (index = length - 1) may submit.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["round", "team", "order", "index", "drawer", "durationMs", "leftMs"],
+      "required": ["round", "team", "order", "index", "drawer", "cause", "durationMs", "leftMs"],
       "properties": {
         "round": { "$ref": "#/$defs/round" },
         "team": { "$ref": "#/$defs/team" },
         "order": { "$ref": "#/$defs/turnOrder" },
         "index": { "$ref": "#/$defs/turnIndex" },
         "drawer": { "$ref": "#/$defs/playerId" },
+        "cause": { "$ref": "#/$defs/turnCause" },
         "durationMs": { "$ref": "#/$defs/ms" },
         "leftMs": { "$ref": "#/$defs/ms" }
       }
@@ -244,6 +250,16 @@
       "properties": {
         "type": { "const": "pong" },
         "t": { "$ref": "#/$defs/ms" }
+      }
+    },
+    "c2s_pass": {
+      "description": "The current drawer is done: the next turn starts now. Not for the last drawer (cannot_pass) and only on one's own turn (not_your_turn). cid as for strokes, so a resend after reconnect is dropped.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "cid"],
+      "properties": {
+        "type": { "const": "pass" },
+        "cid": { "$ref": "#/$defs/cid" }
       }
     },
     "c2s_submit": {
@@ -403,7 +419,7 @@
       "description": "A turn starts (including the first one, right after round_start); sent to that team only. leftMs equals durationMs here.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "round", "team", "order", "index", "drawer", "durationMs", "leftMs"],
+      "required": ["type", "round", "team", "order", "index", "drawer", "cause", "durationMs", "leftMs"],
       "properties": {
         "type": { "const": "turn" },
         "round": { "$ref": "#/$defs/round" },
@@ -411,6 +427,7 @@
         "order": { "$ref": "#/$defs/turnOrder" },
         "index": { "$ref": "#/$defs/turnIndex" },
         "drawer": { "$ref": "#/$defs/playerId" },
+        "cause": { "$ref": "#/$defs/turnCause" },
         "durationMs": { "$ref": "#/$defs/ms" },
         "leftMs": { "$ref": "#/$defs/ms" }
       }
@@ -506,7 +523,7 @@
       "properties": {
         "type": { "const": "error" },
         "code": {
-          "enum": ["bad_message", "unsupported_protocol", "not_joined", "room_full", "too_large", "rate_limited", "submit_pending", "submit_too_soon", "empty_canvas", "not_drawing", "not_your_turn"]
+          "enum": ["bad_message", "unsupported_protocol", "not_joined", "room_full", "too_large", "rate_limited", "submit_pending", "submit_too_soon", "empty_canvas", "not_drawing", "not_your_turn", "cannot_pass"]
         },
         "message": { "type": "string", "maxLength": 200 }
       }

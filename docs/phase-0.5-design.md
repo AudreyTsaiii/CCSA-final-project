@@ -49,6 +49,7 @@ Two rules apply to every interface:
 | `clear` | `cid` | Clears the sender's team's canvas. |
 | `chat` | `text` | 1–200 chars. Social only: the AI is the guesser. |
 | `pong` | `t` | Reply to `ping` with the same `t`. |
+| `pass` | `cid` | The current drawer is done; the next turn starts now (§10). Not for the last drawer (`cannot_pass`). |
 | `submit` | `cid` | Ask the AI to guess the team's canvas now (§10). Only the relay's last drawer, during their turn (`not_your_turn`). Rejected while the previous submission waits, within 3 s of it, on an empty canvas or outside `drawing`. `cid` deduplicates a resend. |
 
 ### Server → client
@@ -62,14 +63,14 @@ Two rules apply to every interface:
 | `players` | `players: [{playerId, name, team, score, connected}]` | When anyone joins, leaves or scores. At most 4 connected per team. |
 | `round_start` | `round`, `matchRound`, `matchRounds`, `word`, `durationMs` | `durationMs` 20000. Each team then gets a `turn`. `matchRound` 1 starts a new match (`teamScores` back to 0). |
 | `round_end` | `round`, `word`, `reason` (`guessed` \| `timeout`), `winner` (`a` \| `b` \| `null`), `teamScores: {a, b}`, `scores: [{playerId, name, score, delta}]` | `winner` is the team whose canvas the AI guessed first (+1 point); `null` exactly on `timeout` (nobody scores). |
-| `turn` | `round`, `team`, `order`, `index`, `drawer`, `durationMs`, `leftMs` | A relay turn starts; to that team only (§10). |
+| `turn` | `round`, `team`, `order`, `index`, `drawer`, `cause` (`round_start` \| `pass` \| `timeout` \| `left`), `durationMs`, `leftMs` | A relay turn starts; to that team only (§10). |
 | `submitted` | `round`, `team`, `seq`, `cid`, `by` | A submission was accepted; to that team only. `seq` (from `room:{id}:seq`) orders submissions of both teams. |
 | `ai_guess` | `round`, `team`, `seq`, `guesses: [{label, confidence}]` | The answer to submission `seq`, to that team only. Top 3, confidence `0..1`. Correct when `guesses[0].label` is the word. |
 | `match_end` | `winner` (`a` \| `b` \| `null`), `teamScores` | After the last round of a match. `null` = tie, no extra round. |
 | `ai_status` | `available` | `false` → show "AI is busy — timer paused"; the timer is paused (`state.paused`). |
 | `ping` | `t` (server ms) | Every **2 s** (D15). |
 | `reconnect` | `reason` | The server is shutting down: reconnect now (after the jitter below). |
-| `error` | `code`, `message` | `bad_message`, `unsupported_protocol`, `not_joined`, `room_full` (8 players), `too_large`, `rate_limited`, `submit_pending`, `submit_too_soon`, `empty_canvas`, `not_drawing`, `not_your_turn`. |
+| `error` | `code`, `message` | `bad_message`, `unsupported_protocol`, `not_joined`, `room_full` (8 players), `too_large`, `rate_limited`, `submit_pending`, `submit_too_soon`, `empty_canvas`, `not_drawing`, `not_your_turn`, `cannot_pass`. |
 
 Close codes: `1000` normal · `1008` policy (repeated rate-limit violations) · `1012` restart (after `reconnect`) · `1013` overloaded, try later.
 
@@ -222,7 +223,9 @@ Replaces decision 2 and bumps I1 to **`proto: 2`**. Shapes are in `contracts/`; 
 | Rule | Detail |
 |---|---|
 | Same word, two canvases | One room, teams `a` and `b`. Every round both teams get the **same word** and each draws on **its own canvas**. |
-| Relay | Inside a team, players draw **one after another**. At round start the server shuffles the team's connected players into `order` (1–4) and splits the 20 s evenly: each draws once for `20000 / order length` ms (4 players: 5 s each; 2 players: 10 s; alone: 20 s). Only the current `drawer` may `stroke` or `clear`; others watch and chat. A `turn` message starts each turn. |
+| Relay | Inside a team, players draw **one after another**. At round start the server shuffles the team's connected players into `order` (1–4). Each draws once, for **at most** `20000 / order length` ms (4 players: 5 s; 3: about 6.7 s; 2: 10 s). Only the current `drawer` may `stroke` or `clear`; others watch and chat. A `turn` message starts each turn. |
+| Pass early | A drawer who is done presses **Pass** (`pass`): the next turn starts at once. Saved time is not handed to the next drawer: the team simply goes faster, and the fastest correct submission wins. |
+| Last drawer | The last drawer keeps the turn **until the round ends** (their `durationMs` is the time left in the round), so every second saved by early passes becomes time to fix the drawing and resubmit. They cannot pass. |
 | Submit | The AI does **not** watch while a team draws. Only the **last drawer**, during their turn, presses **Submit** (`submit`); the AI then guesses the canvas as it was at that moment, once. |
 | Wrong guess | The team sees the AI's top 3; the last drawer may keep drawing and submit again within their turn: one submission waiting at a time and at least **3 s** between two submissions. |
 | Winner | The team whose **earliest correct submission** came first (smallest `seq`) wins the round, even if the other team's later submission got its answer sooner. Submissions made before the deadline are still judged after it. |
@@ -244,12 +247,12 @@ Replaces decision 2 and bumps I1 to **`proto: 2`**. Shapes are in `contracts/`; 
 | T3 | Uneven teams (3 vs 4, someone leaves) | No rebalancing; T1 fills the smaller team first. A canvas with no strokes is never sent to the AI. |
 | T4 | Someone joins mid-match | They join the current match in their assigned team. |
 | T5 | Break after `match_end` | 10 s instead of 5 s, so players can read the result. |
-| T6 | The drawer disconnects during their turn | Their slot runs out unused; the next drawer starts on time. If the last drawer is gone, nobody can submit: the team scores 0 that round. |
+| T6 | The drawer disconnects during their turn | The next turn starts at once (`cause: left`). If the last drawer is gone, the turn passes back to the previous drawer still connected, who becomes the submitter. |
 | T7 | Someone joins mid-round | They are not in this round's `order` (`state.turn` is `null` for them) and join the next round's shuffle. |
 
 ### What changes (once approved)
 
 - `contracts/`: done in this proposal (schemas, fixtures, `validate.mjs`, tests).
 - A: game-server (teams, per-team fan-out, relay turns, `submit` and judging order, matches), `tools/fake-ai` (`team`, strokes before `seq`), `docs/architecture.md` §2–§4, `AGENTS.md` §1.
-- B: `tools/mock-ws`, frontend (P1-4: relay turns, Submit button, result panel), AI worker (P1-3: per-team keys, strokes before `seq`), demo 3.
+- B: `tools/mock-ws`, frontend (P1-4: relay turns, Pass and Submit buttons, result panel), AI worker (P1-3: per-team keys, strokes before `seq`), demo 3.
 - C: k6 virtual players (`proto: 2`, both teams draw and submit), KEDA threshold and load numbers (demos 5, 6).
