@@ -49,26 +49,27 @@ Two rules apply to every interface:
 | `clear` | `cid` | Clears the sender's team's canvas. |
 | `chat` | `text` | 1–200 chars. Social only: the AI is the guesser. |
 | `pong` | `t` | Reply to `ping` with the same `t`. |
-| `submit` | `cid` | Ask the AI to guess the team's canvas now (§10). Rejected while the previous submission waits, within 3 s of it, on an empty canvas or outside `drawing`. `cid` deduplicates a resend. |
+| `submit` | `cid` | Ask the AI to guess the team's canvas now (§10). Only the relay's last drawer, during their turn (`not_your_turn`). Rejected while the previous submission waits, within 3 s of it, on an empty canvas or outside `drawing`. `cid` deduplicates a resend. |
 
 ### Server → client
 
 | type | fields | when |
 |---|---|---|
-| `state` | `room`, `you: {playerId, team}`, `round`, `matchRound`, `matchRounds`, `word`, `phase` (`drawing` \| `between`), `timeLeftMs`, `paused`, `players`, `teamScores: {a, b}`, `strokes[]`, `seq`, `pendingSubmit` | Reply to `join`. `pendingSubmit`: seq of the team's submission still waiting for the AI, or `null`. `strokes` holds the current round's strokes of the player's **own team's canvas** after `lastSeq`, or all of them on a fresh join. |
+| `state` | `room`, `you: {playerId, team}`, `round`, `matchRound`, `matchRounds`, `word`, `phase` (`drawing` \| `between`), `timeLeftMs`, `paused`, `players`, `teamScores: {a, b}`, `strokes[]`, `seq`, `pendingSubmit`, `turn` | Reply to `join`. `pendingSubmit`: seq of the team's submission still waiting for the AI, or `null`. `turn`: the team's current turn (as in `turn`), or `null`. `strokes` holds the current round's strokes of the player's **own team's canvas** after `lastSeq`, or all of them on a fresh join. |
 | `stroke` | `seq`, `team`, `cid`, `by` (playerId), `points`, `color`, `width` | Every accepted stroke, to the players of its team only, **including back to its sender** (that is the sender's acknowledgement). `team` = the canvas. |
 | `clear` | `seq`, `team`, `cid`, `by` | Clears canvas `team`; to that team only. |
 | `chat` | `by`, `name`, `text`, `ts` | |
 | `players` | `players: [{playerId, name, team, score, connected}]` | When anyone joins, leaves or scores. At most 4 connected per team. |
-| `round_start` | `round`, `matchRound`, `matchRounds`, `word`, `durationMs` | `durationMs` 30000. `matchRound` 1 starts a new match (`teamScores` back to 0). |
+| `round_start` | `round`, `matchRound`, `matchRounds`, `word`, `durationMs` | `durationMs` 20000. Each team then gets a `turn`. `matchRound` 1 starts a new match (`teamScores` back to 0). |
 | `round_end` | `round`, `word`, `reason` (`guessed` \| `timeout`), `winner` (`a` \| `b` \| `null`), `teamScores: {a, b}`, `scores: [{playerId, name, score, delta}]` | `winner` is the team whose canvas the AI guessed first (+1 point); `null` exactly on `timeout` (nobody scores). |
+| `turn` | `round`, `team`, `order`, `index`, `drawer`, `durationMs`, `leftMs` | A relay turn starts; to that team only (§10). |
 | `submitted` | `round`, `team`, `seq`, `cid`, `by` | A submission was accepted; to that team only. `seq` (from `room:{id}:seq`) orders submissions of both teams. |
 | `ai_guess` | `round`, `team`, `seq`, `guesses: [{label, confidence}]` | The answer to submission `seq`, to that team only. Top 3, confidence `0..1`. Correct when `guesses[0].label` is the word. |
 | `match_end` | `winner` (`a` \| `b` \| `null`), `teamScores` | After the last round of a match. `null` = tie, no extra round. |
 | `ai_status` | `available` | `false` → show "AI is busy — timer paused"; the timer is paused (`state.paused`). |
 | `ping` | `t` (server ms) | Every **2 s** (D15). |
 | `reconnect` | `reason` | The server is shutting down: reconnect now (after the jitter below). |
-| `error` | `code`, `message` | `bad_message`, `unsupported_protocol`, `not_joined`, `room_full` (8 players), `too_large`, `rate_limited`, `submit_pending`, `submit_too_soon`, `empty_canvas`, `not_drawing`. |
+| `error` | `code`, `message` | `bad_message`, `unsupported_protocol`, `not_joined`, `room_full` (8 players), `too_large`, `rate_limited`, `submit_pending`, `submit_too_soon`, `empty_canvas`, `not_drawing`, `not_your_turn`. |
 
 Close codes: `1000` normal · `1008` policy (repeated rate-limit violations) · `1012` restart (after `reconnect`) · `1013` overloaded, try later.
 
@@ -208,7 +209,7 @@ All proposals were accepted as they stand; game rules may be revisited later.
 
 1. **Players see the word.** Players draw the word **for** the AI. `word` is in `state` and `round_start`.
 2. **Scoring.** ~~When the AI guesses, every player connected at that moment gets `10 + seconds left`.~~ Replaced by team mode (§10). A timeout gives 0. There is no drawer role.
-3. **Rounds.** ~~60 s~~ 30 s of drawing (team mode, §10), then 5 s between rounds; the break stays shorter than KEDA's cooldown (P2-6b).
+3. **Rounds.** ~~60 s~~ 20 s of drawing (team mode, §10), then 5 s between rounds; the break stays shorter than KEDA's cooldown (P2-6b).
 4. **Room size.** 8 players; the 9th gets `error room_full`.
 5. **Schema files.** A drafts `contracts/` from this document on day 1; B and C review; the fakes follow on day 2.
 
@@ -221,14 +222,15 @@ Replaces decision 2 and bumps I1 to **`proto: 2`**. Shapes are in `contracts/`; 
 | Rule | Detail |
 |---|---|
 | Same word, two canvases | One room, teams `a` and `b`. Every round both teams get the **same word** and each draws on **its own canvas**. |
-| Submit | The AI does **not** watch while a team draws. Any player of the team presses **Submit** (`submit`); the AI then guesses the canvas as it was at that moment, once. |
-| Wrong guess | The team sees the AI's top 3 and may keep drawing and submit again: no limit, but only one submission waiting at a time and at least **3 s** between two submissions. |
+| Relay | Inside a team, players draw **one after another**. At round start the server shuffles the team's connected players into `order` (1–4) and splits the 20 s evenly: each draws once for `20000 / order length` ms (4 players: 5 s each; 2 players: 10 s; alone: 20 s). Only the current `drawer` may `stroke` or `clear`; others watch and chat. A `turn` message starts each turn. |
+| Submit | The AI does **not** watch while a team draws. Only the **last drawer**, during their turn, presses **Submit** (`submit`); the AI then guesses the canvas as it was at that moment, once. |
+| Wrong guess | The team sees the AI's top 3; the last drawer may keep drawing and submit again within their turn: one submission waiting at a time and at least **3 s** between two submissions. |
 | Winner | The team whose **earliest correct submission** came first (smallest `seq`) wins the round, even if the other team's later submission got its answer sooner. Submissions made before the deadline are still judged after it. |
 | Scoring | The round's winner gets **1 point** (`teamScores`). No correct submission in time: nobody scores (`winner: null`). |
 | Match | **5 rounds** per match (`matchRound` 1–5, `matchRounds` 5). After the 5th `round_end` the server sends `match_end`: more points wins; equal points is a **tie** (`winner: null`), no extra round. The next round starts a new match with `teamScores` at 0. `round` keeps counting room-wide and never resets. |
-| Time | **30 s** per round (`durationMs` 30000), 5 s between rounds. |
+| Time | **20 s** per round (`durationMs` 20000), 5 s between rounds. The categories are easy QuickDraw doodles, drawn in under 20 s there too. The length is a server setting, not part of the contract. |
 | Hidden | A team never sees the other team's canvas, submissions or guesses: `stroke`, `clear`, `submitted`, `ai_guess` and `state.strokes` go to the drawer's team only. Only the score is shared. |
-| Canvas choice | `stroke`, `clear` and `submit` always act on the sender's own team's canvas. |
+| Canvas choice | `stroke`, `clear` and `submit` always act on the sender's own team's canvas, and only on their turn. |
 | AI down | The timer pauses as before (`ai_status`). A waiting submission stays in the queue and is judged when the AI is back, so no point is lost; the team cannot submit again until then. |
 | AI load | One inference per submission instead of one per second per room: much lighter. Load tests (P3-3) and the KEDA demos (5, 6) need virtual players that submit often enough to build a queue. |
 | Limits | 8 players per room, at most 4 connected per team; 2000 strokes per canvas per round; `seq` stays one counter per room (strokes, clears and submissions), so `lastSeq` replay is unchanged. |
@@ -242,10 +244,12 @@ Replaces decision 2 and bumps I1 to **`proto: 2`**. Shapes are in `contracts/`; 
 | T3 | Uneven teams (3 vs 4, someone leaves) | No rebalancing; T1 fills the smaller team first. A canvas with no strokes is never sent to the AI. |
 | T4 | Someone joins mid-match | They join the current match in their assigned team. |
 | T5 | Break after `match_end` | 10 s instead of 5 s, so players can read the result. |
+| T6 | The drawer disconnects during their turn | Their slot runs out unused; the next drawer starts on time. If the last drawer is gone, nobody can submit: the team scores 0 that round. |
+| T7 | Someone joins mid-round | They are not in this round's `order` (`state.turn` is `null` for them) and join the next round's shuffle. |
 
 ### What changes (once approved)
 
 - `contracts/`: done in this proposal (schemas, fixtures, `validate.mjs`, tests).
-- A: game-server (teams, per-team fan-out, `submit` and judging order, matches), `tools/fake-ai` (`team`, strokes before `seq`), `docs/architecture.md` §2–§4, `AGENTS.md` §1.
-- B: `tools/mock-ws`, frontend (P1-4: Submit button, result panel), AI worker (P1-3: per-team keys, strokes before `seq`), demo 3.
+- A: game-server (teams, per-team fan-out, relay turns, `submit` and judging order, matches), `tools/fake-ai` (`team`, strokes before `seq`), `docs/architecture.md` §2–§4, `AGENTS.md` §1.
+- B: `tools/mock-ws`, frontend (P1-4: relay turns, Submit button, result panel), AI worker (P1-3: per-team keys, strokes before `seq`), demo 3.
 - C: k6 virtual players (`proto: 2`, both teams draw and submit), KEDA threshold and load numbers (demos 5, 6).

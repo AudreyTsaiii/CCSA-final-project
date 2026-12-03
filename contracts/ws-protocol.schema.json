@@ -27,6 +27,7 @@
         { "$ref": "#/$defs/s2c_players" },
         { "$ref": "#/$defs/s2c_round_start" },
         { "$ref": "#/$defs/s2c_round_end" },
+        { "$ref": "#/$defs/s2c_turn" },
         { "$ref": "#/$defs/s2c_submitted" },
         { "$ref": "#/$defs/s2c_ai_guess" },
         { "$ref": "#/$defs/s2c_match_end" },
@@ -105,6 +106,30 @@
       "minimum": 1
     },
     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "turnOrder": {
+      "description": "Shuffled at round start: the team's players connected then.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/playerId" },
+      "minItems": 1,
+      "maxItems": 4,
+      "uniqueItems": true
+    },
+    "turnIndex": { "type": "integer", "minimum": 0, "maximum": 3 },
+    "turnInfo": {
+      "description": "Relay inside one team: order is shuffled at round start (team members connected then, 1-4), each draws once for durationMs = 20000 / order length, drawer = order[index]. Only the drawer may stroke or clear; only the last one (index = length - 1) may submit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["round", "team", "order", "index", "drawer", "durationMs", "leftMs"],
+      "properties": {
+        "round": { "$ref": "#/$defs/round" },
+        "team": { "$ref": "#/$defs/team" },
+        "order": { "$ref": "#/$defs/turnOrder" },
+        "index": { "$ref": "#/$defs/turnIndex" },
+        "drawer": { "$ref": "#/$defs/playerId" },
+        "durationMs": { "$ref": "#/$defs/ms" },
+        "leftMs": { "$ref": "#/$defs/ms" }
+      }
+    },
     "playerInfo": {
       "type": "object",
       "additionalProperties": false,
@@ -222,7 +247,7 @@
       }
     },
     "c2s_submit": {
-      "description": "Ask the AI to guess the team's canvas as it is now. Rejected (error) while the team's previous submission has no result yet, less than 3 s after it, on an empty canvas, or outside the drawing phase. cid as for strokes, so a resend after reconnect is dropped.",
+      "description": "Ask the AI to guess the team's canvas as it is now. Only the last drawer of the relay, during their turn (else not_your_turn). Rejected (error) while the team's previous submission has no result yet, less than 3 s after it, on an empty canvas, or outside the drawing phase. cid as for strokes, so a resend after reconnect is dropped.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "cid"],
@@ -236,7 +261,7 @@
       "description": "Reply to join. strokes: the current round's strokes of the player's own team's canvas only (the other canvas is hidden) after lastSeq, or all of them on a fresh join.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "room", "you", "round", "matchRound", "matchRounds", "word", "phase", "timeLeftMs", "paused", "players", "teamScores", "strokes", "seq", "pendingSubmit"],
+      "required": ["type", "room", "you", "round", "matchRound", "matchRounds", "word", "phase", "timeLeftMs", "paused", "players", "teamScores", "strokes", "seq", "pendingSubmit", "turn"],
       "properties": {
         "type": { "const": "state" },
         "room": { "$ref": "#/$defs/roomId" },
@@ -271,6 +296,10 @@
         "pendingSubmit": {
           "description": "seq of the player's team's submission still waiting for the AI, or null.",
           "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }]
+        },
+        "turn": {
+          "description": "The player's team's current turn, or null between rounds or when the player is not in this round's order (joined mid-round: they play from the next round).",
+          "anyOf": [{ "$ref": "#/$defs/turnInfo" }, { "type": "null" }]
         }
       }
     },
@@ -328,7 +357,7 @@
     "s2c_round_start": {
       "type": "object",
       "additionalProperties": false,
-      "description": "durationMs is 30000. matchRound 1 starts a new match: teamScores are back to 0.",
+      "description": "durationMs is 20000. matchRound 1 starts a new match: teamScores are back to 0. Each team then gets its first turn.",
       "required": ["type", "round", "matchRound", "matchRounds", "word", "durationMs"],
       "properties": {
         "type": { "const": "round_start" },
@@ -369,6 +398,22 @@
       "if": { "type": "object", "properties": { "reason": { "const": "guessed" } }, "required": ["reason"] },
       "then": { "type": "object", "properties": { "winner": { "$ref": "#/$defs/team" } } },
       "else": { "type": "object", "properties": { "winner": { "type": "null" } } }
+    },
+    "s2c_turn": {
+      "description": "A turn starts (including the first one, right after round_start); sent to that team only. leftMs equals durationMs here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "round", "team", "order", "index", "drawer", "durationMs", "leftMs"],
+      "properties": {
+        "type": { "const": "turn" },
+        "round": { "$ref": "#/$defs/round" },
+        "team": { "$ref": "#/$defs/team" },
+        "order": { "$ref": "#/$defs/turnOrder" },
+        "index": { "$ref": "#/$defs/turnIndex" },
+        "drawer": { "$ref": "#/$defs/playerId" },
+        "durationMs": { "$ref": "#/$defs/ms" },
+        "leftMs": { "$ref": "#/$defs/ms" }
+      }
     },
     "s2c_submitted": {
       "description": "A submission was accepted; sent to the submitting team only (the sender's acknowledgement, and the teammates' 'waiting for the AI'). seq comes from room:{id}:seq, so it orders submissions of both teams and marks the snapshot: the AI sees the team's strokes with a smaller seq.",
@@ -461,7 +506,7 @@
       "properties": {
         "type": { "const": "error" },
         "code": {
-          "enum": ["bad_message", "unsupported_protocol", "not_joined", "room_full", "too_large", "rate_limited", "submit_pending", "submit_too_soon", "empty_canvas", "not_drawing"]
+          "enum": ["bad_message", "unsupported_protocol", "not_joined", "room_full", "too_large", "rate_limited", "submit_pending", "submit_too_soon", "empty_canvas", "not_drawing", "not_your_turn"]
         },
         "message": { "type": "string", "maxLength": 200 }
       }

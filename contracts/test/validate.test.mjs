@@ -352,7 +352,7 @@ test('a WebSocket example larger than one 16 KB frame fails', () => {
     addLine(d, 'fixtures/session-basic.jsonl', {
       ch: 'ws',
       dir: 's2c',
-      msg: { type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes, seq: 4, pendingSubmit: null },
+      msg: { type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes, seq: 4, pendingSubmit: null, turn: null },
     }),
   );
   assert.equal(r.status, 1);
@@ -371,7 +371,7 @@ test('size caps: 256 points and 2000 strokes are the limits', async () => {
   assert.equal(def('c2s_stroke')(stroke(256)), true);
   assert.equal(def('c2s_stroke')(stroke(257)), false);
   const rec = { seq: 1, team: 'a', cid: `${P}:1`, by: P, points: [[0.5, 0.5]], color: '#000000', width: 4 };
-  const state = (n) => ({ type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes: Array(n).fill(rec), seq: n, pendingSubmit: null });
+  const state = (n) => ({ type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes: Array(n).fill(rec), seq: n, pendingSubmit: null, turn: null });
   assert.equal(def('s2c_state')(state(2000)), true);
   assert.equal(def('s2c_state')(state(2001)), false);
 });
