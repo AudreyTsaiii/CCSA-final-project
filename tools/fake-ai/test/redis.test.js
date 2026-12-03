@@ -108,10 +108,11 @@ async function listen(room) {
 
 // What lane A's game-server does for a room: state, pending flag, then the stream entry.
 // stateRound differs from round to make the entry stale; extra adds fields to the entry.
-async function enqueue(room, round, seq, { word = 'cat', stateRound = round, extra = [] } = {}) {
+// proto 2: one entry per submission of a team.
+async function enqueue(room, round, seq, { word = 'cat', stateRound = round, extra = [], team = 'a' } = {}) {
   await redis.hset(k(`room:${room}:state`), 'round', String(stateRound), 'word', word);
-  await redis.set(k(`ai:pending:${room}`), '1', 'EX', 5);
-  return redis.xadd(k('ai:snapshots'), '*', 'room', room, 'round', String(round), 'seq', String(seq), 'enqueuedAt', String(Date.now()), ...extra);
+  await redis.set(k(`ai:pending:${room}:${team}`), '1', 'EX', 5);
+  return redis.xadd(k('ai:snapshots'), '*', 'room', room, 'team', team, 'round', String(round), 'seq', String(seq), 'enqueuedAt', String(Date.now()), ...extra);
 }
 
 const pendingCount = async () => Number((await redis.xpending(k('ai:snapshots'), 'ai-workers'))[0]);
@@ -159,11 +160,23 @@ test('acceptance: an enqueued snapshot produces a valid ai_guess within 1 s', { 
     const ms = performance.now() - t0;
     assert.ok(env, 'no ai_guess within 1 s');
     assert.equal(checkGuessEnvelope(env), null);
-    assert.deepEqual([env.msg.round, env.msg.seq, env.msg.guesses[0].label], [1, 7, 'cat']);
+    assert.deepEqual([env.msg.round, env.msg.team, env.msg.seq, env.msg.guesses[0].label], [1, 'a', 7, 'cat']);
     assert.ok(ms < 1000, `${ms} ms`);
-    // then XACKed and the coalescing flag cleared (design §3 steps 4-5)
-    assert.ok(await eventually(async () => (await pendingCount()) === 0 && !(await redis.exists(k('ai:pending:r1')))));
+    // then XACKed and the team's coalescing flag cleared (design §3 steps 4-5)
+    assert.ok(await eventually(async () => (await pendingCount()) === 0 && !(await redis.exists(k('ai:pending:r1:a')))));
     console.log(`# enqueue -> ai_guess: ${ms.toFixed(1)} ms`);
+  }));
+
+test('team b: the guess goes to team b and only its pending flag is cleared (proto 2)', { skip }, () =>
+  withAi({ pCorrect: 1 }, 'r2b', async (ai, l) => {
+    await redis.set(k('ai:pending:r2b:a'), '1', 'EX', 5); // team a waits for its own answer
+    await enqueue('r2b', 1, 9, { team: 'b' });
+    const env = await l.next(1000);
+    assert.ok(env, 'no ai_guess');
+    assert.equal(checkGuessEnvelope(env), null);
+    assert.deepEqual([env.msg.team, env.msg.seq], ['b', 9]);
+    assert.ok(await eventually(async () => !(await redis.exists(k('ai:pending:r2b:b')))));
+    assert.equal(await redis.exists(k('ai:pending:r2b:a')), 1, "team a's flag must not be touched");
   }));
 
 test('an entry with an unknown extra field is still answered (lenient receiver)', { skip }, () =>
@@ -321,7 +334,7 @@ test('a delivery whose reply was lost is answered after the reader reconnects', 
   // once the worker is idle on new entries, XCLAIM moves it to the worker's consumer.
   await redis.hset(k('room:r15:state'), 'round', '1', 'word', 'cat');
   await redis.xgroup('CREATE', k('ai:snapshots'), 'ai-workers', '$', 'MKSTREAM').catch(() => {});
-  const id = await redis.xadd(k('ai:snapshots'), '*', 'room', 'r15', 'round', '1', 'seq', '8', 'enqueuedAt', String(Date.now()));
+  const id = await redis.xadd(k('ai:snapshots'), '*', 'room', 'r15', 'team', 'a', 'round', '1', 'seq', '8', 'enqueuedAt', String(Date.now()));
   await redis.xreadgroup('GROUP', 'ai-workers', `${POD}-other`, 'COUNT', 1, 'STREAMS', k('ai:snapshots'), '>');
   await withAi({ pCorrect: 1 }, 'r15', async (ai, l) => {
     await sleep(300); // own pending scanned (empty), now blocked on new entries

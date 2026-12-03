@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { parseClient, checkServer, readServer, MAX_FRAME_BYTES } from '../src/contract.ts';
 import { createLimiter } from '../src/ratelimit.ts';
-import { aiOpen, due, guessScore, observeAi, isCorrectGuess, loadWords, pickWord, timeLeftMs } from '../src/room.ts';
+import { aiOpen, breakAfterMs, due, guessScore, observeAi, isCorrectGuess, isLastTurn, loadWords, matchWinner, MATCH_BREAK_MS, nextMatchRound, pickTeam, pickWord, relayOrder, settle, shuffle, startTurn, timeLeftMs, turnDurationMs } from '../src/room.ts';
+import { PICK_TEAM, SETTLE, START_TURN } from './rules.ts';
 import { loadConfig } from '../src/config.ts';
 import { createLogger } from '../src/logger.ts';
 import { seqOf } from '../src/game.ts';
@@ -168,7 +169,7 @@ test('config: REDIS_URL required, integers checked, no default hosts', () => {
   assert.throws(() => loadConfig({}), /REDIS_URL/);
   const cfg = loadConfig({ REDIS_URL: 'redis://127.0.0.1:16379', POD_NAME: 'p1' });
   assert.equal(cfg.port, 8080);
-  assert.equal(cfg.roundMs, 60_000);
+  assert.equal(cfg.roundMs, 20_000); // team mode (design §10)
   assert.equal(cfg.breakMs, 5000);
   assert.deepEqual([cfg.pgEnabled, cfg.pgConfigured], [true, false]); // required, so unready without PGHOST
   assert.equal(loadConfig({ REDIS_URL: 'x', PG_DISABLED: '1' }).pgEnabled, false);
@@ -190,4 +191,55 @@ test('log lines match the contract log line', () => {
 test('seqOf reads the seq of a stored stroke', () => {
   assert.equal(seqOf('{"seq":42,"cid":"x"}'), 42);
   assert.equal(seqOf('garbage'), 0);
+});
+
+// ---- team mode (proto 2): the pure rules against the tables in test/rules.ts ----
+
+test('team mode: team assignment (T1)', () => {
+  for (const c of PICK_TEAM) assert.equal(pickTeam(c.known, c.others), c.want, c.why);
+});
+
+test('team mode: relay turns, drawers who left are skipped or removed (T6)', () => {
+  for (const c of START_TURN) {
+    const left = new Set(c.left);
+    const before = JSON.stringify(c.relay);
+    assert.deepEqual(startTurn(c.relay, c.index, c.cause, (p) => left.has(p)), c.want, c.why);
+    assert.equal(JSON.stringify(c.relay), before, `${c.why}: the input relay must not change`);
+  }
+  assert.equal(isLastTurn({ order: ['p1', 'p2'], index: 1, cause: 'pass' }), true);
+  assert.equal(isLastTurn({ order: ['p1', 'p2'], index: 0, cause: 'round_start' }), false);
+});
+
+test('team mode: settling a round (earliest correct submission wins)', () => {
+  for (const c of SETTLE) assert.deepEqual(settle(c.closed, c.waiting, c.judged), c.want, c.why);
+});
+
+test('team mode: turn length, relay order, match rounds, match winner, breaks', () => {
+  // 20 s round: 4 drawers 5 s each, 3 drawers 6666 ms, 2 drawers 10 s; the last keeps the round's time left
+  assert.equal(turnDurationMs(4, 0, 20_000, 20_000), 5000);
+  assert.equal(turnDurationMs(3, 1, 20_000, 14_000), 6666);
+  assert.equal(turnDurationMs(2, 0, 20_000, 20_000), 10_000);
+  assert.equal(turnDurationMs(3, 2, 20_000, 7321), 7321);
+  assert.equal(turnDurationMs(1, 0, 20_000, 20_000), 20_000);
+  assert.equal(turnDurationMs(2, 1, 20_000, -5), 0);
+  // a shuffle is a permutation, reproducible from the random numbers; at most 4 drawers
+  const seq = (xs: number[]) => () => xs.shift() ?? 0;
+  assert.deepEqual(shuffle(['p1', 'p2', 'p3'], seq([0, 0])), ['p2', 'p3', 'p1']);
+  assert.deepEqual(shuffle(['p1', 'p2', 'p3'], seq([0.99, 0.99])), ['p1', 'p2', 'p3']);
+  const order = relayOrder(['p1', 'p2', 'p3', 'p4', 'p5'], Math.random);
+  assert.equal(order.length, 4);
+  assert.equal(new Set(order).size, 4);
+  // match: rounds 1..5, then a new match (scores reset); a new room starts at round 1 of a match
+  assert.deepEqual(nextMatchRound(0), { matchRound: 1, newMatch: true });
+  assert.deepEqual(nextMatchRound(1), { matchRound: 2, newMatch: false });
+  assert.deepEqual(nextMatchRound(4), { matchRound: 5, newMatch: false });
+  assert.deepEqual(nextMatchRound(5), { matchRound: 1, newMatch: true });
+  assert.equal(matchWinner({ a: 3, b: 2 }), 'a');
+  assert.equal(matchWinner({ a: 0, b: 1 }), 'b');
+  assert.equal(matchWinner({ a: 2, b: 2 }), null);
+  assert.equal(breakAfterMs(5, 5000), 10_000); // T5: after the match
+  assert.equal(breakAfterMs(4, 5000), 5000);
+  assert.equal(breakAfterMs(1, 5000), 5000);
+  assert.equal(MATCH_BREAK_MS, 10_000);
+  assert.equal(breakAfterMs(5, 300, 5, 700), 700); // tests shorten the match break too
 });

@@ -16,7 +16,7 @@ export type Config = {
   version: string;
   logLevel: string;
   keyPrefix: string; // tests only: prepended to every key and channel (R3)
-  roundMs: number; // design §9: 60 s; overridable for tests only
+  roundMs: number; // design §9 / §10 (team mode): 20 s; overridable for tests only
   breakMs: number; // design §9: 5 s; overridable for tests only
   strokeCap: number; // D10: 2000 strokes per round; overridable for tests only
 };
@@ -45,7 +45,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     version: env.VERSION || 'dev',
     logLevel: env.LOG_LEVEL || 'info',
     keyPrefix: env.KEY_PREFIX ?? '',
-    roundMs: int(env, 'ROUND_MS', 60_000, 1000, 600_000),
+    roundMs: int(env, 'ROUND_MS', 20_000, 1000, 600_000),
     breakMs: int(env, 'BREAK_MS', 5000, 100, 60_000),
     strokeCap: int(env, 'STROKE_CAP', MAX_STROKES, 1, MAX_STROKES),
   };

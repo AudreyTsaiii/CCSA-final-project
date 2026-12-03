@@ -20,7 +20,7 @@ function seeded(seed) {
   };
 }
 
-const envelope = (guesses) => ({ origin: 'ai-inference/fake-ai-1', msg: { type: 'ai_guess', round: 3, seq: 42, guesses } });
+const envelope = (guesses) => ({ origin: 'ai-inference/fake-ai-1', msg: { type: 'ai_guess', round: 3, team: 'a', seq: 42, guesses } });
 
 test('P_CORRECT=1: the secret word is always the top guess', () => {
   const rng = seeded(1);
@@ -110,8 +110,12 @@ test('stream entries are read leniently: unknown fields ignored (contract lenien
     assert.equal(entry.room, l.fields.room);
     assert.equal(entry.seqNumber, Number(l.fields.seq));
   }
-  assert.match(readEntry(['room', 'demo-1', 'round', '1', 'seq', '99999999999999999999', 'enqueuedAt', '1']).error, /too large/);
+  assert.match(readEntry(['room', 'demo-1', 'team', 'a', 'round', '1', 'seq', '99999999999999999999', 'enqueuedAt', '1']).error, /too large/);
   assert.ok(readEntry(['room', 'R!', 'round', '1']).error);
+  // a proto 1 entry (no team) is invalid: acknowledged and skipped, never answered
+  assert.ok(readEntry(['room', 'demo-1', 'round', '1', 'seq', '5', 'enqueuedAt', '1']).error);
+  assert.ok(readEntry(['room', 'demo-1', 'team', 'c', 'round', '1', 'seq', '5', 'enqueuedAt', '1']).error);
+  assert.equal(readEntry(['room', 'demo-1', 'team', 'b', 'round', '1', 'seq', '5', 'enqueuedAt', '1']).entry.team, 'b');
 });
 
 test('bad configuration is refused before connecting', () => {

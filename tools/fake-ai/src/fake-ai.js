@@ -12,7 +12,7 @@ import Redis from 'ioredis';
 import { makeGuesses } from './guess.js';
 import { checkGuessEnvelope, checkSnapshotEntry } from './contract.js';
 
-const ENTRY_FIELDS = ['room', 'round', 'seq', 'enqueuedAt'];
+const ENTRY_FIELDS = ['room', 'team', 'round', 'seq', 'enqueuedAt']; // proto 2: one entry per submission of a team
 export const MODES = ['ok', 'slow', 'down'];
 export const MAX_DELAY_MS = 600_000; // well below Node's timer limit (2^31-1 ms)
 const GROUP = 'ai-workers';
@@ -168,6 +168,7 @@ export function startFakeAi({
     const round = fields.roundNumber;
     const seq = fields.seqNumber;
     const room = fields.room;
+    const team = fields.team; // the guess goes back to that team's canvas (I2, proto 2)
     const stateKey = k(`room:${room}:state`);
     // A dead or stopping worker publishes nothing: after every await, leave the entry
     // pending if the mode turned down or stop() was called.
@@ -190,17 +191,17 @@ export function startFakeAi({
       await cmd.xack(STREAM, GROUP, id);
       return true;
     }
-    const envelope = { origin, msg: { type: 'ai_guess', round, seq, guesses: makeGuesses({ word, pCorrect, rng }) } };
+    const envelope = { origin, msg: { type: 'ai_guess', round, team, seq, guesses: makeGuesses({ word, pCorrect, rng }) } };
     const wrong = checkGuessEnvelope(envelope);
     if (wrong) {
       log('error', 'built an ai_guess that breaks the contract; not published', { room, id, error: wrong });
     } else {
-      // design §3 steps 4-5: PUBLISH, XACK, then DEL ai:pending:{id}
+      // design §3 steps 4-5: PUBLISH, XACK, then DEL ai:pending:{id}:{team}
       await cmd.publish(k(`room:${room}`), JSON.stringify(envelope));
       stats.published++;
     }
     await cmd.xack(STREAM, GROUP, id);
-    await cmd.del(k(`ai:pending:${room}`));
+    await cmd.del(k(`ai:pending:${room}:${team}`));
     stats.processed++;
     return true;
   }
