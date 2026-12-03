@@ -27,7 +27,6 @@
         { "$ref": "#/$defs/s2c_round_start" },
         { "$ref": "#/$defs/s2c_round_end" },
         { "$ref": "#/$defs/s2c_ai_guess" },
-        { "$ref": "#/$defs/s2c_ai_progress" },
         { "$ref": "#/$defs/s2c_match_end" },
         { "$ref": "#/$defs/s2c_ai_status" },
         { "$ref": "#/$defs/s2c_ping" },
@@ -356,10 +355,10 @@
       "else": { "type": "object", "properties": { "winner": { "type": "null" } } }
     },
     "s2c_ai_guess": {
-      "description": "Top 3 guesses for one team's canvas, best first; seq = last stroke the guess saw (0: no stroke yet); target = the model's confidence for the round's word. Sent to that team only; the other team gets ai_progress.",
+      "description": "Top 3 guesses for one team's canvas, best first; seq = last stroke the guess saw (0: no stroke yet). Sent to that team only.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "round", "team", "seq", "guesses", "target"],
+      "required": ["type", "round", "team", "seq", "guesses"],
       "properties": {
         "type": { "const": "ai_guess" },
         "round": { "$ref": "#/$defs/round" },
@@ -381,20 +380,7 @@
               "confidence": { "$ref": "#/$defs/confidence" }
             }
           }
-        },
-        "target": { "$ref": "#/$defs/confidence" }
-      }
-    },
-    "s2c_ai_progress": {
-      "description": "The other team's progress: the AI's confidence for the round's word on canvas `team` (its ai_guess target), without labels or strokes. Sent to the players not in `team`.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["type", "round", "team", "confidence"],
-      "properties": {
-        "type": { "const": "ai_progress" },
-        "round": { "$ref": "#/$defs/round" },
-        "team": { "$ref": "#/$defs/team" },
-        "confidence": { "$ref": "#/$defs/confidence" }
+        }
       }
     },
     "s2c_match_end": {

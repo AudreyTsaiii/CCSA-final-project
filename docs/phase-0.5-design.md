@@ -61,8 +61,7 @@ Two rules apply to every interface:
 | `players` | `players: [{playerId, name, team, score, connected}]` | When anyone joins, leaves or scores. At most 4 connected per team. |
 | `round_start` | `round`, `matchRound`, `matchRounds`, `word`, `durationMs` | `durationMs` 30000. `matchRound` 1 starts a new match (`teamScores` back to 0). |
 | `round_end` | `round`, `word`, `reason` (`guessed` \| `timeout`), `winner` (`a` \| `b` \| `null`), `teamScores: {a, b}`, `scores: [{playerId, name, score, delta}]` | `winner` is the team whose canvas the AI guessed first (+1 point); `null` exactly on `timeout` (nobody scores). |
-| `ai_guess` | `round`, `team`, `seq`, `guesses: [{label, confidence}]`, `target` | One canvas (`team`), sent to that team only. Top 3, confidence `0..1`; `seq` is the last stroke the guess saw; `target` is the confidence for the round's word. |
-| `ai_progress` | `round`, `team`, `confidence` | The other team's progress bar: its `ai_guess.target`, without labels or strokes. Sent to the players not in `team`. |
+| `ai_guess` | `round`, `team`, `seq`, `guesses: [{label, confidence}]` | One canvas (`team`), sent to that team only. Top 3, confidence `0..1`; `seq` is the last stroke the guess saw. |
 | `match_end` | `winner` (`a` \| `b` \| `null`), `teamScores` | After the last round of a match. `null` = tie, no extra round. |
 | `ai_status` | `available` | `false` → show "AI is busy — timer paused"; the timer is paused (`state.paused`). |
 | `ping` | `t` (server ms) | Every **2 s** (D15). |
@@ -112,13 +111,13 @@ All `room:{id}:*` keys get a 2 h TTL, refreshed on activity.
 
 ### `ai:snapshots` entries
 
-- **A writes**, once per canvas: `XADD ai:snapshots MAXLEN ~ 10000 * room <id> team <a|b> round <n> word <word> seq <n> enqueuedAt <ms>`, only after `SET ai:pending:{id}:{team} 1 NX EX 5` succeeds. A canvas without strokes is not sent.
+- **A writes**, once per canvas: `XADD ai:snapshots MAXLEN ~ 10000 * room <id> team <a|b> round <n> seq <n> enqueuedAt <ms>`, only after `SET ai:pending:{id}:{team} 1 NX EX 5` succeeds. A canvas without strokes is not sent.
 - **Consumer group**: whoever starts first runs `XGROUP CREATE ai:snapshots ai-workers $ MKSTREAM`; both sides ignore `BUSYGROUP`.
 - **B processes** one entry:
   1. `XREADGROUP GROUP ai-workers <pod> COUNT 1 BLOCK 1000 STREAMS ai:snapshots >`.
   2. If the entry's `round` is not the room's current round, `XACK` and skip it (stale).
   3. `LRANGE room:{id}:strokes:{team} 0 -1`, rasterize (I3), run the model.
-  4. `PUBLISH room:{id}` the `ai_guess` envelope (below), with the entry's `team` and `target` = softmax probability of the entry's `word`.
+  4. `PUBLISH room:{id}` the `ai_guess` envelope (below), with the entry's `team`.
   5. `XACK`, then `DEL ai:pending:{id}:{team}`.
 - **Recovery (P2-5b)**: `XAUTOCLAIM` entries idle for more than 3 s. If an entry has been delivered more than twice (`XPENDING`), `XADD` it to `ai:dead` with a `reason`, `XACK` it and `DEL ai:pending:{id}:{team}` (D10).
 
@@ -129,7 +128,7 @@ All `room:{id}:*` keys get a 2 h TTL, refreshed on activity.
 
 ### Pub/Sub channel `room:{id}`
 
-Every message is an envelope `{"origin": "<component>/<pod>", "msg": <I1 server message>}`. Each game-server pod forwards `msg` to its own clients in that room: `stroke`, `clear` and `ai_guess` only to the players of `msg.team`; for an `ai_guess` it also sends `ai_progress` (the `target`) to the other team. Workers publish `ai_guess` this way. The owning game-server also compares the top guess `label` with the word (case-insensitive) and ends the round with `round_end reason=guessed winner=<team>`. The first matching `ai_guess` it handles wins; one channel keeps a single order, so there is no tie.
+Every message is an envelope `{"origin": "<component>/<pod>", "msg": <I1 server message>}`. Each game-server pod forwards `msg` to its own clients in that room: `stroke`, `clear` and `ai_guess` only to the players of `msg.team`. Workers publish `ai_guess` this way. The owning game-server also compares the top guess `label` with the word (case-insensitive) and ends the round with `round_end reason=guessed winner=<team>`. The first matching `ai_guess` it handles wins; one channel keeps a single order, so there is no tie.
 
 ## 4. I3 — Model contract (B internal: training ↔ worker)
 
@@ -224,9 +223,8 @@ Replaces decision 2 and bumps I1 to **`proto: 2`**. Shapes are in `contracts/`; 
 | Match | **5 rounds** per match (`matchRound` 1–5, `matchRounds` 5). After the 5th `round_end` the server sends `match_end`: the team with more points wins; equal points is a **tie** (`winner: null`), no extra round. The next round starts a new match with `teamScores` at 0. `round` keeps counting room-wide and never resets. |
 | Time | **30 s** per round (`durationMs` 30000), 5 s between rounds. |
 | Hidden canvas | A team never sees the other team's canvas: `stroke`, `clear`, `state.strokes` and `ai_guess` go to the drawer's team only. |
-| Opponent progress | The other team gets `ai_progress`: only the AI's confidence for the word on the opponent's canvas (no labels, no strokes), so players see when the opponent is close. |
 | Canvas choice | A `stroke` / `clear` always lands on the sender's team's canvas; the client cannot pick. |
-| AI | Each canvas is its own snapshot (`team` and `word` in `ai:snapshots`, `ai:pending:{id}:{team}`, `room:{id}:strokes:{team}`). The worker adds `target`. A room costs up to **two** inferences per snapshot interval: KEDA's threshold (P2-6b) and the load numbers (P3-3) must be re-estimated. |
+| AI | Each canvas is its own snapshot (`team` in `ai:snapshots`, `ai:pending:{id}:{team}`, `room:{id}:strokes:{team}`). A room costs up to **two** inferences per snapshot interval: KEDA's threshold (P2-6b) and the load numbers (P3-3) must be re-estimated. |
 | Limits | 8 players per room, at most 4 connected per team; 2000 strokes per canvas per round; `seq` stays one counter per room, so `lastSeq` replay is unchanged (a client simply never sees the other canvas's numbers). |
 
 ### Open questions (proposed answers; confirm or change)
@@ -242,6 +240,6 @@ Replaces decision 2 and bumps I1 to **`proto: 2`**. Shapes are in `contracts/`; 
 ### What changes (once approved)
 
 - `contracts/`: done in this proposal (schemas, fixtures, `validate.mjs`, tests).
-- A: game-server (teams, per-team fan-out, `ai_progress`, matches, per-team snapshots), `tools/fake-ai` (`team`, `target`), `docs/architecture.md` §2–§4, `AGENTS.md` §1.
-- B: `tools/mock-ws`, frontend (P1-4), AI worker (P1-3: per-team keys, `target`).
+- A: game-server (teams, per-team fan-out, matches, per-team snapshots), `tools/fake-ai` (`team`), `docs/architecture.md` §2–§4, `AGENTS.md` §1.
+- B: `tools/mock-ws`, frontend (P1-4), AI worker (P1-3: per-team keys).
 - C: k6 virtual players (`proto: 2`, both teams draw), KEDA threshold and load numbers.

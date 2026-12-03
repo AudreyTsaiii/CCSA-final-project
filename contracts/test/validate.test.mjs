@@ -124,7 +124,7 @@ test('an ai_guess published by a game-server fails', () => {
     addLine(d, 'fixtures/ai-pipeline.jsonl', {
       ch: 'pubsub',
       channel: 'room:demo-1',
-      msg: { origin: 'game-server/p', msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.1 }, { label: 'c', confidence: 0.1 }], target: 0.1 } },
+      msg: { origin: 'game-server/p', msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.1 }, { label: 'c', confidence: 0.1 }] } },
     }),
   );
   assert.equal(r.status, 1);
@@ -267,7 +267,7 @@ test('a lenient ai_guess out of order fails', () => {
       why: 'extra field, wrong order',
       ch: 'ws',
       dir: 's2c',
-      msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }], target: 0, model: 'v2' },
+      msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }], model: 'v2' },
     }),
   );
   assert.equal(r.status, 1);
@@ -300,7 +300,7 @@ test('guesses out of order fail', () => {
     addLine(d, 'fixtures/session-basic.jsonl', {
       ch: 'ws',
       dir: 's2c',
-      msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }], target: 0 },
+      msg: { type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: 'a', confidence: 0.1 }, { label: 'b', confidence: 0.5 }, { label: 'c', confidence: 0 }] },
     }),
   );
   assert.equal(r.status, 1);
@@ -389,12 +389,12 @@ test('length limits added by the contracts sit at their boundaries', async () =>
     assert.equal(v(file, name, make(max + 1)), false, `${name} at ${max + 1}`);
   };
   pair('ws-protocol.schema.json', 's2c_round_start', (n) => ({ type: 'round_start', round: 1, matchRound: 1, matchRounds: 5, word: s(n), durationMs: 1 }), 64);
-  const g = (n) => ({ type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: s(n), confidence: 1 }, { label: 'b', confidence: 0 }, { label: 'c', confidence: 0 }], target: 1 });
+  const g = (n) => ({ type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: s(n), confidence: 1 }, { label: 'b', confidence: 0 }, { label: 'c', confidence: 0 }] });
   pair('ws-protocol.schema.json', 's2c_ai_guess', g, 64);
   pair('ws-protocol.schema.json', 's2c_reconnect', (n) => ({ type: 'reconnect', reason: s(n) }), 200);
   pair('ws-protocol.schema.json', 's2c_error', (n) => ({ type: 'error', code: 'bad_message', message: s(n) }), 200);
   pair('ws-protocol.schema.json', 's2c_chat', (n) => ({ type: 'chat', by: P, name: 'A', text: s(n), ts: 1 }), 200);
-  pair('ai-stream.schema.json', 'deadEntry', (n) => ({ room: 'r', team: 'a', round: '1', word: 'cat', seq: '1', enqueuedAt: '1', reason: s(n) }), 200);
+  pair('ai-stream.schema.json', 'deadEntry', (n) => ({ room: 'r', team: 'a', round: '1', seq: '1', enqueuedAt: '1', reason: s(n) }), 200);
   pair('ws-protocol.schema.json', 'c2s_clear', (n) => ({ type: 'clear', cid: `${P}:${'1'.repeat(n)}` }), 15);
   assert.equal(v('ws-protocol.schema.json', 'c2s_clear', { type: 'clear', cid: `${P}:0` }), true);
 });
