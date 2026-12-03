@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DrawGuess</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <dialog id="join-dialog">
+      <form id="join-form" method="dialog">
+        <h1>DrawGuess</h1>
+        <label>Your name <input id="join-name" maxlength="20" required autocomplete="nickname" /></label>
+        <label>Room <input id="join-room" maxlength="32" required pattern="[a-z0-9-]{1,32}" /></label>
+        <p class="hint">Room: lowercase letters, digits and "-". Share the page link to play together; you join the smaller team.</p>
+        <button type="submit" class="primary">Join</button>
+      </form>
+    </dialog>
+
+    <header class="topbar">
+      <div class="brand">DrawGuess <span id="room-label" class="mono"></span></div>
+      <div class="scoreboard" aria-label="Score">
+        <div class="team-score team-a"><span id="name-a" class="mono">Team A</span><b id="score-a">0</b></div>
+        <div class="match">
+          <div class="mono muted small">Round <span id="match-round">–</span> / <span id="match-rounds">5</span></div>
+          <div id="dots" class="dots"></div>
+        </div>
+        <div class="team-score team-b"><b id="score-b">0</b><span id="name-b" class="mono">Team B</span></div>
+      </div>
+      <div class="status"><span id="status-dot" class="dot"></span><span id="status" class="mono">connecting</span></div>
+    </header>
+
+    <div id="ai-banner" class="banner" hidden>AI is busy — timer paused</div>
+
+    <main class="layout">
+      <section class="stage">
+        <div class="word-row">
+          <div>
+            <div class="mono muted label">Draw this</div>
+            <div id="word" class="word">…</div>
+          </div>
+          <div class="timer">
+            <div id="timer" class="clock">0:00</div>
+            <div class="bar"><div id="timer-bar"></div></div>
+            <div id="timer-tag" class="mono tag" hidden></div>
+          </div>
+        </div>
+
+        <div id="relay" class="relay" aria-label="Drawing order"></div>
+
+        <div class="canvas-wrap">
+          <div class="mono muted small canvas-label">Your team's canvas · the other team cannot see it</div>
+          <canvas id="canvas" aria-label="Your team's canvas"></canvas>
+          <div id="overlay" class="overlay" hidden><div id="overlay-text"></div></div>
+        </div>
+
+        <div id="watching" class="watching" hidden></div>
+        <div role="toolbar" aria-label="Drawing tools" id="tools" class="tools">
+          <div id="swatches" class="swatches"></div>
+          <label class="custom" title="Custom colour"><input id="custom-color" type="color" value="#141416" /></label>
+          <label class="width mono">Size <input id="width" type="range" min="1" max="20" value="4" /></label>
+          <button id="clear" type="button">Clear</button>
+        </div>
+
+        <button id="action" type="button" class="action" disabled>Waiting for the round</button>
+        <div id="action-hint" class="mono muted small center"></div>
+        <div id="pending" class="mono muted small center"></div>
+      </section>
+
+      <aside class="side">
+        <section class="card">
+          <div class="card-head"><span class="mono">AI result</span><span id="guess-note" class="mono muted"></span></div>
+          <div id="verdict" class="verdict">Nothing submitted yet</div>
+          <ol id="guesses" class="guesses"></ol>
+        </section>
+        <section class="card">
+          <div class="card-head"><span class="mono">Players</span></div>
+          <ul id="players" class="players"></ul>
+        </section>
+        <section class="card chat">
+          <div class="card-head"><span class="mono">Chat</span></div>
+          <ul id="chat-log" class="chat-log"></ul>
+          <form id="chat-form" class="chat-form">
+            <input id="chat-input" maxlength="200" placeholder="Say something…" autocomplete="off" />
+            <button type="submit">Send</button>
+          </form>
+        </section>
+      </aside>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
