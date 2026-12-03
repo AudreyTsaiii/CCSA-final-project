@@ -212,7 +212,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       conn.round = msg.round ?? conn.round;
       conn.phase = 'between';
     }
-    if (msg.type === 'match_end') conn.phase = 'waiting'; // back in the lobby (stage 1: the next round still starts by itself)
+    if (msg.type === 'match_end') conn.phase = 'waiting'; // back in the lobby
   }
   // Every players message carries each listed player's team as Redis has it: the pod's filter follows.
   function followTeams(entry: RoomEntry, msg: ServerMsg) {

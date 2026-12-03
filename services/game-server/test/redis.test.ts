@@ -1362,6 +1362,44 @@ test('P2-5a: an earlier snapshot left unanswered by an outage keeps its chance: 
   }
 });
 
+test('two pods with the fake AI: both pods judge every ai_guess, the round still ends once (one round_end, +1 once)', { skip }, async () => {
+  const fakeAi = '../../../tools/fake-ai/src/fake-ai.js';
+  const { startFakeAi } = (await import(fakeAi)) as {
+    startFakeAi: (o: object) => { ready: Promise<void>; stop: () => Promise<void> };
+  };
+  await setHeartbeat(false);
+  const ai = startFakeAi({ redisUrl: url, keyPrefix: prefix, pCorrect: 1, pod: `${POD}-ai2` });
+  await ai.ready;
+  try {
+    await waitForFakeBeat();
+    await withServer({ aiDelayMs: 300, snapshotIntervalMs: 200, breakMs: 60_000 }, (srv1) =>
+      withServer({ pod: `${POD}-2`, aiDelayMs: 300, snapshotIntervalMs: 200, breakMs: 60_000 }, async (srv2) => {
+        // a (pod 1), b (pod 2), a2 (pod 2), b2 (pod 1): each team on both pods
+        const watch = await watchEnvelopes();
+        try {
+          const { cs, ids } = await playing([srv1.port, srv2.port, srv2.port, srv1.port], 'two-pods', 4);
+          cs[0]!.send(stroke(ids[0]!, 1));
+          const end = await cs[1]!.waitFor((m) => m.type === 'round_end', 4000);
+          assert.deepEqual([end.reason, end.winner, end.teamScores], ['guessed', 'a', { a: 1, b: 0 }]);
+          await sleep(500); // any duplicate would have been published by now
+          const ends = watch.seen.filter((e) => (e as { msg?: { type?: string } }).msg?.type === 'round_end');
+          assert.equal(ends.length, 1, 'round_end published once on the channel');
+          assert.deepEqual(await redis.hmget(`${prefix}room:two-pods:state`, 'scoreA', 'scoreB', 'phase'), ['1', '0', 'between']);
+          const teamOf = new Map([[ids[0], 'a'], [ids[1], 'b'], [ids[2], 'a'], [ids[3], 'b']]);
+          for (const sc of end.scores as { playerId: string; delta: number }[]) assert.equal(sc.delta, teamOf.get(sc.playerId) === 'a' ? 1 : 0, sc.playerId);
+          for (const c of cs) assert.equal(c.got.filter((m) => m.type === 'round_end').length, 1);
+          for (const c of cs) c.close();
+        } finally {
+          watch.close();
+        }
+      }),
+    );
+  } finally {
+    await ai.stop();
+    await setHeartbeat(true);
+  }
+});
+
 test('P2-5a: an ai:last_ok that is not a string counts as no heartbeat (circuit open)', { skip }, async () => {
   await setHeartbeat(false);
   try {
@@ -1423,8 +1461,18 @@ test('HTTP: healthz, readyz, metrics names, /internal/rooms; ping every 2 s', { 
     const pa = pa0!;
     a.send(stroke(pa, 1));
     await a.waitFor((m) => m.type === 'stroke');
-    const rooms = (await (await get('/internal/rooms')).json()) as { activeRooms: number };
+    const rooms = (await (await get('/internal/rooms')).json()) as { activeRooms: number; activeCanvases: number };
     assert.ok(rooms.activeRooms >= 1, JSON.stringify(rooms));
+    assert.deepEqual(Object.keys(rooms).sort(), ['activeCanvases', 'activeRooms']); // contracts services.schema.json internalRooms
+    assert.ok(Number.isInteger(rooms.activeCanvases) && rooms.activeCanvases >= 0);
+    // the match is counted (2 canvases) from its start; a lobby is not
+    assert.ok(await redis.zscore(`${prefix}rooms:playing`, 'http'));
+    assert.ok(rooms.activeCanvases >= 2 && rooms.activeCanvases % 2 === 0, JSON.stringify(rooms));
+    const lobby = await client(srv.port);
+    await lobby.join('http-lobby', pid(), 'L');
+    await sleep(2200); // a presence refresh
+    assert.equal(await redis.zscore(`${prefix}rooms:playing`, 'http-lobby'), null);
+    lobby.close();
     const text = await (await get('/metrics')).text();
     for (const n of ['drawguess_ws_connections', 'drawguess_rooms_active', 'drawguess_stroke_fanout_seconds_bucket', 'drawguess_reconnects_total', 'drawguess_rounds_interrupted_total', 'drawguess_ai_circuit_open']) {
       assert.ok(text.includes(n), `missing ${n}`);
@@ -1478,6 +1526,7 @@ test('a match is 5 rounds: the last round_end is followed by players, then match
     assert.deepEqual([msgs[i - 2]?.type, msgs[i - 2]?.round, msgs[i - 1]?.type], ['round_end', 5, 'players']);
     assert.equal(a.got.filter((m) => m.type === 'round_end').length, 5);
     assert.deepEqual(listed(msgs[i + 1]!).map((p) => [p.score, p.ready]), [[0, false], [0, false]]); // the lobby
+    assert.equal(await redis.zscore(`${prefix}rooms:playing`, 'match'), null); // no longer counted in activeCanvases
     await sleep(800); // longer than a break: no round starts by itself
     assert.equal(a.got.filter((m) => m.type === 'round_start').length, 5);
     const late = await client(srv.port);

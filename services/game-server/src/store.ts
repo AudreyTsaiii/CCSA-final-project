@@ -4,10 +4,13 @@
 // matter which pod runs them (the owner lease only avoids duplicate work).
 //
 // Keys (all under keyPrefix, which is empty outside tests; R3):
-//   room:{id}:state      hash  round word phase deadlineMs paused pausedLeftMs startedAt matchRound
-//                              scoreA scoreB, and per team t (a, b): base_t (seq of the canvas'
-//                              round start / last clear), chg_t (seq of its last stroke or clear),
-//                              pts_t (points on the canvas now)
+//   room:{id}:state      hash  round word phase (waiting | drawing | between) deadlineMs paused
+//                              pausedLeftMs startedAt matchRound scoreA scoreB lastSeen (abandoned
+//                              match) lastHost lastN (host change), and per team t (a, b): base_t
+//                              (seq of the canvas' round start / last clear), chg_t (seq of its last
+//                              stroke or clear), pts_t (points on the canvas now), snap_t snapAt_t
+//                              pend_t pendGone_t corr_t (snapshots and judging, see JUDGING)
+//   room:{id}:roster     hash  playerId -> team, the match's players (from start to match end)
 //   room:{id}:strokes:t  list  one JSON per stroke on team t's canvas (strokeRecord, I2)
 //   room:{id}:seq        counter, never reset while the room exists (strokes, clears)
 //   room:{id}:players    hash  playerId -> {"name","team","ready","since"} (team '' = watching;
@@ -18,6 +21,7 @@
 //   room:{id}:cids       set   cids seen this round (D5)
 //   room:{id}:owner      string PX 3000, the pod driving the timer
 //   rooms:active         zset  room -> last activity ms (I5)
+//   rooms:playing        zset  room -> last presence refresh ms while a match runs (activeCanvases, I5)
 //   ai:pending:{id}:{t}, ai:snapshots, ai:last_ok (I2; ai:last_ok is only read)
 // All room keys expire after 2 h without activity; a room with connected players is kept
 // alive by the presence refresh (every 2 s), even when nobody draws.
@@ -132,6 +136,7 @@ end
 local function to_lobby(k, now, staleMs, perTeam)
   redis.call('HSET', k.state, 'phase', 'waiting') -- paused stays: it follows the AI circuit (P2-5a)
   redis.call('DEL', k.roster)
+  redis.call('ZREM', k.playing, k.room) -- activeCanvases at once, not at the next presence refresh
   local list = connected_records(k, now, staleMs)
   local count = {a = 0, b = 0}
   for _, e in ipairs(list) do
@@ -181,10 +186,10 @@ end
 // match nobody is connected to for ABANDONED_MS goes back to the lobby first. A new room starts
 // in the lobby (round 0). Every (re)join is not ready. Publishes the players list. Returns
 // {'ok', team or ''} or {'full'}.
-// KEYS state players conn seq active strokes_a strokes_b cids token roster ; ARGV playerId name now
-// staleMs maxPlayers ttl room token maxPerTeam channel origin abandonedMs
+// KEYS state players conn seq active strokes_a strokes_b cids token roster playing ; ARGV playerId name
+// now staleMs maxPlayers ttl room token maxPerTeam channel origin abandonedMs
 const LUA_JOIN = `${EXPIRE_ALL}${COMMON}
-local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[10]}
+local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[10], playing = KEYS[11], room = ARGV[7]}
 local id, now, staleMs = ARGV[1], tonumber(ARGV[3]), tonumber(ARGV[4])
 local maxPlayers, perTeam, channel, origin = tonumber(ARGV[5]), tonumber(ARGV[9]), ARGV[10], ARGV[11]
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now - staleMs)
@@ -252,8 +257,9 @@ return {'ok', team}
 // room; a watcher needs a seat besides the roster's). The score is the time the client was last
 // heard. Notes the room as seen (abandoned-match check) and publishes the players list when it
 // changed (a player back, or the host / connected count changed: e.g. the host's seat expired).
-// KEYS conn token players state roster ; ARGV now staleMs maxPlayers maxPerTeam channel origin,
-// then (playerId, token, lastHeardMs) triples. Returns 'r:<token>' for a connection whose seat a
+// Also keeps rooms:playing (activeCanvases, I5): the room while a match runs, removed in the lobby.
+// KEYS conn token players state roster playing ; ARGV now staleMs maxPlayers maxPerTeam channel origin
+// room, then (playerId, token, lastHeardMs) triples. Returns 'r:<token>' for a connection whose seat a
 // newer connection of the same player took (replaced) and 'l:<token>' for one whose seat is gone
 // (no token or no player record: freed elsewhere or data lost) or expired while the room filled up.
 const LUA_RENEW = `${COMMON}
@@ -286,7 +292,7 @@ local function has_seat(team, id)
   return seats < tonumber(ARGV[3])
 end
 local out, changed = {}, false
-for i = 7, #ARGV, 3 do
+for i = 8, #ARGV, 3 do
   local id, tok, heard = ARGV[i], ARGV[i + 1], ARGV[i + 2]
   local cur = redis.call('HGET', KEYS[2], id)
   local rec = redis.call('HGET', KEYS[3], id)
@@ -311,6 +317,7 @@ end
 if phase then
   local list = connected_records(k, now, staleMs)
   if #list > 0 then redis.call('HSET', KEYS[4], 'lastSeen', now) end -- nobody here: the abandoned-match clock runs
+  if phase == 'drawing' or phase == 'between' then redis.call('ZADD', KEYS[6], now, ARGV[7]) else redis.call('ZREM', KEYS[6], ARGV[7]) end
   local was = redis.call('HMGET', KEYS[4], 'lastHost', 'lastN')
   if changed or (host_of(list) or '') ~= (was[1] or '') or tostring(#list) ~= (was[2] or '') then
     publish_players(k, now, staleMs, ARGV[5], ARGV[6])
@@ -437,13 +444,13 @@ return 1
 //          match starts (round r+1, match round 1, scores 0); frozen: the AI is down (the round
 //          starts paused). Publishes players, then round_start.
 // Returns 1 when done; -2 no room; -3 / -4 as for strokes.
-// KEYS state players conn token roster seq cids strokes_a strokes_b pend_a pend_b ; ARGV action
+// KEYS state players conn token roster seq cids strokes_a strokes_b pend_a pend_b playing ; ARGV action
 // playerId token now staleMs channel origin value word1 roundMs aiDelayMs (unused: 0) matchRounds
-// maxPerTeam ttl word2 (start takes the word that is not the last round's). A match started while
+// maxPerTeam ttl word2 room (start takes the word that is not the last round's). A match started while
 // the room is paused (the AI is down, P2-5a) starts frozen.
 const LUA_LOBBY = `${EXPIRE_ALL}${COMMON}${NEW_ROUND}${SEAT}
 local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[5], seq = KEYS[6], cids = KEYS[7], strokes_a = KEYS[8], strokes_b = KEYS[9],
-  pend_a = KEYS[10], pend_b = KEYS[11]}
+  pend_a = KEYS[10], pend_b = KEYS[11], playing = KEYS[12], room = ARGV[17]}
 local action, id, now, staleMs, channel, origin = ARGV[1], ARGV[2], tonumber(ARGV[4]), tonumber(ARGV[5]), ARGV[6], ARGV[7]
 if redis.call('EXISTS', KEYS[1]) == 0 then return -2 end
 local held = seat(KEYS[4], KEYS[3], id, ARGV[3])
@@ -484,6 +491,7 @@ elseif action == 'start' then
   end
   local r = tonumber(redis.call('HGET', KEYS[1], 'round') or '0') + 1
   redis.call('HSET', KEYS[1], 'matchRound', 0, 'scoreA', 0, 'scoreB', 0, 'lastSeen', now)
+  redis.call('ZADD', KEYS[12], now, ARGV[17]) -- activeCanvases at once
   publish_players(k, now, staleMs, channel, origin)
   local word = ARGV[9]
   if word == redis.call('HGET', KEYS[1], 'word') then word = ARGV[16] end
@@ -590,11 +598,11 @@ end
 //      changed since the last snapshot, has no snapshot waiting, and its next slot (every
 //      intervalMs) has come: SET ai:pending:{id}:{t} <seq> NX EX 5, XADD ai:snapshots;
 //   4. settle.
-// KEYS state players conn roster pend_a pend_b strokes_a strokes_b stream ; ARGV now holding
+// KEYS state players conn roster pend_a pend_b strokes_a strokes_b stream playing ; ARGV now holding
 // breakMs staleMs channel origin ttl matchRounds maxPerTeam room roundMs aiDelayMs intervalMs graceMs.
 // Returns {'end', round_end JSON, startedAt} when the round ended, else {'ok', snapshots sent}.
 const LUA_TICK = `${EXPIRE_ALL}${COMMON}${JUDGING}
-local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[4], pend_a = KEYS[5], pend_b = KEYS[6]}
+local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[4], pend_a = KEYS[5], pend_b = KEYS[6], playing = KEYS[10], room = ARGV[10]}
 local now, staleMs, channel, origin = tonumber(ARGV[1]), tonumber(ARGV[4]), ARGV[5], ARGV[6]
 local st, T = load_round(k)
 if st.phase ~= 'drawing' then return {'ok', 0} end
@@ -661,10 +669,10 @@ return {'ok', sent}
 // round's drawing phase and, unless paused, before the deadline (timeouts are the owner's). The
 // snapshot it answers stops waiting; it counts when it saw the canvas after the round start /
 // last clear (base < seq <= chg) and its top label equals the word (trimmed, case-insensitive).
-// KEYS state players conn roster pend_a pend_b ; ARGV team round seq label now breakMs staleMs
-// channel origin ttl matchRounds maxPerTeam. Returns {'end', round_end JSON, startedAt} or {'ok'}.
+// KEYS state players conn roster pend_a pend_b playing ; ARGV team round seq label now breakMs staleMs
+// channel origin ttl matchRounds maxPerTeam room. Returns {'end', round_end JSON, startedAt} or {'ok'}.
 const LUA_JUDGE = `${EXPIRE_ALL}${COMMON}${JUDGING}
-local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[4], pend_a = KEYS[5], pend_b = KEYS[6]}
+local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[4], pend_a = KEYS[5], pend_b = KEYS[6], playing = KEYS[7], room = ARGV[13]}
 local t, now = ARGV[1], tonumber(ARGV[5])
 if not is_team(t) then return {'ok'} end
 local st, T = load_round(k)
@@ -836,6 +844,7 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     pending: (r: string, t: Team) => `${P}ai:pending:${r}:${t}`,
     channel: (r: string) => `${P}room:${r}`,
     active: `${P}rooms:active`,
+    playing: `${P}rooms:playing`,
     stream: `${P}ai:snapshots`,
     lastOk: `${P}ai:last_ok`,
   };
@@ -846,17 +855,17 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
   // it was disconnected are lost, so the caller asks its clients to reconnect (replay).
   const sub = new Redis(opts.redisUrl, { lazyConnect: true, connectionName: `${opts.pod}:sub` });
   const scripts: Record<string, [string, number]> = {
-    joinRoom: [LUA_JOIN, 10],
+    joinRoom: [LUA_JOIN, 11],
     leaveRoom: [LUA_LEAVE, 5],
-    renewSeats: [LUA_RENEW, 5],
+    renewSeats: [LUA_RENEW, 6],
     playerList: [LUA_PLAYERS, 4],
-    lobby: [LUA_LOBBY, 11],
+    lobby: [LUA_LOBBY, 12],
     snapshot: [LUA_SNAPSHOT, 5],
     addStroke: [LUA_STROKE, 9],
     clearCanvas: [LUA_CLEAR, 9],
     chat: [LUA_CHAT, 2],
-    tick: [LUA_TICK, 9],
-    judge: [LUA_JUDGE, 6],
+    tick: [LUA_TICK, 10],
+    judge: [LUA_JUDGE, 7],
     startRound: [LUA_START, 7],
     pause: [LUA_PAUSE, 1],
     resume: [LUA_RESUME, 3],
@@ -888,7 +897,7 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     // Takes the seat: a team in the lobby (T1), the roster team during a match, else watching
     // (team null). Publishes the players list.
     async join(room: string, playerId: string, name: string, token: string, now: number): Promise<{ result: 'ok'; team: Team | null } | { result: 'full' }> {
-      const r = (await cmd.joinRoom(k.state(room), k.players(room), k.conn(room), k.seq(room), k.active, k.strokes(room, 'a'), k.strokes(room, 'b'), k.cids(room), k.token(room), k.roster(room),
+      const r = (await cmd.joinRoom(k.state(room), k.players(room), k.conn(room), k.seq(room), k.active, k.strokes(room, 'a'), k.strokes(room, 'b'), k.cids(room), k.token(room), k.roster(room), k.playing,
         playerId, name, now, opts.staleMs, MAX_PLAYERS, ROOM_TTL_S, room, token, MAX_PER_TEAM, k.channel(room), origin, opts.abandonedMs)) as string[];
       return r[0] === 'ok' ? { result: 'ok', team: r[1] === 'a' || r[1] === 'b' ? r[1] : null } : { result: 'full' };
     },
@@ -899,8 +908,8 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     // The lobby: 1 done; -2 no room; -3 / -4 seat (as addStroke); -7 not in the lobby
     // (match_in_progress); -8 team_full; -9 not_host; -10 not_ready. words / roundMs / frozen: for start.
     async lobby(room: string, action: 'team' | 'ready' | 'start', playerId: string, token: string, now: number, value: string, words: [string, string], roundMs: number): Promise<number> {
-      return Number(await cmd.lobby(k.state(room), k.players(room), k.conn(room), k.token(room), k.roster(room), k.seq(room), k.cids(room), k.strokes(room, 'a'), k.strokes(room, 'b'), k.pending(room, 'a'), k.pending(room, 'b'),
-        action, playerId, token, now, opts.staleMs, k.channel(room), origin, value, words[0], roundMs, opts.aiDelayMs, '0', MATCH_ROUNDS, MAX_PER_TEAM, ROOM_TTL_S, words[1]));
+      return Number(await cmd.lobby(k.state(room), k.players(room), k.conn(room), k.token(room), k.roster(room), k.seq(room), k.cids(room), k.strokes(room, 'a'), k.strokes(room, 'b'), k.pending(room, 'a'), k.pending(room, 'b'), k.playing,
+        action, playerId, token, now, opts.staleMs, k.channel(room), origin, value, words[0], roundMs, opts.aiDelayMs, '0', MATCH_ROUNDS, MAX_PER_TEAM, ROOM_TTL_S, words[1], room));
     },
     // Everything a `state` message needs for a player, read in one script: the player's team now
     // (null: watching) and only that team's canvas. Strokes stay raw JSON strings.
@@ -922,9 +931,9 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     // their own seats) and keeps every key of the room alive. Returns the tokens of connections
     // whose seat a newer connection of the same player took, and of those that lost it.
     async renew(room: string, conns: { playerId: string; token: string; lastHeard: number }[], now: number) {
-      const args: (string | number)[] = [now, opts.staleMs, MAX_PLAYERS, MAX_PER_TEAM, k.channel(room), origin];
+      const args: (string | number)[] = [now, opts.staleMs, MAX_PLAYERS, MAX_PER_TEAM, k.channel(room), origin, room];
       for (const c of conns) args.push(c.playerId, c.token, c.lastHeard);
-      const out = (await cmd.renewSeats(k.conn(room), k.token(room), k.players(room), k.state(room), k.roster(room), ...args)) as string[];
+      const out = (await cmd.renewSeats(k.conn(room), k.token(room), k.players(room), k.state(room), k.roster(room), k.playing, ...args)) as string[];
       const m = cmd.multi();
       for (const key of roomKeys(room)) m.expire(key, ROOM_TTL_S);
       m.zadd(k.active, now, room);
@@ -977,14 +986,14 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     // deadline (holding: the AI circuit has not decided yet), snapshots. Returns the round_end
     // (already published) and the round's start time when the round ended.
     async tick(room: string, now: number, holding: boolean, breakMs: number, roundMs: number, intervalMs: number, graceMs: number) {
-      const r = (await cmd.tick(k.state(room), k.players(room), k.conn(room), k.roster(room), k.pending(room, 'a'), k.pending(room, 'b'), k.strokes(room, 'a'), k.strokes(room, 'b'), k.stream,
+      const r = (await cmd.tick(k.state(room), k.players(room), k.conn(room), k.roster(room), k.pending(room, 'a'), k.pending(room, 'b'), k.strokes(room, 'a'), k.strokes(room, 'b'), k.stream, k.playing,
         now, holding ? '1' : '0', breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, MATCH_ROUNDS, MAX_PER_TEAM, room, roundMs, opts.aiDelayMs, intervalMs, graceMs)) as [string, string | number, string?];
       return r[0] === 'end' ? { ended: { msg: JSON.parse(String(r[1])) as RoundEnd, startedAt: Number(r[2]) }, sent: 0 } : { ended: null, sent: Number(r[1]) };
     },
     // An ai_guess (any pod; LUA_JUDGE). Returns the round_end when it ended the round.
     async judge(room: string, team: string, round: number, seq: number, label: string, now: number, breakMs: number) {
-      const r = (await cmd.judge(k.state(room), k.players(room), k.conn(room), k.roster(room), k.pending(room, 'a'), k.pending(room, 'b'),
-        team, round, seq, label, now, breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, MATCH_ROUNDS, MAX_PER_TEAM)) as string[];
+      const r = (await cmd.judge(k.state(room), k.players(room), k.conn(room), k.roster(room), k.pending(room, 'a'), k.pending(room, 'b'), k.playing,
+        team, round, seq, label, now, breakMs, opts.staleMs, k.channel(room), origin, ROOM_TTL_S, MATCH_ROUNDS, MAX_PER_TEAM, room)) as string[];
       return r[0] === 'end' ? { msg: JSON.parse(r[1]!) as RoundEnd, startedAt: Number(r[2]) } : null;
     },
     // The next round after the break (never while paused: the break waits for the AI).
@@ -998,12 +1007,18 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     async release(room: string) {
       await cmd.release(k.owner(room), opts.pod);
     },
-    // I5: rooms with activity in the last 60 s; also forgets rooms idle for longer than the TTL.
+    // I5: rooms with activity in the last 60 s (pruneActive forgets older ones).
     async activeRooms(now: number): Promise<number> {
       return cmd.zcount(k.active, now - 60_000, '+inf');
     },
+    // I5 activeCanvases (KEDA, ADR-008): two canvases per room playing a match: added at start,
+    // removed when it goes back to the lobby, refreshed by presence; a room whose players all left
+    // drops out within 60 s.
+    async activeCanvases(now: number): Promise<number> {
+      return 2 * (await cmd.zcount(k.playing, now - 60_000, '+inf'));
+    },
     async pruneActive(now: number) {
-      await cmd.zremrangebyscore(k.active, '-inf', now - ROOM_TTL_S * 1000);
+      await cmd.multi().zremrangebyscore(k.active, '-inf', now - ROOM_TTL_S * 1000).zremrangebyscore(k.playing, '-inf', now - 60_000).exec();
     },
     async quit() {
       await Promise.allSettled([cmd.quit(), sub.quit()]);

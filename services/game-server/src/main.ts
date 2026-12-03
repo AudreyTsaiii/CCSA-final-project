@@ -58,8 +58,9 @@ export async function startServer(cfg: Config, log: Log) {
       return;
     }
     if (path === '/internal/rooms') {
-      store.activeRooms(Date.now()).then(
-        (n) => reply(200, JSON.stringify({ activeRooms: n }), 'application/json'),
+      const now = Date.now();
+      Promise.all([store.activeRooms(now), store.activeCanvases(now)]).then(
+        ([activeRooms, activeCanvases]) => reply(200, JSON.stringify({ activeRooms, activeCanvases }), 'application/json'),
         () => reply(503, JSON.stringify({ error: 'redis unavailable' }), 'application/json'),
       );
       return;
