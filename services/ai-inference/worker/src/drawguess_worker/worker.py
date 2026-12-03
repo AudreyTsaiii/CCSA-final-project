@@ -2,6 +2,12 @@
 
 Team mode (proto 2): one entry per submission, with the team; the worker reads that team's
 canvas and keeps only the strokes drawn before the submission (seq smaller than the entry's).
+
+Recovery (P2-5b, D10): every claim_interval_s the worker XAUTOCLAIMs entries that stayed
+unacknowledged for claim_idle_ms (their worker died or hangs). Before running a claimed entry it
+reads the delivery count (XPENDING): past max_deliveries the entry is a poison snapshot that
+crashed every worker that tried it, so it goes to ai:dead with a reason, is XACKed and its
+ai:pending flag deleted, without running it again.
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ LAST_OK = "ai:last_ok"
 LAST_OK_TTL_S = 10
 ROOM_RE_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 TEAMS = ("a", "b")
+SNAPSHOT_FIELDS = ("room", "team", "round", "seq", "enqueuedAt")
 
 
 def _room_ok(room: str | None) -> bool:
@@ -61,6 +68,7 @@ class Worker:
         # One inference thread: the event loop stays free for the heartbeat and Redis (P0-5),
         # and ONNX Runtime uses intra_op_threads cores (D12).
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="onnx")
+        self._claim_cursor = "0-0"
 
     @property
     def ready(self) -> bool:
@@ -126,23 +134,84 @@ class Worker:
         )
         return "guessed"
 
+    async def handle(self, entry_id: str, fields: dict[str, str]) -> str:
+        """process() with its failures contained: a Redis or model error leaves the entry
+        pending (not XACKed), for recovery by reclaim(). Returns the outcome."""
+        try:
+            return await self.process(entry_id, fields)
+        except (RedisConnectionError, RedisTimeoutError, OSError) as e:
+            self.redis_ok = False
+            self.log.warn("redis lost mid-entry; left pending", id=entry_id, error=str(e))
+        except Exception as e:  # noqa: BLE001 (model or data error: keep consuming)
+            self.log.error("snapshot failed; left pending", id=entry_id,
+                           room=fields.get("room"), team=fields.get("team"), error=repr(e))
+        return "failed"
+
+    async def reclaim(self) -> list[tuple[str, str]]:
+        """One XAUTOCLAIM pass (count 10). Returns (entry id, outcome) per claimed entry.
+        Redis errors propagate to consume(), which backs off."""
+        resp = await self.r.xautoclaim(
+            self.cfg.stream, self.cfg.group, self.cfg.pod,
+            min_idle_time=self.cfg.claim_idle_ms, start_id=self._claim_cursor, count=10,
+        )
+        self._claim_cursor = resp[0] or "0-0"  # "0-0": the whole pending list was scanned
+        done = []
+        for entry_id, fields in resp[1]:
+            if not fields:  # deleted from the stream while pending (Redis < 7 returns it)
+                await self.r.xack(self.cfg.stream, self.cfg.group, entry_id)
+                continue
+            pend = await self.r.xpending_range(
+                self.cfg.stream, self.cfg.group, min=entry_id, max=entry_id, count=1)
+            deliveries = int(pend[0]["times_delivered"]) if pend else 1
+            self.log.warn("claimed an abandoned snapshot", id=entry_id, room=fields.get("room"),
+                          team=fields.get("team"), deliveries=deliveries)
+            if deliveries > self.cfg.max_deliveries:
+                await self.dead_letter(entry_id, fields, deliveries)
+                done.append((entry_id, "dead"))
+            else:
+                done.append((entry_id, await self.handle(entry_id, fields)))
+        return done
+
+    async def dead_letter(self, entry_id: str, fields: dict[str, str], deliveries: int) -> None:
+        """XADD ai:dead (the entry's fields + reason), XACK, DEL its ai:pending flag."""
+        room, team = fields.get("room"), fields.get("team")
+        ok = _room_ok(room) and team in TEAMS
+        reason = f"delivered {deliveries} times without XACK"
+        if all(fields.get(k) for k in SNAPSHOT_FIELDS):
+            dead = {k: fields[k] for k in SNAPSHOT_FIELDS}
+            await self.r.xadd(self.cfg.dead_stream, {**dead, "reason": reason},
+                              maxlen=10_000, approximate=True)
+        await self._done(entry_id, room if ok else None, team if ok else None)
+        self.log.error("snapshot dead-lettered", id=entry_id, room=room, team=team,
+                       round=fields.get("round"), seq=fields.get("seq"), reason=reason)
+
     async def _done(self, entry_id: str, room: str | None, team: str | None) -> None:
         await self.r.xack(self.cfg.stream, self.cfg.group, entry_id)
         if room and team:
             await self.r.delete(f"ai:pending:{room}:{team}")
 
     async def consume(self) -> None:
-        """XREADGROUP loop until stopping. The entry in hand is always finished first."""
+        """XREADGROUP loop until stopping, with an XAUTOCLAIM pass every claim_interval_s.
+        The entry in hand is always finished first."""
         group_ready = False
         backoff = 0.25
+        loop = asyncio.get_running_loop()
+        next_claim = 0.0
+        # Wake up at least as often as reclaim() is due, also when the stream is quiet.
+        block_ms = min(self.cfg.block_ms, max(1, int(self.cfg.claim_interval_s * 1000)))
         while not self.stopping:
             try:
                 if not group_ready:  # Redis may come up after the worker: retried like reads
                     await self.ensure_group()
                     group_ready = True
+                if loop.time() >= next_claim:
+                    next_claim = loop.time() + self.cfg.claim_interval_s
+                    await self.reclaim()
+                    if self.stopping:
+                        break
                 resp = await self.r.xreadgroup(
                     self.cfg.group, self.cfg.pod, {self.cfg.stream: ">"},
-                    count=1, block=self.cfg.block_ms,
+                    count=1, block=block_ms,
                 )
                 backoff = 0.25
             except ResponseError as e:
@@ -158,15 +227,7 @@ class Worker:
                 continue
             for _stream, entries in resp or []:
                 for entry_id, fields in entries:
-                    try:
-                        await self.process(entry_id, fields)
-                    except (RedisConnectionError, RedisTimeoutError, OSError) as e:
-                        self.redis_ok = False
-                        self.log.warn("redis lost mid-entry; left pending", id=entry_id,
-                                      error=str(e))
-                    except Exception as e:  # noqa: BLE001 (model or data error: keep consuming)
-                        self.log.error("snapshot failed; left pending", id=entry_id,
-                                       room=fields.get("room"), error=repr(e))
+                    await self.handle(entry_id, fields)
 
     async def heartbeat(self) -> None:
         """SET ai:last_ok <ms> EX 10 every second, also when idle (A's circuit breaker)."""

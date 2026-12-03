@@ -27,6 +27,13 @@ class Config:
     block_ms: int = 1000
     heartbeat_s: float = 1.0
     queue_metric_s: float = 2.0
+    # Recovery (P2-5b, D10): entries another worker read but did not XACK for claim_idle_ms
+    # (it crashed or hangs) are taken over; one delivered more than max_deliveries times is
+    # dead-lettered to dead_stream instead of being run again.
+    claim_idle_ms: int = 3000
+    claim_interval_s: float = 0.25
+    max_deliveries: int = 2
+    dead_stream: str = "ai:dead"
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:

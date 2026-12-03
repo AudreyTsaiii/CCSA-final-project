@@ -1,4 +1,4 @@
-# ai-inference worker (P1-3)
+# ai-inference worker (P1-3, P2-5b)
 
 Consumer of the `ai:snapshots` Redis stream (group `ai-workers`). Team mode (proto 2): one entry per **submission**, with its `team`. The worker reads that team's canvas `room:{id}:strokes:{team}`, keeps the strokes with a `seq` smaller than the entry's (the canvas as it was when submitted), rasterizes them with the shared `drawguess_raster` (I3), runs the ONNX model, publishes the top 3 as an `ai_guess` envelope (with `team`, `seq` = the submission's) on `room:{id}`, `XACK`s and `DEL ai:pending:{id}:{team}`. Every second it refreshes `ai:last_ok`, also when idle (the game-server's circuit breaker). Contracts: `contracts/ai-stream.schema.json`, `contracts/model.md`, `contracts/services.md`; steps in `docs/phase-0.5-design.md` §3.
 
@@ -30,12 +30,22 @@ MODEL_PATH=../training/data/runs/<run>/model.onnx PORT=18080 uv run python -m dr
 | Entry for the current round | Guess published, `XACK`, `DEL ai:pending:{id}:{team}`, `drawguess_ai_snapshots_processed_total` +1 |
 | Stale entry (`round` is not `room:{id}:state` `round`) | `XACK` and `DEL ai:pending:{id}:{team}` without a guess, so the next round's submission is not blocked for 5 s |
 | Malformed entry (bad room, team not `a`/`b`, bad round or seq) | Logged, `XACK` |
-| Model or Redis error during an entry | Logged; the entry is **not** `XACK`ed and stays pending for recovery (`XAUTOCLAIM`, dead letters: P2-5b) |
+| Model or Redis error during an entry | Logged; the entry is **not** `XACK`ed and stays pending; any worker (this one included) takes it over after 3 s (below) |
+| Entry left unacknowledged for 3 s (its worker crashed, hangs, or failed on it) | Taken over with `XAUTOCLAIM` (checked every 0.25 s, 10 per pass) and processed, logged `claimed an abandoned snapshot` with its delivery count |
+| Entry delivered more than twice (a poison snapshot that crashed every worker that tried it) | Not run again: `XADD ai:dead` with its fields and `reason` `delivered N times without XACK` (`MAXLEN ~ 10000`), `XACK`, `DEL ai:pending:{id}:{team}` so the team can submit again; logged `snapshot dead-lettered` at `error` |
 | Redis unreachable (also at start) | Retries with backoff 0.25 s → 5 s; `/readyz` 503 until the heartbeat succeeds |
 | SIGTERM | `/readyz` 503, the entry in hand is finished, exit 0 (within the 25 s budget) |
 
 Inference runs in one worker thread so the event loop keeps the heartbeat and probes alive (P0-5). `drawguess_ai_queue_pending` = entries delivered but not acknowledged plus entries not yet delivered (`XINFO GROUPS` `pending` + `lag`), polled every 2 s. Measured with the trained model: rasterize + model **1.1 ms** median per snapshot on the lab host, one thread.
 
+## Recovery (P2-5b, D10)
+
+A worker that dies with a submission in hand leaves it unacknowledged in the group's pending list. Every worker runs `XAUTOCLAIM ai:snapshots ai-workers <pod> 3000` every 0.25 s and runs what it claims, unless `XPENDING` says the entry was delivered more than twice: then it is dead-lettered as above, so one bad snapshot cannot take down every replica in turn. The pod's memory limit (chart `aiInference.resources.limits.memory`, 512 Mi) makes a snapshot that exhausts memory kill only that pod.
+
+Timing: the guess for the submission that was in the dead worker's hands arrives **3.0–3.3 s** after it was delivered (3 s idle + up to 0.25 s until the next check + processing). Submissions made after the crash go straight to the surviving workers. A worker busy on one entry for more than 3 s (e.g. the 512 000-point worst case on a slow, CPU-limited node) can have it taken over while still working, so the same `ai_guess` may be published twice; both carry the same `round`, `team` and `seq`, so the game-server can ignore the second (to confirm with lane A).
+
+Inspect dead letters: `XRANGE ai:dead - +` (or `XLEN ai:dead`).
+
 ## Tests
 
-`uv run pytest` (also `make test`): classifier (dummy model built in the test, plus the trained model when present: the fixture cat, a QuickDraw drawing never used in training, must be the top guess), the worker against `fakeredis` (valid `ai_guess` envelope with `team`, only the team's strokes before the submission, stale and bad entries, a model error leaves the entry pending, the consumer group, publish within 1 s, heartbeat, Redis down at start then back, SIGTERM), probes and metrics names, config, and log lines checked against `contracts/`. `tests/test_real_redis.py` repeats the acceptance on a real Redis: database `TEST_REDIS_DB` (default 13) of `REDIS_URL`; it skips when no Redis answers and refuses to run on a non-empty database (R3).
+`uv run pytest` (also `make test`): classifier (dummy model built in the test, plus the trained model when present: the fixture cat, a QuickDraw drawing never used in training, must be the top guess), the worker against `fakeredis` (valid `ai_guess` envelope with `team`, only the team's strokes before the submission, stale and bad entries, a model error leaves the entry pending, the consumer group, recovery (`tests/test_recovery.py`: an abandoned entry is taken over only after the idle time, a poison snapshot reaches `ai:dead` after two attempts while another room keeps getting guesses, the run loop reclaims by itself, a single worker retries its own failed entry), publish within 1 s, heartbeat, Redis down at start then back, SIGTERM), probes and metrics names, config, and log lines checked against `contracts/`. `tests/test_real_redis.py` repeats the P1-3 acceptance on a real Redis and measures the P2-5b takeover with the production timing (a pod reads a submission and dies; the survivor answers after 3 s): database `TEST_REDIS_DB` (default 13) of `REDIS_URL`; it skips when no Redis answers and refuses to run on a non-empty database (R3).
