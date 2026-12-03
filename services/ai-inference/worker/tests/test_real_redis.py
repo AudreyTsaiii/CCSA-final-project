@@ -66,6 +66,14 @@ def test_cat_in_top3_within_one_second(real_classifier, metrics, logger, cat, co
             assert "cat" in labels
             assert took < 1.0
             assert envelope["msg"]["team"] == "a"
+            # The worker publishes first, then XACKs and DELs the flag (I2 §3 steps 4-5): the
+            # guess can arrive before those two, so give them a moment.
+            deadline = time.perf_counter() + 1.0
+            while time.perf_counter() < deadline and (
+                await r.exists(f"ai:pending:{ROOM}:a")
+                or (await r.xpending("ai:snapshots", "ai-workers"))["pending"]
+            ):
+                await asyncio.sleep(0.01)
             assert await r.exists(f"ai:pending:{ROOM}:a") == 0
             assert (await r.xpending("ai:snapshots", "ai-workers"))["pending"] == 0
         finally:
