@@ -236,16 +236,22 @@ function renderGuesses(verdict: string, guesses: readonly Guess[] | null, note =
   }));
 }
 
-function chatLine(text: string, by?: string): void {
+/** A chat line: a player's message (name in their team colour, as in the design), or a rare
+ *  system notice (connection problems) in grey italics. Game events are not echoed here: the
+ *  overlays, relay strip and button already show them. */
+function chatLine(text: string, from?: { name: string; team?: Team }): void {
   const log = $('chat-log');
   const li = document.createElement('li');
-  if (by === undefined) {
+  if (from === undefined) {
     li.className = 'sys';
     li.textContent = text;
   } else {
     const b = document.createElement('b');
-    b.textContent = `${by}: `;
-    li.append(b, document.createTextNode(text));
+    b.textContent = from.name;
+    if (from.team) b.style.color = TEAM_COLOR[from.team];
+    const t = document.createElement('span');
+    t.textContent = text;
+    li.append(b, ' ', t);
   }
   log.append(li);
   while (log.children.length > 100) log.firstElementChild?.remove();
@@ -341,11 +347,9 @@ function onMessage(msg: ServerMsg): void {
       overlay(null);
       renderGuesses('Nothing submitted yet', null);
       renderScore();
-      chatLine(`Round ${msg.matchRound} / ${msg.matchRounds}: draw "${msg.word}"`);
       break;
     case 'turn':
       turnClock.set(msg.leftMs, !$('ai-banner').hidden, now);
-      if (msg.drawer === client.playerId) chatLine(msg.index === msg.order.length - 1 ? 'Your turn: draw, then submit to the AI' : 'Your turn: draw, then pass');
       break;
     case 'submitted':
       g.pending = msg.seq;
@@ -383,7 +387,6 @@ function onMessage(msg: ServerMsg): void {
       g.players = g.players.map((p) => ({ ...p, score: byId.get(p.playerId) ?? p.score }));
       renderPlayers();
       renderScore();
-      chatLine(`${title} — it was "${msg.word}"`);
       break;
     }
     case 'match_end': {
@@ -395,7 +398,6 @@ function onMessage(msg: ServerMsg): void {
         color: msg.winner ? TEAM_COLOR[msg.winner] : undefined,
         note: `${msg.teamScores.a} : ${msg.teamScores.b} · ${msg.winner === null ? 'no extra round · ' : ''}next match in 10 s`,
       });
-      chatLine(`${label} (${msg.teamScores.a} : ${msg.teamScores.b})`);
       break;
     }
     case 'ai_status':
@@ -406,7 +408,7 @@ function onMessage(msg: ServerMsg): void {
       renderPlayers();
       break;
     case 'chat':
-      chatLine(msg.text, msg.name);
+      chatLine(msg.text, { name: msg.name, team: g.players.find((p) => p.playerId === msg.by)?.team });
       break;
     case 'reconnect':
       chatLine('Server is restarting: reconnecting…');
