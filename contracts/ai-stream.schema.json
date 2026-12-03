@@ -8,7 +8,7 @@
     "roomId": { "$ref": "ws-protocol.schema.json#/$defs/roomId" },
 
     "snapshotEntry": {
-      "description": "XADD ai:snapshots MAXLEN ~ 10000 * room <id> team <a|b> round <n> seq <n> enqueuedAt <ms>: one canvas. Written by A only after SET ai:pending:{id}:{team} 1 NX EX 5 succeeds; read by B (group ai-workers).",
+      "description": "XADD ai:snapshots MAXLEN ~ 10000 * room <id> team <a|b> round <n> seq <n> enqueuedAt <ms>: one submission (I1 submit). seq is the submission's seq: the worker rasterizes the team's strokes with a smaller seq. Written by A only after SET ai:pending:{id}:{team} 1 NX EX 5 succeeds; read by B (group ai-workers).",
       "type": "object",
       "additionalProperties": false,
       "required": ["room", "team", "round", "seq", "enqueuedAt"],

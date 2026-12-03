@@ -39,3 +39,7 @@
 {"why":"teamScores missing team b","expect":"required /teamScores b","ch":"ws","dir":"s2c","msg":{"type":"round_end","round":1,"word":"cat","reason":"timeout","winner":null,"teamScores":{"a":0},"scores":[]}}
 {"why":"match_end without winner (a tie is null, not missing)","expect":"required  winner","ch":"ws","dir":"s2c","msg":{"type":"match_end","teamScores":{"a":2,"b":2}}}
 {"why":"matchRound 0 (it starts at 1)","expect":"minimum /matchRound","ch":"ws","dir":"s2c","msg":{"type":"round_start","round":6,"matchRound":0,"matchRounds":5,"word":"cat","durationMs":30000}}
+{"why":"submit without cid (a resend could not be deduplicated)","expect":"required  cid","ch":"ws","dir":"c2s","msg":{"type":"submit"}}
+{"why":"a client cannot submit the other team's canvas","expect":"additionalProperties  team","ch":"ws","dir":"c2s","msg":{"type":"submit","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:9","team":"b"}}
+{"why":"state without pendingSubmit (null when nothing is waiting)","expect":"required  pendingSubmit","ch":"ws","dir":"s2c","msg":{"type":"state","room":"demo-1","you":{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","team":"a"},"round":1,"matchRound":1,"matchRounds":5,"word":"cat","phase":"drawing","timeLeftMs":1000,"paused":false,"players":[],"teamScores":{"a":0,"b":0},"strokes":[],"seq":0}}
+{"why":"submitted with seq 0 (seq starts at 1)","expect":"minimum /seq","ch":"ws","dir":"s2c","msg":{"type":"submitted","round":1,"team":"a","seq":0,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:9","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"}}
