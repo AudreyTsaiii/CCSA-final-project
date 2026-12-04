@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host pre-flight checks. Risks R1–R6 are explained in docs/host-environment.md.
+# Host pre-flight checks. Risks R1–R7 are explained in docs/host-environment.md.
 #
 #   scripts/preflight.sh            # before cluster-up / development
 #   scripts/preflight.sh --measure  # before recording numbers: other heavy workloads become FAIL (R4)
@@ -14,7 +14,12 @@ MEASURE=0
 # Thresholds
 INOTIFY_INSTANCES_MIN=512
 INOTIFY_WATCHES_MIN=262144
-DISK_FREE_MIN_GB=20
+# R7: the nodes' kubelets evict every pod below DISK_EVICT_GB free on the host disk
+# (deploy/k3d/cluster.yaml eviction-hard; keep in sync). FAIL with less than the threshold
+# plus a margin; WARN below what images + `make preload` (~16 GB) need on top.
+DISK_EVICT_GB=10
+DISK_FAIL_GB=15
+DISK_FREE_MIN_GB=30
 DOCKERHUB_REMAINING_MIN=30
 INGRESS_PORT=8080
 API_PORT=6550
@@ -132,12 +137,27 @@ else
   fi
 fi
 
+info "== R7 disk (kubelet eviction)"
 droot=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /)
 free_gb=$(df -BG --output=avail "$droot" 2>/dev/null | tail -1 | tr -dc '0-9')
-if [[ -n "$free_gb" ]] && ((free_gb < DISK_FREE_MIN_GB)); then
-  warn "only ${free_gb} GB free under $droot (need ~${DISK_FREE_MIN_GB} GB for images)"
+if [[ -z "$free_gb" ]]; then
+  warn "could not read free disk space under $droot"
+elif ((free_gb < DISK_FAIL_GB)); then
+  f "only ${free_gb} GB free under $droot: the kubelets evict every pod below ${DISK_EVICT_GB} GB (R7); free space first"
+elif ((free_gb < DISK_FREE_MIN_GB)); then
+  warn "${free_gb} GB free under $droot: enough to run, not for \`make preload\` (~16 GB) on top (R7)"
 else
-  ok "disk free under $droot: ${free_gb:-?} GB"
+  ok "disk free under $droot: ${free_gb} GB"
+fi
+if cluster_running; then
+  # A cluster created before the absolute thresholds uses the kubelet's percentages.
+  pressured=$(kc get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[?(@.type=="DiskPressure")]}{.status}{end}{"\n"}{end}' 2>/dev/null |
+    awk '$2 == "True" { print $1 }' | paste -sd ' ' -)
+  if [[ -n "$pressured" ]]; then
+    f "DiskPressure on: $pressured; pods are being evicted (R7). If free space is above ${DISK_EVICT_GB} GB the cluster predates deploy/k3d/cluster.yaml's thresholds: make cluster-down cluster-up"
+  else
+    ok "no node under DiskPressure"
+  fi
 fi
 
 info "== R3 host services on default ports"

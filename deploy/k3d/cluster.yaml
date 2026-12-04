@@ -37,6 +37,26 @@ registries:
           - http://k3d-drawguess-cache:5000
 options:
   k3s:
+    # R7 (docs/host-environment.md): every node's kubelet measures the host's disk. Its
+    # default eviction thresholds are percentages (10 % nodefs, 15 % imagefs: 47-70 GB on
+    # the lab host's shared 468 GB disk), so other people's data put every node under
+    # DiskPressure and evicted all pods. Absolute thresholds keep the protection without
+    # depending on the disk size; image GC starts only above 95 % so it does not delete
+    # preloaded images (P3-4) at the host's usual fill level. scripts/preflight.sh checks
+    # the same 10 GiB (DISK_EVICT_GB); keep both in sync.
+    extraArgs:
+      - arg: --kubelet-arg=eviction-hard=memory.available<100Mi,nodefs.available<10Gi,imagefs.available<10Gi,nodefs.inodesFree<5%,imagefs.inodesFree<5%
+        nodeFilters:
+          - server:*
+          - agent:*
+      - arg: --kubelet-arg=image-gc-high-threshold=95
+        nodeFilters:
+          - server:*
+          - agent:*
+      - arg: --kubelet-arg=image-gc-low-threshold=90
+        nodeFilters:
+          - server:*
+          - agent:*
     nodeLabels:
       - label: topology.kubernetes.io/zone=zone-a
         nodeFilters:

@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Framework for scripts/demo-<n>.sh (P3-4). Source it, then:
-#   demo_begin <n> "<title>"          preflight (R4), context, result file setup
+#   demo_begin <n> "<title>" [--fresh] preflight (R4), context, result file setup; --fresh (demo 1)
+#                                     expects DrawGuess NOT to be deployed yet
 #   demo_metric <key> <value> [unit]  record a measured number
 #   demo_check <name> <true|false> "<detail>"
 #   demo_end                          print the summary, write the JSON, exit 0 iff all checks pass
@@ -65,7 +66,9 @@ demo_begin() {
   info "=== demo $DEMO_N: $DEMO_TITLE  ($DEMO_NS)"
 
   k3d cluster get "$CLUSTER_NAME" >/dev/null 2>&1 || die "cluster $CLUSTER_NAME is not running: make cluster-up"
-  kc -n "$DEMO_NS" get deploy drawguess-game-server >/dev/null 2>&1 || die "DrawGuess is not deployed in $DEMO_NS: make build deploy ENV=$DEMO_ENV"
+  if [[ ${3:-} != --fresh ]]; then
+    kc -n "$DEMO_NS" get deploy drawguess-game-server >/dev/null 2>&1 || die "DrawGuess is not deployed in $DEMO_NS: make build deploy ENV=$DEMO_ENV"
+  fi
 
   DEMO_OFFICIAL=true
   DEMO_PREFLIGHT=pass
@@ -79,7 +82,11 @@ demo_begin() {
     warn "UNOFFICIAL run (DEMO_UNOFFICIAL=1): $DEMO_PREFLIGHT"
   fi
   DEMO_LOAD_START=$(cut -d' ' -f1 /proc/loadavg)
-  DEMO_IMAGE=$(kc -n "$DEMO_NS" get deploy drawguess-game-server -o jsonpath='{.spec.template.spec.containers[0].image}')
+  demo_image
+}
+# The game-server image under test (empty until deployed: demo 1 calls it again after deploying).
+demo_image() {
+  DEMO_IMAGE=$(kc -n "$DEMO_NS" get deploy drawguess-game-server -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
 }
 
 demo_metric() {

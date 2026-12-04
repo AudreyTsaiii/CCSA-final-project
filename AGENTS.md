@@ -20,7 +20,7 @@ When a trade-off appears between "more game features" and "better operability / 
 | `docs/roadmap.md` | **The task list.** Pick tasks from here, in order |
 | `docs/decisions.md` | Architecture decisions and why. Do not contradict these silently |
 | `docs/runbook.md` | Operational procedures; keep it updated as features land |
-| `docs/host-environment.md` | Risks R1–R6 of running on a shared host, and which task mitigates each |
+| `docs/host-environment.md` | Risks R1–R7 of running on a shared host, and which task mitigates each |
 | `docs/team-plan.md` | Lanes A/B/C, directory ownership, contracts and fakes for parallel work, team rules |
 | `docs/phase-0.5-design.md` | The interfaces between lanes (I1 WebSocket protocol, I2 Redis/stream/Pub/Sub, I3 model, I4 service runtime, I5 room count) and the agreed game rules |
 
@@ -91,7 +91,7 @@ Agents should create and keep these Makefile targets working. Their implementati
 | Command | Does |
 |---|---|
 | `make help` | List all targets |
-| `make preflight` / `make preflight-measure` | Host checks R1–R6; the `-measure` variant fails on other heavy workloads (run before recording numbers) |
+| `make preflight` / `make preflight-measure` | Host checks R1–R7; the `-measure` variant fails on other heavy workloads (run before recording numbers) |
 | `make host-sysctl` | Raise inotify limits (sudo, once per host) |
 | `make dev-deps` / `make dev-deps-down` / `make dev-env` | Local Redis `127.0.0.1:16379` + PostgreSQL `127.0.0.1:15432` for development and tests (rule 10); print their `REDIS_URL` / `PG*` |
 | `make cluster-up` / `make cluster-down` | Create / delete the k3d cluster from `deploy/k3d/cluster.yaml`; `EXPOSE=1` binds the ingress on `0.0.0.0` (live demo only) |

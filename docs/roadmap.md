@@ -6,7 +6,7 @@ How to pick work (people and agents): take the first unchecked task **in your la
 
 Cross-cutting items are tagged inside the tasks that own them:
 
-- **R1–R6** host-environment risks, see `docs/host-environment.md`.
+- **R1–R7** host-environment risks, see `docs/host-environment.md`.
 - **D1–D15** demo pitfalls: designs or defaults that would make a demo scenario fail or mismeasure.
 
 | # | Pitfall | Demo | Owner tasks |
@@ -309,6 +309,8 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - **Demo 7** (rehearsal, stub): drains in 9.1 s / 8.1 s; minimum Ready frontend 1, game-server 2, ai-inference 1 (all ≥ PDB); 10 affected players back in ≤ 497 ms. 7/7 checks.
     - **Demo 5** (rehearsal, stub, 200 players): HPA 3 → **8** (its maximum), first scale-out 66 s after the start (30 s ramp + metrics lag). Server-side fan-out p99 **≤ 5 ms** (the first bucket; bucket resolution); client round trip p99 22 ms; 0 failed connects, 0 HTTP 429. Back to 3 replicas 91.1 s after the load stopped (60 s window + metrics lag). 5/5 checks. Reaching the maximum means the stub load saturates 8 replicas; size the real capacity at IC2.
     - **Demo 10** (rehearsal, stub): NotReady at 48.3 s; all Deployments full again at **66.7 s** (< 90 s); AI circuit stayed 0. Of 14 affected players, 10 saw a close and 4 a silent path (D15). Reconnect ≤ 2.7 s after detection; the player-visible gap was ≤ 7.5 s, because detection takes 5 s. 5/5 checks.
+    - **Demo 1** (rehearsal, stub, 2026-12-04, on a cluster created minutes before with `make cluster-down cluster-up monitoring build`): `make deploy` 11.0 s / 8.9 s (DEMO_RESET=1 rerun); every pod Ready within 11 s; ConfigMap, Secret, StatefulSets, 2 Bound PVCs, frontend 200 through the Ingress, 10 players joined over `/ws` with 0 outages. 7/7 checks. The stub ignores Redis, so its apps became Ready **before** Redis/PostgreSQL; the real game-server's `/readyz` checks both, so with real images the order becomes Redis/PostgreSQL → game-server. Re-run it then: "game playable" is only proven by the real services.
+    - **R7 found on the way**: from 2026-12-01 the host's disk was 94 % full and the kubelets' percentage thresholds kept every node under `DiskPressure` (all pods evicted) while `preflight` passed. Fixed with absolute thresholds in `deploy/k3d/cluster.yaml` and new preflight checks (`docs/host-environment.md` R7); clusters created before that need `make cluster-down cluster-up`.
   - Human note: G2's "reconnect < 5 s" is measured from detecting the failure. On a silently dead path the player sees up to ~5 s more (the heartbeat timeout). Present both numbers; a 4 s silence timeout would shorten it at the risk of false reconnects.
 
 **IC3 — integration checkpoint:** all 10 demos pass on a fresh cluster on the measurement machine; recording numbers starts.
