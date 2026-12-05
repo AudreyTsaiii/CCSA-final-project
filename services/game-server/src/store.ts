@@ -19,7 +19,10 @@
 //   room:{id}:conn       zset  playerId -> last seen ms (lane A only: who is connected)
 //   room:{id}:token      hash  playerId -> token of the connection that holds the seat (lane A only)
 //   room:{id}:cids       set   cids seen this round (D5)
-//   room:{id}:owner      string PX 3000, the pod driving the timer
+//   room:{id}:owner      string PX leaseMs (2000), the pod driving the timer
+//   room:{id}:beat       string Redis TIME ms of the owner's last lease renewal (D6, P2-4): kept
+//                              (refreshed) when an owner shuts down, deleted when the room empties
+//   stats:rounds_interrupted counter of interrupted rounds (D6), all pods together (lane A only)
 //   rooms:active         zset  room -> last activity ms (I5)
 //   rooms:playing        zset  room -> last presence refresh ms while a match runs (activeCanvases, I5)
 //   ai:pending:{id}:{t}, ai:snapshots, ai:last_ok (I2; ai:last_ok is only read)
@@ -31,7 +34,6 @@ import { Redis, type RedisOptions } from 'ioredis';
 import { MATCH_ROUNDS, MAX_PER_TEAM, MAX_PLAYERS, type Team } from './room.ts';
 
 export const ROOM_TTL_S = 2 * 60 * 60; // design §3: 2 h, refreshed on activity
-const LEASE_MS = 3000;
 
 // Fail fast instead of queueing or resending across a reconnect (lesson from tools/fake-ai):
 // a command in flight when the connection drops is rejected, every reply has a deadline.
@@ -186,9 +188,33 @@ end
 // match nobody is connected to for ABANDONED_MS goes back to the lobby first. A new room starts
 // in the lobby (round 0). Every (re)join is not ready. Publishes the players list. Returns
 // {'ok', team or ''} or {'full'}.
-// KEYS state players conn seq active strokes_a strokes_b cids token roster playing ; ARGV playerId name
-// now staleMs maxPlayers ttl room token maxPerTeam channel origin abandonedMs
-const LUA_JOIN = `${EXPIRE_ALL}${COMMON}
+// D6 (P2-4): a pod cannot count its own death, so the round is counted by whoever finds it
+// stalled: a drawing round, not paused (P2-5a), whose owner last renewed the lease more than
+// stallMs ago (room:{id}:beat, Redis TIME, one clock for all pods). Counted once per round
+// (stalledAt = the round's startedAt) by the script that sees it first: the lease taken over, or
+// a join to an abandoned match. Returns counted (0 / 1), gap ms (-1: no beat).
+const STALL = `
+local function redis_ms()
+  local t = redis.call('TIME')
+  return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+local function count_stall(state, stats, beatKey, nowMs, stallMs)
+  local beat = tonumber(redis.call('GET', beatKey) or '')
+  if not beat then return 0, -1 end
+  local gap = nowMs - beat
+  if gap <= stallMs then return 0, gap end
+  local s = redis.call('HMGET', state, 'phase', 'paused', 'startedAt', 'stalledAt')
+  if s[1] ~= 'drawing' or s[2] == '1' or (s[4] and s[4] == s[3]) then return 0, gap end
+  redis.call('HSET', state, 'stalledAt', s[3] or '')
+  redis.call('INCR', stats)
+  return 1, gap
+end
+`;
+
+// KEYS state players conn seq active strokes_a strokes_b cids token roster playing beat stats ;
+// ARGV playerId name now staleMs maxPlayers ttl room token maxPerTeam channel origin abandonedMs
+// stallMs. Returns {'ok', team or '', interrupted (0 / 1)} or {'full'}.
+const LUA_JOIN = `${EXPIRE_ALL}${COMMON}${STALL}
 local k = {state = KEYS[1], players = KEYS[2], conn = KEYS[3], roster = KEYS[10], playing = KEYS[11], room = ARGV[7]}
 local id, now, staleMs = ARGV[1], tonumber(ARGV[3]), tonumber(ARGV[4])
 local maxPlayers, perTeam, channel, origin = tonumber(ARGV[5]), tonumber(ARGV[9]), ARGV[10], ARGV[11]
@@ -205,8 +231,11 @@ for _, other in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do
 end
 local st = redis.call('HMGET', KEYS[1], 'phase', 'lastSeen')
 local phase = st[1]
+local interrupted = 0
 if phase ~= 'waiting' and #others == 0 and now - (tonumber(st[2] or '0') or 0) > tonumber(ARGV[12]) then
-  to_lobby(k, now, staleMs, perTeam) -- the match was abandoned
+  -- the match was abandoned; its round was interrupted if its owner died while it was played (D6)
+  interrupted = count_stall(KEYS[1], KEYS[13], KEYS[12], redis_ms(), tonumber(ARGV[13]))
+  to_lobby(k, now, staleMs, perTeam)
   phase = 'waiting'
 end
 local known, since = nil, now
@@ -248,7 +277,7 @@ redis.call('HSET', KEYS[1], 'lastSeen', now)
 expire_room({KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[6], KEYS[7], KEYS[8], KEYS[9], KEYS[10]}, ARGV[6])
 redis.call('ZADD', KEYS[5], now, ARGV[7])
 publish_players(k, now, staleMs, channel, origin)
-return {'ok', team}
+return {'ok', team, interrupted}
 `;
 
 // Presence refresh for one room (every 2 s). A connection keeps its seat only while its token
@@ -776,13 +805,43 @@ if team == 'a' then strokes = redis.call('LRANGE', KEYS[4], 0, -1) elseif team =
 return {redis.call('HGETALL', KEYS[1]), redis.call('GET', KEYS[2]) or '0', team, strokes}
 `;
 
-const LUA_LEASE = `
+// The owner lease, renewed every tick (250 ms) by each pod with a client in the room; the holder
+// notes the time in room:{id}:beat. Taking over a lease nobody holds checks for a stalled round
+// (D6). KEYS owner beat state stats ; ARGV pod leaseMs stallMs ttl.
+// Returns {held, taken over, interrupted, gap ms (-1: none)}.
+const LUA_LEASE = `${STALL}
+local nowMs, ttl = redis_ms(), tonumber(ARGV[4])
 local v = redis.call('GET', KEYS[1])
-if not v then redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]) return 1 end
-if v == ARGV[1] then redis.call('PEXPIRE', KEYS[1], ARGV[2]) return 1 end
+if v == ARGV[1] then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  redis.call('SET', KEYS[2], nowMs, 'EX', ttl)
+  return {1, 0, 0, -1}
+end
+if v then return {0, 0, 0, -1} end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+local interrupted, gap = count_stall(KEYS[3], KEYS[4], KEYS[2], nowMs, tonumber(ARGV[3]))
+redis.call('SET', KEYS[2], nowMs, 'EX', ttl)
+return {1, 1, interrupted, gap}
+`;
+// Gives the lease up if this pod holds it. A pod shutting down keeps the beat (refreshed: the
+// next owner takes over right after, nothing stalled), and so does a pod whose players left while
+// others are still connected (to another pod); a room nobody is connected to any more deletes it
+// (players coming back later did not see an interruption). Also called by a pod whose room
+// emptied without holding the lease: when nobody holds it (players of two pods leaving at once)
+// the beat goes too if nobody is connected; it is left alone otherwise.
+// KEYS owner beat conn ; ARGV pod keep ttl now staleMs
+const LUA_RELEASE = `${STALL}
+local owner = redis.call('GET', KEYS[1])
+if owner and owner ~= ARGV[1] then return 0 end
+local connected = redis.call('ZCOUNT', KEYS[3], tonumber(ARGV[4]) - tonumber(ARGV[5]), '+inf') > 0
+if owner then
+  redis.call('DEL', KEYS[1])
+  if ARGV[2] == '1' or connected then redis.call('SET', KEYS[2], redis_ms(), 'EX', ARGV[3]) else redis.call('DEL', KEYS[2]) end
+  return 1
+end
+if ARGV[2] ~= '1' and not connected then redis.call('DEL', KEYS[2]) end
 return 0
 `;
-const LUA_RELEASE = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
 
 export type Phase = 'waiting' | 'drawing' | 'between';
 export type RoomState = {
@@ -829,7 +888,7 @@ type Scripted = Redis & {
   release: Script;
 };
 
-export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: string; staleMs: number; strokeCap: number; pointsCap: number; aiDelayMs: number; abandonedMs: number }) {
+export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: string; staleMs: number; strokeCap: number; pointsCap: number; aiDelayMs: number; abandonedMs: number; leaseMs: number; stallMs: number }) {
   const P = opts.keyPrefix;
   const k = {
     state: (r: string) => `${P}room:${r}:state`,
@@ -841,6 +900,8 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     cids: (r: string) => `${P}room:${r}:cids`,
     roster: (r: string) => `${P}room:${r}:roster`,
     owner: (r: string) => `${P}room:${r}:owner`,
+    beat: (r: string) => `${P}room:${r}:beat`,
+    interrupted: `${P}stats:rounds_interrupted`,
     pending: (r: string, t: Team) => `${P}ai:pending:${r}:${t}`,
     channel: (r: string) => `${P}room:${r}`,
     active: `${P}rooms:active`,
@@ -855,7 +916,7 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
   // it was disconnected are lost, so the caller asks its clients to reconnect (replay).
   const sub = new Redis(opts.redisUrl, { lazyConnect: true, connectionName: `${opts.pod}:sub` });
   const scripts: Record<string, [string, number]> = {
-    joinRoom: [LUA_JOIN, 11],
+    joinRoom: [LUA_JOIN, 13],
     leaveRoom: [LUA_LEAVE, 5],
     renewSeats: [LUA_RENEW, 6],
     playerList: [LUA_PLAYERS, 4],
@@ -869,8 +930,8 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     startRound: [LUA_START, 7],
     pause: [LUA_PAUSE, 1],
     resume: [LUA_RESUME, 3],
-    lease: [LUA_LEASE, 1],
-    release: [LUA_RELEASE, 1],
+    lease: [LUA_LEASE, 4],
+    release: [LUA_RELEASE, 3],
   };
   for (const [name, [lua, numberOfKeys]] of Object.entries(scripts)) cmd.defineCommand(name, { lua, numberOfKeys });
 
@@ -896,10 +957,11 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
     },
     // Takes the seat: a team in the lobby (T1), the roster team during a match, else watching
     // (team null). Publishes the players list.
-    async join(room: string, playerId: string, name: string, token: string, now: number): Promise<{ result: 'ok'; team: Team | null } | { result: 'full' }> {
-      const r = (await cmd.joinRoom(k.state(room), k.players(room), k.conn(room), k.seq(room), k.active, k.strokes(room, 'a'), k.strokes(room, 'b'), k.cids(room), k.token(room), k.roster(room), k.playing,
-        playerId, name, now, opts.staleMs, MAX_PLAYERS, ROOM_TTL_S, room, token, MAX_PER_TEAM, k.channel(room), origin, opts.abandonedMs)) as string[];
-      return r[0] === 'ok' ? { result: 'ok', team: r[1] === 'a' || r[1] === 'b' ? r[1] : null } : { result: 'full' };
+    // interrupted: this join found the match abandoned while its round was being played (D6).
+    async join(room: string, playerId: string, name: string, token: string, now: number): Promise<{ result: 'ok'; team: Team | null; interrupted: boolean } | { result: 'full' }> {
+      const r = (await cmd.joinRoom(k.state(room), k.players(room), k.conn(room), k.seq(room), k.active, k.strokes(room, 'a'), k.strokes(room, 'b'), k.cids(room), k.token(room), k.roster(room), k.playing, k.beat(room), k.interrupted,
+        playerId, name, now, opts.staleMs, MAX_PLAYERS, ROOM_TTL_S, room, token, MAX_PER_TEAM, k.channel(room), origin, opts.abandonedMs, opts.stallMs)) as (string | number)[];
+      return r[0] === 'ok' ? { result: 'ok', team: r[1] === 'a' || r[1] === 'b' ? r[1] : null, interrupted: Number(r[2]) === 1 } : { result: 'full' };
     },
     // Frees the seat if this connection holds it (then publishes the players list).
     async leave(room: string, playerId: string, token: string, now: number): Promise<boolean> {
@@ -1001,11 +1063,20 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
       return (await cmd.startRound(k.state(room), k.seq(room), k.cids(room), k.strokes(room, 'a'), k.strokes(room, 'b'), k.pending(room, 'a'), k.pending(room, 'b'),
         endedRound, words[0], words[1], now, roundMs, opts.aiDelayMs, '0', MATCH_ROUNDS, k.channel(room), origin, ROOM_TTL_S)) as number | null;
     },
-    async lease(room: string): Promise<boolean> {
-      return Number(await cmd.lease(k.owner(room), opts.pod, LEASE_MS)) === 1;
+    // held: this pod owns the room now; takenOver: it did not before (gapMs since the last
+    // owner's renewal, -1 if none); interrupted: this takeover counted a stalled round (D6).
+    async lease(room: string): Promise<{ held: boolean; takenOver: boolean; interrupted: boolean; gapMs: number }> {
+      const r = (await cmd.lease(k.owner(room), k.beat(room), k.state(room), k.interrupted, opts.pod, opts.leaseMs, opts.stallMs, ROOM_TTL_S)) as number[];
+      return { held: Number(r[0]) === 1, takenOver: Number(r[1]) === 1, interrupted: Number(r[2]) === 1, gapMs: Number(r[3]) };
     },
-    async release(room: string) {
-      await cmd.release(k.owner(room), opts.pod);
+    // shuttingDown: keep the beat for the next owner; else (the room emptied here) delete it
+    // unless players are still connected elsewhere.
+    async release(room: string, shuttingDown: boolean) {
+      await cmd.release(k.owner(room), k.beat(room), k.conn(room), opts.pod, shuttingDown ? '1' : '0', ROOM_TTL_S, Date.now(), opts.staleMs);
+    },
+    // D6: interrupted rounds counted by all pods together (tests, demo 4).
+    async interruptedTotal(): Promise<number> {
+      return Number((await cmd.get(k.interrupted)) ?? 0);
     },
     // I5: rooms with activity in the last 60 s (pruneActive forgets older ones).
     async activeRooms(now: number): Promise<number> {
@@ -1021,7 +1092,10 @@ export function createStore(opts: { redisUrl: string; keyPrefix: string; pod: st
       await cmd.multi().zremrangebyscore(k.active, '-inf', now - ROOM_TTL_S * 1000).zremrangebyscore(k.playing, '-inf', now - 60_000).exec();
     },
     async quit() {
-      await Promise.allSettled([cmd.quit(), sub.quit()]);
+      // at most 2 s: the subscriber has an offline queue and no command timeout
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.allSettled([cmd.quit(), sub.quit()]), new Promise((r) => (timer = setTimeout(r, 2000)))]);
+      clearTimeout(timer);
       cmd.disconnect();
       sub.disconnect();
     },

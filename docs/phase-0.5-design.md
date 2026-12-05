@@ -104,7 +104,9 @@ Close codes: `1000` normal · `1008` policy (repeated rate-limit violations) · 
 | `room:{id}:seq` | counter | A | A | Last stroke `seq` |
 | `room:{id}:players` | hash | A | A | `playerId` → JSON `{name, score}` |
 | `room:{id}:cids` | set | A | A | `cid`s seen this round (D5 dedup) |
-| `room:{id}:owner` | string, `PX 3000` | A | A | Pod name holding the room's timer lease |
+| `room:{id}:owner` | string, `PX 2000` | A | A | Pod name holding the room's timer lease (P2-3) |
+| `room:{id}:beat` | string, room TTL | A | A | Redis `TIME` ms of the owner's last renewal; a takeover after more than 4 s counts an interrupted round (D6, P2-4) |
+| `stats:rounds_interrupted` | counter | A | A | Interrupted rounds, all pods together (D6, P2-4) |
 | `rooms:active` | sorted set | A | A (I5) | room id, score = last activity ms |
 | `ai:snapshots` | stream | A (`XADD`) | B (group `ai-workers`) | Work queue, see below |
 | `ai:pending:{id}:{team}` | string, `EX 5` | A sets (`NX`) | B deletes | At most one pending snapshot per canvas |

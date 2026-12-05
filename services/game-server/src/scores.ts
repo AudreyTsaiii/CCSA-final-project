@@ -22,6 +22,7 @@ export function createScores(log: Log) {
   const pool = new pg.Pool({ max: 2, connectionTimeoutMillis: 2000, idleTimeoutMillis: 30_000 });
   pool.on('error', (e) => log('warn', 'postgres pool error', { error: e.message }));
   let ready: Promise<void> | null = null;
+  const writing = new Set<Promise<void>>(); // writes not finished yet (flushed at shutdown)
   const ensureSchema = () => {
     ready ??= pool.query(SCHEMA).then(
       () => undefined,
@@ -53,7 +54,7 @@ export function createScores(log: Log) {
         });
         await pool.query(`INSERT INTO round_scores (room, round, round_started_ms, player_id, name, delta, score, reason) VALUES ${rows.join(',')} ON CONFLICT DO NOTHING`, values);
       };
-      (async () => {
+      const job = (async () => {
         for (const wait of [0, 2000, 8000, 20_000]) {
           if (wait) await new Promise((r) => setTimeout(r, wait).unref());
           try {
@@ -65,9 +66,23 @@ export function createScores(log: Log) {
         }
         log('error', 'scores of a round were not stored', { room, round: end.round });
       })();
+      writing.add(job);
+      void job.finally(() => writing.delete(job));
+    },
+    // Shutdown (P2-4): waits up to ms for the writes in progress; returns how many are left.
+    async flush(ms: number): Promise<number> {
+      if (writing.size === 0) return 0;
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.allSettled([...writing]), new Promise((r) => (timer = setTimeout(r, ms)))]);
+      clearTimeout(timer);
+      if (writing.size > 0) log('warn', 'shutdown: score writes still pending', { left: writing.size });
+      return writing.size;
     },
     async end() {
-      await pool.end().catch(() => {});
+      // a query stuck in PostgreSQL would hold pool.end(): at most 2 s (shutdown)
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([pool.end().catch(() => {}), new Promise((r) => (timer = setTimeout(r, 2000)))]);
+      clearTimeout(timer);
     },
   };
 }

@@ -31,7 +31,7 @@ Machine-checkable versions of `docs/phase-0.5-design.md` §2–§6 (P0.5-1). For
   - Close code 4001: a newer connection of the same player took the seat (another tab); do not reconnect, show "open in another tab".
 - **Worker rules (I2).** An `ai:snapshots` entry's `seq` is the seq of the team canvas' last change: rasterize the team's strokes with `seq <=` it. `ai:pending:{id}:{team}` holds that `seq`; delete it only while it still holds that value (compare and delete), on every path (answered, stale, empty canvas, dead-lettered).
 - **Change only by agreement** (`docs/team-plan.md`): any change here needs the two lanes other than the proposer's to approve. Removing or renaming a field, changing its meaning or adding a required field also bumps I1 `proto`. A change updates the schema, the fixtures and the affected fakes together.
-- Keys only lane A reads and writes (`room:{id}:players`, `:seq`, `:cids`, `:owner`, `:conn`, `:token`, `:roster`, `rooms:active`, `rooms:playing`, and `room:{id}:state` except its `round` field) stay in the design doc §3; they are not a cross-lane contract.
+- Keys only lane A reads and writes (`room:{id}:players`, `:seq`, `:cids`, `:owner`, `:beat`, `:conn`, `:token`, `:roster`, `rooms:active`, `rooms:playing`, `stats:rounds_interrupted`, and `room:{id}:state` except its `round` field) stay in the design doc §3; they are not a cross-lane contract.
 
 ## Fixture format
 

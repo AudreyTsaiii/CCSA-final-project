@@ -6,11 +6,15 @@
 import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import net, { type AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { Redis } from 'ioredis';
 import { WebSocket } from 'ws';
 import pg from 'pg';
 import { startServer } from '../src/main.ts';
+import { createStore } from '../src/store.ts';
 import { checkServer, checkShared, MAX_FRAME_BYTES } from '../src/contract.ts';
 import type { Config } from '../src/config.ts';
 import type { Log } from '../src/logger.ts';
@@ -115,6 +119,8 @@ function config(over: Partial<Config> = {}): Config {
     strokeCap: 2000,
     pointsCap: 30_000,
     abandonedMs: 30_000,
+    leaseMs: 2000,
+    stallMs: 4000,
     ...over,
   };
 }
@@ -377,7 +383,7 @@ test('the Lua team pick follows the PICK_TEAM table', { skip }, () =>
       if (c.known) m.hset(`${prefix}room:${room}:players`, me, JSON.stringify({ name: 'me', team: c.known, ready: false, since: now }));
       await m.exec();
       const r = await srv.store.join(room, me, 'me', 'tok', now);
-      assert.deepEqual(r, c.want ? { result: 'ok', team: c.want } : { result: 'full' }, c.why);
+      assert.deepEqual(r, c.want ? { result: 'ok', team: c.want, interrupted: false } : { result: 'full' }, c.why);
     }
   }));
 
@@ -1502,6 +1508,259 @@ test('shutdown: every client, joined or not, gets reconnect and is closed with 1
     assert.equal(c.closed()?.code, 1012);
   }
 });
+
+// ---- P2-3 / P2-4: owner takeover, interrupted rounds (D6) ----------------------------------
+const interruptedTotal = async () => Number((await redis.get(`${prefix}stats:rounds_interrupted`)) ?? 0);
+const ownerOf = (room: string) => redis.get(`${prefix}room:${room}:owner`);
+async function untilOwner(room: string, pod: string, ms = 5000) {
+  const t0 = mono();
+  while ((await ownerOf(room)) !== pod) {
+    if (mono() - t0 > ms) throw new Error(`the owner of ${room} is ${await ownerOf(room)}, not ${pod}`);
+    await sleep(20);
+  }
+  return mono() - t0;
+}
+async function rejoin(port: number, room: string, ids: string[]) {
+  const cs: Client[] = [];
+  for (const [i, id] of ids.entries()) {
+    const c = await client(port);
+    await c.join(room, id, `P${i}`);
+    cs.push(c);
+  }
+  return cs;
+}
+async function freePort(): Promise<number> {
+  const srv = net.createServer();
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const { port } = srv.address() as AddressInfo;
+  await new Promise((r) => srv.close(r));
+  return port;
+}
+// A game-server in its own process, so a test can kill it hard (SIGKILL: no shutdown, no release).
+async function podProcess(pod: string) {
+  const port = await freePort();
+  const child = spawn(process.execPath, ['src/main.ts'], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: { ...process.env, REDIS_URL: url!, KEY_PREFIX: prefix, PORT: String(port), POD_NAME: pod, PG_DISABLED: '1', LOG_LEVEL: 'error', ROUND_MS: '60000' },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  const kill = () =>
+    new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      child.once('exit', () => resolve());
+      child.kill('SIGKILL');
+    });
+  for (let i = 0; !(await fetch(`http://127.0.0.1:${port}/readyz`).then((r) => r.ok, () => false)); i++) {
+    if (i > 100 || child.exitCode !== null) {
+      await kill();
+      throw new Error('the pod process did not get ready');
+    }
+    await sleep(100);
+  }
+  return { port, kill };
+}
+const metricOf = async (port: number) => Number(/^drawguess_rounds_interrupted_total (\d+)/m.exec(await (await fetch(`http://127.0.0.1:${port}/metrics`)).text())?.[1]);
+
+test('P2-3: the room owner killed (no shutdown): a pod with a player there takes the timer over within 3 s, not an interrupted round', { skip }, async () => {
+  const dead = await podProcess(`${POD}-k1`);
+  try {
+    await withServer({}, async (srv) => {
+      const { cs } = await playing(dead.port, 'kill-owner', 2);
+      await untilOwner('kill-owner', `${POD}-k1`);
+      const watcher = await client(srv.port);
+      await watcher.join('kill-owner', pid(), 'W'); // this pod now tries the lease every tick
+      const before = await interruptedTotal();
+      await dead.kill();
+      const took = await untilOwner('kill-owner', POD);
+      // the lease expires on the Redis host's wall clock: a WSL clock jump back (~1.3 s) right then
+      // could stretch this once; the acceptance itself is measured on k3d
+      assert.ok(took < 3000, `the timer was taken over after ${Math.round(took)} ms`);
+      await sleep(300);
+      assert.equal(await interruptedTotal(), before); // gone about leaseMs, below STALL_MS
+      watcher.close();
+      for (const c of cs) c.close();
+    });
+  } finally {
+    await dead.kill();
+  }
+});
+
+test('D6: the owner killed with every player on it, back after STALL_MS on another pod: interrupted once (Redis, and the metric seen at 0 first)', { skip }, async () => {
+  const dead = await podProcess(`${POD}-k2`);
+  try {
+    await withServer({}, async (srv) => {
+      const { cs, ids } = await playing(dead.port, 'kill-all', 2);
+      await untilOwner('kill-all', `${POD}-k2`);
+      const before = await interruptedTotal();
+      await dead.kill();
+      for (const c of cs) c.close();
+      await sleep(6500); // > STALL_MS (4 s), also if the clock jumps back ~1.3 s
+      const back = await rejoin(srv.port, 'kill-all', ids);
+      await untilOwner('kill-all', POD);
+      assert.equal(await interruptedTotal(), before + 1);
+      for (let i = 0; !serverTrace.some((l) => l.endsWith('warn round interrupted')); i++) {
+        if (i > 100) throw new Error('the pod did not log the interrupted round');
+        await sleep(20); // the pod has handled the lease reply (and held the count back)
+      }
+      assert.equal(await metricOf(srv.port), 0); // first scrape of this pod: held back
+      assert.equal(await metricOf(srv.port), 1);
+      // the same round never counts twice: its owner gone again for long
+      await redis.multi().del(`${prefix}room:kill-all:owner`).set(`${prefix}room:kill-all:beat`, '1').exec();
+      await untilOwner('kill-all', POD);
+      await sleep(300);
+      assert.equal(await interruptedTotal(), before + 1);
+      for (const c of back) c.close();
+    });
+  } finally {
+    await dead.kill();
+  }
+});
+
+test('D6: a pod shutting down hands its rooms over (players back at once: not interrupted; back after STALL_MS: interrupted); players who left are not', { skip }, () =>
+  withServer({}, async (srv) => {
+    const srv2 = await startServer(config({ pod: `${POD}-sd` }), quietLog);
+    let stopped = false;
+    try {
+    await srv2.initialized;
+    const quick = await playing(srv2.port, 'sd-quick', 2);
+    const slow = await playing(srv2.port, 'sd-slow', 2);
+    const left = await playing(srv.port, 'sd-left', 2);
+    await untilOwner('sd-quick', `${POD}-sd`);
+    await untilOwner('sd-slow', `${POD}-sd`);
+    await untilOwner('sd-left', POD);
+    const before = await interruptedTotal();
+    stopped = true;
+    await srv2.stop();
+    for (const c of left.cs) c.close();
+    const q = await rejoin(srv.port, 'sd-quick', quick.ids);
+    await untilOwner('sd-quick', POD);
+    await untilSeats('sd-left', 0);
+    await sleep(6500); // > STALL_MS
+    const sl = await rejoin(srv.port, 'sd-slow', slow.ids); // as after a scale to 0
+    const l = await rejoin(srv.port, 'sd-left', left.ids);
+    await untilOwner('sd-slow', POD);
+    await untilOwner('sd-left', POD);
+    await sleep(300);
+    assert.equal(await interruptedTotal(), before + 1);
+    const stalled = async (room: string) => {
+      const [startedAt, stalledAt] = await redis.hmget(`${prefix}room:${room}:state`, 'startedAt', 'stalledAt');
+      return stalledAt === startedAt;
+    };
+    assert.deepEqual([await stalled('sd-quick'), await stalled('sd-slow'), await stalled('sd-left')], [false, true, false]);
+    for (const c of [...q, ...sl, ...l]) c.close();
+    } finally {
+      if (!stopped) await srv2.stop();
+    }
+  }));
+
+test('shutdown is bounded: a half-sent HTTP request does not hold it up', { skip }, async () => {
+  const srv = await startServer(config(), quietLog);
+  await srv.initialized;
+  const sock = net.connect(srv.port, '127.0.0.1');
+  sock.on('error', () => {});
+  await new Promise<void>((r) => sock.once('connect', () => r()));
+  sock.write('GET /healthz HTTP/1.1\r\nHost: x\r\n'); // headers never finished
+  await sleep(100);
+  const t0 = mono();
+  await srv.stop();
+  const ms = mono() - t0;
+  sock.destroy();
+  assert.ok(ms < 4000, `stop took ${Math.round(ms)} ms`);
+});
+
+test('D6 rules in Lua: a drawing round, not paused, beat older than STALL_MS, once per round; two pods racing: one counts; releases; an abandoned match', { skip }, () =>
+  withServer({}, async (srv) => {
+    const room = 'stall-rules';
+    const { cs } = await playing(srv.port, room, 2);
+    for (const c of cs) c.close();
+    await untilSeats(room, 0);
+    for (let i = 0; (await ownerOf(room)) !== null; i++) {
+      if (i > 100) throw new Error('the room was not let go');
+      await sleep(20);
+    }
+    const st = `${prefix}room:${room}:state`;
+    const beatKey = `${prefix}room:${room}:beat`;
+    const ownerKey = `${prefix}room:${room}:owner`;
+    assert.equal(await redis.exists(beatKey), 0); // the room emptied: the beat is gone
+    const opts = { redisUrl: url!, keyPrefix: prefix, staleMs: 6000, strokeCap: 2000, pointsCap: 30_000, aiDelayMs: 5000, abandonedMs: 30_000, leaseMs: 2000, stallMs: 4000 };
+    const x1 = createStore({ ...opts, pod: 'x1' });
+    const x2 = createStore({ ...opts, pod: 'x2' });
+    x1.cmd.on('error', () => {});
+    x2.cmd.on('error', () => {});
+    await x1.connect();
+    await x2.connect();
+    try {
+      const redisNow = async () => {
+        const [sec, usec] = await redis.time();
+        return Number(sec) * 1000 + Math.floor(Number(usec) / 1000);
+      };
+      const old = async () => String((await redisNow()) - 10_000);
+      const setUp = async (fields: Record<string, string>, beat: string | null) => {
+        if (Object.keys(fields).length) await redis.hset(st, fields);
+        const m = redis.multi().del(ownerKey);
+        if (beat === null) m.del(beatKey);
+        else m.set(beatKey, beat);
+        await m.exec();
+      };
+      const counts = async (fields: Record<string, string>, beat: string | null) => {
+        await setUp(fields, beat);
+        const r = await x1.lease(room);
+        assert.ok(r.held && r.takenOver);
+        return r.interrupted;
+      };
+      const before = await interruptedTotal();
+      assert.equal(await counts({ phase: 'between' }, await old()), false);
+      assert.equal(await counts({ phase: 'waiting' }, await old()), false);
+      assert.equal(await counts({ phase: 'drawing', paused: '1' }, await old()), false);
+      assert.equal(await counts({ paused: '0' }, null), false); // no beat: the room was left
+      assert.equal(await counts({}, String((await redisNow()) - 1000)), false); // a short gap
+      assert.equal(await interruptedTotal(), before);
+      // two pods racing for it: one takes it and counts
+      await setUp({}, await old());
+      const rs = await Promise.all([x1.lease(room), x2.lease(room)]);
+      assert.deepEqual(rs.map((r) => r.held).sort(), [false, true]);
+      assert.equal(rs.filter((r) => r.interrupted).length, 1);
+      assert.equal(await interruptedTotal(), before + 1);
+      assert.equal(await counts({}, await old()), false); // once per round
+      assert.equal(await counts({ startedAt: '1001' }, await old()), true); // another round can
+      // releases: only by the holder; shutting down keeps the beat (refreshed), a room left deletes it
+      await setUp({}, '1');
+      await x1.lease(room);
+      await x2.release(room, false);
+      assert.equal(await ownerOf(room), 'x1');
+      await x1.release(room, true);
+      assert.equal(await ownerOf(room), null);
+      assert.ok((await redisNow()) - Number(await redis.get(beatKey)) < 2000);
+      await x1.lease(room);
+      await x1.release(room, false);
+      assert.equal(await redis.exists(beatKey), 0);
+      // ... unless players are still connected (to another pod)
+      await x1.lease(room);
+      await redis.zadd(`${prefix}room:${room}:conn`, Date.now(), 'elsewhere');
+      await x1.release(room, false);
+      assert.equal(await redis.exists(beatKey), 1);
+      await redis.zrem(`${prefix}room:${room}:conn`, 'elsewhere');
+      // a pod whose players left without holding the lease, nobody holding it: the beat goes if
+      // nobody is connected, else it stays as it is
+      await redis.multi().del(ownerKey).set(beatKey, '5').exec();
+      await redis.zadd(`${prefix}room:${room}:conn`, Date.now(), 'elsewhere');
+      await x2.release(room, false);
+      assert.equal(await redis.get(beatKey), '5');
+      await redis.zrem(`${prefix}room:${room}:conn`, 'elsewhere');
+      await x2.release(room, false);
+      assert.equal(await redis.exists(beatKey), 0);
+      // a join to an abandoned match (by a store that does not tick): its round counts if its
+      // owner died while it was played
+      await setUp({ startedAt: '1002', lastSeen: '0' }, await old());
+      const j = await x1.join(room, pid(), 'Z', 'tok', Date.now());
+      assert.deepEqual(j.result === 'ok' && j.interrupted, true);
+      assert.equal(await redis.hget(st, 'phase'), 'waiting');
+      assert.equal(await interruptedTotal(), before + 3);
+    } finally {
+      await x1.quit();
+      await x2.quit();
+    }
+  }));
 
 test('Redis unreachable at start: /healthz answers, /readyz is 503, no WebSocket', { skip }, async () => {
   const srv = await startServer(config({ redisUrl: 'redis://127.0.0.1:1' }), () => {});

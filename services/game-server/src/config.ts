@@ -22,6 +22,8 @@ export type Config = {
   strokeCap: number; // D10: 2000 strokes per canvas; overridable for tests only
   pointsCap: number; // points per canvas (bounds the worker's raster time, PR #1 Q12); provisional
   abandonedMs: number; // a match nobody is connected to this long goes back to the lobby; overridable for tests only
+  leaseMs: number; // the room owner lease (renewed every 250 ms): a dead owner is replaced within it (P2-3: < 3 s)
+  stallMs: number; // D6: a round whose owner was gone longer than this was interrupted (leaseMs + 2 s)
 };
 
 function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number, max: number): number {
@@ -37,6 +39,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!env.REDIS_URL) throw new Error('REDIS_URL is required (e.g. eval "$(make -s dev-env)")');
   const pod = env.POD_NAME || os.hostname();
   if (!/^[A-Za-z0-9._-]+$/.test(pod)) throw new Error('POD_NAME must match [A-Za-z0-9._-]+');
+  const leaseMs = int(env, 'LEASE_MS', 2000, 500, 60_000);
+  const stallMs = int(env, 'STALL_MS', 4000, 500, 600_000);
+  // an ordinary takeover after a dead owner takes about leaseMs: that alone is no interruption (D6)
+  if (stallMs < leaseMs + 500) throw new Error('STALL_MS must be at least LEASE_MS + 500');
   return {
     port: int(env, 'PORT', 8080, 0, 65535),
     redisUrl: env.REDIS_URL,
@@ -54,5 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     strokeCap: int(env, 'STROKE_CAP', MAX_STROKES, 1, MAX_STROKES),
     pointsCap: int(env, 'POINTS_CAP', MAX_POINTS, 1, 1_000_000),
     abandonedMs: int(env, 'ABANDONED_MS', ABANDONED_MS, 0, 3_600_000),
+    leaseMs,
+    stallMs,
   };
 }

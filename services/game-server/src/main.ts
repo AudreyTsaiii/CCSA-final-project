@@ -14,10 +14,11 @@ import { loadWords, CONNECTED_TTL_MS } from './room.ts';
 
 const READY_CHECK_MS = 2000;
 const INIT_RETRY_MS = 2000;
+const SCORES_FLUSH_MS = 3000; // every shutdown step is bounded; together well under the 20 s below
 
 export async function startServer(cfg: Config, log: Log) {
   const metrics = createMetrics();
-  const store = createStore({ redisUrl: cfg.redisUrl, keyPrefix: cfg.keyPrefix, pod: cfg.pod, staleMs: CONNECTED_TTL_MS, strokeCap: cfg.strokeCap, pointsCap: cfg.pointsCap, aiDelayMs: cfg.aiDelayMs, abandonedMs: cfg.abandonedMs });
+  const store = createStore({ redisUrl: cfg.redisUrl, keyPrefix: cfg.keyPrefix, pod: cfg.pod, staleMs: CONNECTED_TTL_MS, strokeCap: cfg.strokeCap, pointsCap: cfg.pointsCap, aiDelayMs: cfg.aiDelayMs, abandonedMs: cfg.abandonedMs, leaseMs: cfg.leaseMs, stallMs: cfg.stallMs });
   store.cmd.on('error', (e: Error) => log('warn', 'redis error', { error: e.message }));
   store.sub.on('error', (e: Error) => log('warn', 'redis subscriber error', { error: e.message }));
   const pgMissing = cfg.pgEnabled && !cfg.pgConfigured;
@@ -52,7 +53,10 @@ export async function startServer(cfg: Config, log: Log) {
     if (path === '/readyz') return ready && !stopping ? reply(200, 'ready\n') : reply(503, 'not ready\n');
     if (path === '/metrics') {
       metrics.registry.metrics().then(
-        (text) => reply(200, text, metrics.registry.contentType),
+        (text) => {
+          reply(200, text, metrics.registry.contentType);
+          metrics.scraped(); // D6: this pod's counter has been seen (at 0 if nothing was counted yet)
+        },
         () => reply(500, 'metrics failed\n'),
       );
       return;
@@ -109,14 +113,23 @@ export async function startServer(cfg: Config, log: Log) {
     store,
     initialized: initialized$,
     async stop() {
+      const t0 = performance.now();
       stopping = true;
       clearInterval(readyTimer);
       clearTimeout(initTimer);
       cancelInit(); // `initialized` settles even if Redis was never reached
       await game.shutdown();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await scores?.flush(SCORES_FLUSH_MS); // a round ended just before: its scores still reach PostgreSQL
+      // HTTP: idle keep-alive connections close at once, a request still open (even half sent)
+      // is cut after 1 s
+      const httpClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeIdleConnections();
+      const cut = setTimeout(() => server.closeAllConnections(), 1000);
+      await httpClosed;
+      clearTimeout(cut);
       await store.quit();
       await scores?.end();
+      log('info', 'shutdown complete', { ms: Math.round(performance.now() - t0) });
     },
   };
 }
@@ -139,9 +152,18 @@ if (import.meta.url === entry) {
       if (stopping) process.exit(130);
       stopping = true;
       log('info', `${sig}: shutting down`);
-      const force = setTimeout(() => process.exit(0), 20_000); // within the 25 s budget
+      const force = setTimeout(() => {
+        log('warn', 'shutdown did not finish in 20 s: exiting');
+        process.exit(1);
+      }, 20_000); // within the 25 s left after the chart's preStop sleep
       force.unref();
-      srv.stop().finally(() => process.exit(0));
+      srv.stop().then(
+        () => process.exit(0),
+        (e: Error) => {
+          log('error', 'shutdown failed', { error: e.message });
+          process.exit(1);
+        },
+      );
     });
   }
 }

@@ -21,7 +21,7 @@ cd tools/fake-ai && npm ci && node src/main.js
 
 Without any AI worker (no `ai:last_ok` heartbeat) the AI circuit is open and every room is paused (P2-5a): drawing and chat work, rounds never time out. Run the fake AI to play full matches.
 
-Environment (chart-provided, `contracts/services.md`): `PORT`, `REDIS_URL` (required), `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD` (PostgreSQL is required: without `PGHOST` the server stays unready; `PG_DISABLED=1` runs without it, scores not stored), `SNAPSHOT_INTERVAL_MS` (1000: how often each team's canvas may go to the AI), `POINTS_CAP` (30000 points per canvas, provisional), `POD_NAME`, `COMPONENT`, `VERSION`, `LOG_LEVEL`. Tests only: `KEY_PREFIX`, `ROUND_MS` (35000), `AI_DELAY_MS` (5000), `BREAK_MS` (5000), `STROKE_CAP`, `ABANDONED_MS` (30000).
+Environment (chart-provided, `contracts/services.md`): `PORT`, `REDIS_URL` (required), `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD` (PostgreSQL is required: without `PGHOST` the server stays unready; `PG_DISABLED=1` runs without it, scores not stored), `SNAPSHOT_INTERVAL_MS` (1000: how often each team's canvas may go to the AI), `POINTS_CAP` (30000 points per canvas, provisional), `POD_NAME`, `COMPONENT`, `VERSION`, `LOG_LEVEL`. Tuning (defaults are the design values): `LEASE_MS` (2000: the room owner lease), `STALL_MS` (4000, at least `LEASE_MS` + 500: D6, an owner gone longer than this interrupted the round). Tests only: `KEY_PREFIX`, `ROUND_MS` (35000), `AI_DELAY_MS` (5000), `BREAK_MS` (5000), `STROKE_CAP`, `ABANDONED_MS` (30000).
 
 ## The game (C's rules on PR #2)
 
@@ -48,7 +48,16 @@ Every change that must stay consistent is one Lua script, so it does not matter 
 - **JOIN** (seat, team or watching, abandoned match; publishes `players`), **LEAVE** (only by the connection holding the seat; publishes `players`), **RENEW** (presence every 2 s: seats renewed by the connections holding them; an expired seat is taken back only if the record still fits the phase, else the client joins again; publishes `players` when someone came back or the host / connected count changed, e.g. when the host's pod died; notes the room in `rooms:playing` during a match), **LOBBY** (team / ready / start), **PLAYERS** (the list and host for a `state`), **SNAPSHOT** (a joiner's team, state and canvas at one moment).
 - **STROKE / CLEAR**: seat, duplicate `cid`, a drawing round and a team (read in Redis, never a pod's copy), caps, `INCR` + `RPUSH` + `PUBLISH` together, so list order = channel order = `seq`.
 - **TICK** (the room's owner, every 250 ms, drawing rounds): give up a waiting snapshot whose key is gone for 1 s (never while paused), the deadline (held while the AI circuit has not decided, P2-5a), the next snapshots (a canvas given up goes again here), then settle. **JUDGE** (every pod that receives an `ai_guess`; idempotent): this round, before the deadline unless paused, a canvas the team has, releases the waiting snapshot (and its pending key while it holds that `seq`), settles. A round ends once, whichever pod's script ends it.
-- **START** (the next round after the break), **PAUSE / RESUME** (P2-5a), the owner lease.
+- **START** (the next round after the break), **PAUSE / RESUME** (P2-5a), **LEASE / RELEASE** (below).
+
+Owner lease and interrupted rounds (P2-3, P2-4, D6):
+
+- Every pod with a client in a room tries `room:{id}:owner` (PX `LEASE_MS` = 2 s) every tick (250 ms); the holder renews it and notes Redis `TIME` in `room:{id}:beat`. A dead owner is replaced within about 2.25 s by a pod that has a player there (logged as `owner takeover` with `gapMs`).
+- A pod cannot count its own death, so the pod that takes a lease over decides, in the lease script: the round was **interrupted** if it is a drawing round, not paused (P2-5a), and the last owner's beat is older than `STALL_MS` (4 s = lease + 2 s). Once per round (`stalledAt` = the round's `startedAt`); two pods racing: one takes the lease and counts. A join to an abandoned match (nobody connected for 30 s) checks the same before going back to the lobby.
+- The count goes to `stats:rounds_interrupted` (all pods together: what tests and demo 4 compare) and to `drawguess_rounds_interrupted_total` of the counting pod. A pod counting one before Prometheus first scraped it (a pod started after an outage) holds it back until that first scrape, so the series is seen at 0 first and `increase()` sees it.
+- A pod shutting down gives its leases up **keeping** the beat, refreshed: players reconnecting at once (rolling update) are not an interruption; players back only after 4 s (every pod gone, e.g. a scale to 0) are. A room whose players all left deletes the beat: coming back later is not an interruption. Breaks, the lobby and paused rounds never count (no running round, or its time is frozen).
+- SIGTERM (AGENTS.md rule 3), after the chart's 5 s `preStop` sleep: `/readyz` 503 and new sockets refused; every client gets `reconnect`, and what clients send from then on is ignored (their outbox resends it, D5); leases given up at once (beat kept); running ticks and judgements finish (at most 2 s); messages accepted before reach Redis (at most 2 s), also from a client that closed on `reconnect`; sockets closed with 1012 (terminated after 2 s); score writes in progress flushed (at most 3 s); HTTP closed (open requests cut after 1 s); Redis and PostgreSQL closed (at most 2 s each); exit 0. Logged as `shutdown complete` with its duration; a failure or more than 20 s exits with 1.
+- A beat kept by a shutdown lasts as long as the room (2 h): a room left in a drawing round by a scale to 0 counts as interrupted when someone comes back, even much later. Demo 4 should use new rooms after the negative test (the counter is meant to rise once there).
 
 More behaviour:
 
@@ -73,7 +82,7 @@ More behaviour:
 
 ## Not done yet
 
-Multi-replica checks under failure (P2-3: lease takeover timing, pods briefly disagreeing about the circuit) and the rest of graceful shutdown with `drawguess_rounds_interrupted_total` (P2-4). `ai_status` carries only `available` (the optional `timeLeftMs` of PR #1 Q5). A replay that takes more than 30 s is cut off; a join reads the whole canvas (at most 2000 strokes; 4 joins at once).
+The P2-3 / P2-4 checks on k3d with 3 replicas (players on different pods, the owner pod killed, a rolling update, a scale to 0). Pods briefly disagreeing about the AI circuit after an owner change. An `ai_guess` arriving while the only pod subscribed to the room shuts down is dropped (the next owner sends the canvas again after 1 s). A pod killed right after ending a round may not have written its scores to PostgreSQL. D6 counts a round whose owner was gone, not a room whose Redis state was lost (that is a Redis failure, P2-1). A failed release (Redis error) keeps the beat: players back in the same round after 4 s would be counted. `ai_status` carries only `available` (the optional `timeLeftMs` of PR #1 Q5). A replay that takes more than 30 s is cut off; a join reads the whole canvas (at most 2000 strokes; 4 joins at once).
 
 ## Tests
 

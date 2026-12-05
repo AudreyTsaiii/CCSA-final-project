@@ -171,6 +171,8 @@ test('config: REDIS_URL required, integers checked, no default hosts', () => {
   assert.equal(cfg.aiDelayMs, 5000);
   assert.equal(cfg.pointsCap, 30_000);
   assert.equal(cfg.breakMs, 5000);
+  assert.deepEqual([cfg.leaseMs, cfg.stallMs], [2000, 4000]); // P2-3 takeover < 3 s; D6 = lease + 2 s
+  assert.throws(() => loadConfig({ REDIS_URL: 'x', LEASE_MS: '3000', STALL_MS: '3000' }), /STALL_MS/);
   assert.deepEqual([cfg.pgEnabled, cfg.pgConfigured], [true, false]); // required, so unready without PGHOST
   assert.equal(loadConfig({ REDIS_URL: 'x', PG_DISABLED: '1' }).pgEnabled, false);
   assert.throws(() => loadConfig({ REDIS_URL: 'x', SNAPSHOT_INTERVAL_MS: 'fast' }), /SNAPSHOT_INTERVAL_MS/);

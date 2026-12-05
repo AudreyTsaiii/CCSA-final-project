@@ -41,6 +41,7 @@ const REPLAY_WAIT_MS = 3000; // a join waiting longer for its turn is asked to r
 const REPLAY_TOTAL_MS = 30_000; // a whole replay taking longer: the client reads too slowly, cut off
 const RATE_CLOSE_GRACE_MS = 200; // after the last accepted message, time for its echo before 1008
 const SHUTDOWN_CLOSE_MS = 2000; // after reconnect + close, sockets still open are terminated
+const SHUTDOWN_WAIT_MS = 2000; // shutdown waits this long for running ticks / judgements, then for accepted messages
 const ORIGIN = /^[a-z][a-z0-9-]*\/[A-Za-z0-9._-]+$/; // I2 envelope origin <component>/<pod>
 const REPLACED = 4001; // close code: a newer connection of the same player took the seat (PR #1 §3: the client does not reconnect)
 
@@ -92,6 +93,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
   let judging = 0; // ai_guess judgements in flight
   const strokeStart = new Map<string, number>(); // room\ncid -> receive time, for the fan-out histogram
   const timers: NodeJS.Timeout[] = [];
+  const live = new Set<Conn>(); // open connections and those still cleaning up (shutdown waits for their queues)
   let shuttingDown = false;
   let subReadyOnce = false;
   let subEpoch = 0;
@@ -324,10 +326,12 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       joinTimer: undefined,
     };
     armJoinTimer(conn);
+    live.add(conn);
     metrics.wsConnections.inc();
     ws.on('message', (data: Buffer, isBinary: boolean) => {
       const arrived = now();
       conn.lastHeard = arrived;
+      if (shuttingDown) return; // told to reconnect: what it sends now comes again from its outbox (D5)
       // D14: every frame is checked and rate-limited at its arrival time, so only accepted
       // messages wait in the queue, and a full queue means Redis is slow (1013), not a flood.
       if (conn.rateClosed) return; // closing: nothing more is accepted
@@ -382,14 +386,19 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     ws.on('close', () => {
       clearTimeout(conn.joinTimer);
       metrics.wsConnections.dec();
-      conn.queue = conn.queue.then(() => onClose(conn)).catch((e: Error) => log('warn', 'cleanup failed', { error: e.message }));
+      conn.queue = conn.queue
+        .then(() => onClose(conn))
+        .catch((e: Error) => log('warn', 'cleanup failed', { error: e.message }))
+        .finally(() => live.delete(conn));
     });
     ws.on('error', (e: Error) => log('debug', 'socket error', { error: e.message }));
   });
 
   // Handles one accepted message (checked and rate-limited on arrival), in arrival order.
   async function onMessage(conn: Conn, msg: ClientMessage, arrived: number) {
-    if (conn.ws.readyState !== WebSocket.OPEN) return;
+    // a socket that closed is done with, except while shutting down: what it sent before it was
+    // told to reconnect (and closed at once, as the frontend does) is still written (not a join)
+    if (conn.ws.readyState !== WebSocket.OPEN && (!shuttingDown || msg.type === 'join')) return;
     if (msg.type === 'join') {
       try {
         if (conn.joined || conn.joining) return sendError(conn, 'bad_message', 'already joined');
@@ -520,6 +529,7 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
         armJoinTimer(conn); // may still join another room
         return sendError(conn, 'room_full', `room ${room} is full (8 players, 4 per team; seats of a running match are kept)`);
       }
+      if (result.interrupted) interrupted(room, 'abandoned match', -1);
       conn.team = result.team;
       conn.seat = { room, playerId, name }; // from now on players messages update conn.team
       await replaySlot();
@@ -666,20 +676,33 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
     await entry.subscribed.catch(() => {});
     if (rooms.has(room)) return; // joined again meanwhile: keep the channel and the lease
     await store.sub.unsubscribe(store.keys.channel(room)).catch(() => {});
-    if (owned.delete(room)) await store.release(room).catch(() => {});
+    // shutting down: keep the beat (another pod takes over; shutdown() released ours already);
+    // else the room emptied here: release (also when not ours: the beat of a room nobody is
+    // connected to goes, D6)
+    const mine = owned.delete(room);
+    if (mine || !shuttingDown) await store.release(room, shuttingDown).catch(() => {});
+  }
+
+  // D6: a round counted as interrupted by one of this pod's scripts
+  function interrupted(room: string, how: string, gapMs: number) {
+    metrics.interrupted();
+    log('warn', 'round interrupted', { room, how, gapMs });
   }
 
   // ---- room owner: timer, snapshots, guesses ----------------------------------------------
   async function tick(room: string) {
     const entry = rooms.get(room);
     if (!entry || entry.conns.size === 0) return forgetRoomIfEmpty(room);
-    if (!(await store.lease(room))) {
+    const lease = await store.lease(room);
+    if (!lease.held) {
       owned.delete(room);
       return;
     }
+    if (lease.takenOver) log('info', 'owner takeover', { room, gapMs: lease.gapMs }); // gapMs -1: a new room
+    if (lease.interrupted) interrupted(room, 'owner gone', lease.gapMs);
     if (!rooms.has(room) || shuttingDown) {
       owned.delete(room); // the room was left (or we stop) while the lease was being renewed
-      await store.release(room);
+      await store.release(room, shuttingDown);
       return;
     }
     owned.add(room);
@@ -850,28 +873,50 @@ export function createGame(deps: { cfg: Config; store: Store; log: Log; metrics:
       }
       wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
     },
-    // Minimal SIGTERM part of AGENTS.md rule 3 (P2-4 completes it): every client, joined or
-    // not, is told to reconnect and closed with 1012; leases are given up.
+    // SIGTERM (AGENTS.md rule 3, P2-4). The chart's preStop sleep (5 s) has already taken this pod
+    // out of the endpoints. New sockets are refused and every client, joined or not, is told to
+    // reconnect; what clients send from now on is ignored (their outbox resends it, D5); what they
+    // sent before is still handled, also if they close at once. The
+    // leases are given up at once, keeping the beat (the tick timer is stopped, so they are still
+    // ours: another pod with players there takes over within a tick and is not fooled into
+    // counting a stalled round, D6; scripts are atomic, so a tick of ours still running does no
+    // harm). Running ticks and judgements finish, messages accepted before reach Redis, then the
+    // sockets close with 1012. Every wait is bounded.
     async shutdown() {
+      const t0 = mono();
       shuttingDown = true;
       for (const t of timers) clearInterval(t);
       for (const ws of wss.clients) {
-        if (ws.readyState !== WebSocket.OPEN) continue;
-        ws.send(JSON.stringify({ type: 'reconnect', reason: 'server shutting down' }));
-        ws.close(1012, 'reconnect');
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'reconnect', reason: 'server shutting down' }));
       }
-      while (busy.size > 0 || judging > 0) await new Promise((r) => setTimeout(r, 20));
-      await Promise.allSettled([...owned].map((room) => store.release(room)));
+      await Promise.allSettled([...owned].map((room) => store.release(room, true)));
       owned.clear();
+      const settled = await until(() => busy.size === 0 && judging === 0, SHUTDOWN_WAIT_MS);
+      let wait: NodeJS.Timeout | undefined;
+      const drained = await Promise.race([
+        Promise.allSettled([...live].map((c) => c.queue)).then(() => true),
+        new Promise<boolean>((r) => (wait = setTimeout(() => r(false), SHUTDOWN_WAIT_MS))),
+      ]);
+      clearTimeout(wait);
+      for (const ws of wss.clients) {
+        if (ws.readyState === WebSocket.OPEN) ws.close(1012, 'reconnect');
+      }
       const closing = new Promise<void>((resolve) => wss.close(() => resolve()));
       const force = setTimeout(() => {
         for (const ws of wss.clients) ws.terminate();
       }, SHUTDOWN_CLOSE_MS);
       await closing;
       clearTimeout(force);
+      log(settled && drained ? 'info' : 'warn', 'shutdown: connections closed', { ms: Math.round(mono() - t0), settled, drained });
     },
     stats: () => ({ rooms: rooms.size, owned: owned.size, connections: wss.clients.size }),
   };
+}
+
+async function until(done: () => boolean, ms: number): Promise<boolean> {
+  const end = performance.now() + ms;
+  while (!done() && performance.now() < end) await new Promise((r) => setTimeout(r, 20));
+  return done();
 }
 
 // Stroke list items start with {"seq":N, (written by the store's Lua).
