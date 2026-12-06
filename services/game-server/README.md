@@ -1,6 +1,6 @@
 # game-server
 
-Stateless WebSocket server (lane A): rooms with a lobby, team matches, strokes with `seq`, the round timer, AI snapshots and judging, scores. All room state is in Redis (I2), scores also go to PostgreSQL; a killed pod loses only its sockets. Protocol and shapes: `contracts/` (I1 proto 2, I2); runtime contract: `contracts/services.md` (I4, I5). Tasks: P1-2 (done), P2-5a (done), team mode as revised by C on PR #2 (done), P2-3, P2-4.
+Stateless WebSocket server (lane A): rooms with a lobby, team matches, strokes with `seq`, the round timer, AI snapshots and judging, scores. All room state is in Redis (I2), scores also go to PostgreSQL; a killed pod loses only its sockets. Protocol and shapes: `contracts/` (I1 proto 2, I2); runtime contract: `contracts/services.md` (I4, I5). Tasks: P1-2, P2-5a, team mode as revised by C on PR #2, P2-3, P2-4 (all done).
 
 Stack (AGENTS.md §3): Node.js 24 + TypeScript (run directly with Node's type stripping; `npm run lint` type-checks with `tsc`), `ws`, `ioredis`, `pg`, `prom-client`, `ajv`.
 
@@ -82,7 +82,18 @@ More behaviour:
 
 ## Not done yet
 
-The P2-3 / P2-4 checks on k3d with 3 replicas (players on different pods, the owner pod killed, a rolling update, a scale to 0). Pods briefly disagreeing about the AI circuit after an owner change. An `ai_guess` arriving while the only pod subscribed to the room shuts down is dropped (the next owner sends the canvas again after 1 s). A pod killed right after ending a round may not have written its scores to PostgreSQL. D6 counts a round whose owner was gone, not a room whose Redis state was lost (that is a Redis failure, P2-1). A failed release (Redis error) keeps the beat: players back in the same round after 4 s would be counted. `ai_status` carries only `available` (the optional `timeLeftMs` of PR #1 Q5). A replay that takes more than 30 s is cut off; a join reads the whole canvas (at most 2000 strokes; 4 joins at once).
+Pods briefly disagreeing about the AI circuit after an owner change (a new owner that just started holds a deadline until it saw the AI heartbeat: a round can end ~3 s late). The frontend's outbox resend after a long outage must stay under the rate limit (see the drill below). An `ai_guess` arriving while the only pod subscribed to the room shuts down is dropped (the next owner sends the canvas again after 1 s). A pod killed right after ending a round may not have written its scores to PostgreSQL. D6 counts a round whose owner was gone, not a room whose Redis state was lost (that is a Redis failure, P2-1). A failed release (Redis error) keeps the beat: players back in the same round after 4 s would be counted. `ai_status` carries only `available` (the optional `timeLeftMs` of PR #1 Q5). A replay that takes more than 30 s is cut off; a join reads the whole canvas (at most 2000 strokes; 4 joins at once).
+
+## Checks on a cluster (P2-3, P2-4)
+
+`scripts/drill.ts` plays simulated proto-2 players against one or more URLs: one `kubectl port-forward` per pod puts teammates on different pods, and a connection that never opens moves to `--fallback` (e.g. the Ingress, when the pod a port-forward pointed at is gone). Players follow the client rules (backoff with jitter, 5 s silence = dead, `lastSeq`, an outbox confirmed by the echo or by a state, resent at 20 per second; everything in the outbox is resent, so the server's `cid` de-duplication is exercised). `--cut-every S` makes each player cut its own socket about every S seconds, 2 ms after sending a stroke. The JSON report (exit 1 if a check fails) checks: duplicates; missing (a stroke confirmed to its drawer that a teammate's canvas at the end of that round lacks); lost (unconfirmed at round_end though sent more than 1 s before); strokes drawn while disconnected and how many were confirmed (some must be, with cuts); every player has a checked canvas and learnt how every round it saw ended (except a round still running, or its current round while it was disconnected, when the drill stops); late rounds (> duration + 3 s); outages not recovered; any error code but `not_drawing`, any close code but 1006 / 1012. Breaking the server's `cid` check (tried once by hand) makes it report duplicates.
+
+```bash
+node scripts/drill.ts --url ws://127.0.0.1:18081/ws --url ws://127.0.0.1:18082/ws --url ws://127.0.0.1:18083/ws \
+  --fallback ws://127.0.0.1:8080/ws --rooms 3 --players 4 --seconds 100 --cut-every 25 --out drill.json
+```
+
+The rounds need an AI heartbeat: run `tools/fake-ai` with `REDIS_URL` pointing at the cluster's Redis (port-forward); `P_CORRECT=0` keeps rounds at their full 35 s. Results of the runs are in `docs/roadmap.md` (P2-3, P2-4).
 
 ## Tests
 
