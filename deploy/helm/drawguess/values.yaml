@@ -16,7 +16,9 @@ stateful:
 # ---------------------------------------------------------------------------
 # App components (P2-2). Every component starts on the stub image (services/stub);
 # its owner switches `image.repository` to drawguess/<component> when the real
-# image lands (docs/team-plan.md). All app images share one tag: the git SHA that
+# image lands (docs/team-plan.md). `env` goes to every image; `stubEnv` (the stub's
+# failure and fake-metric knobs) only while `image.repository` is drawguess/stub, so the
+# switch is that one line. All app images share one tag: the git SHA that
 # `make build` used, passed by `make deploy` as --set image.tag=... (never "latest").
 image:
   tag: ""
@@ -74,11 +76,12 @@ gameServer:
   port: 8080
   env:
     COMPONENT: game-server
-    # Stub only (remove when switching to the real image): moving placeholder metrics and
-    # POST /fake for dashboards and alert tests (services/stub/README.md).
+  stubEnv:
+    # Moving placeholder metrics and POST /fake for dashboards and alert tests
+    # (services/stub/README.md).
     FAKE_METRICS: "1"
-    # Stub only: 0.5 ms of CPU per received message, standing in for the real server's
-    # per-stroke work, so the load test (P3-3, demo 5) can drive the HPA.
+    # 0.5 ms of CPU per received message, standing in for the real server's per-stroke
+    # work, so the load test (P3-3, demo 5) can drive the HPA.
     FAKE_WORK_US: "500"
   # Connection settings injected from the stateful services: REDIS_URL, PG*.
   needsRedis: true
@@ -99,7 +102,9 @@ aiInference:
   port: 8080
   env:
     COMPONENT: ai-inference
-    # Stub only (remove when switching to the real image).
+    # I3/I4: the worker image downloads model.onnx here at build time (phase-0.5-design §4).
+    MODEL_PATH: /app/model/model.onnx
+  stubEnv:
     FAKE_METRICS: "1"
   needsRedis: true
   needsPostgres: false

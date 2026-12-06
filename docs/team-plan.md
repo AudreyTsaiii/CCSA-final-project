@@ -21,6 +21,8 @@ Nobody waits for another lane. Phase 0.5 produces the contracts (designed in `do
 | the trained model (AI worker) | dummy `model.onnx` | B |
 | real images (chart, HPA, PDB, monitoring, demos) | `services/stub` | C (done) |
 
+Switching a component from the stub to its real image is one line in `deploy/helm/drawguess/values.yaml`: `image.repository: drawguess/<component>`. The stub-only knobs (`stubEnv`, e.g. `FAKE_METRICS`) then stop applying, and `make lint` checks that every real image still gets the I4 variables it reads (`REDIS_URL`, `PG*`, `MODEL_PATH`). `services/ai-inference/` holds the worker, the shared rasterizer and `categories.txt`, so its Dockerfile belongs at `services/ai-inference/Dockerfile` (build context = that folder, image `drawguess/ai-inference`).
+
 Contract tests keep the fakes honest: every service validates its inputs and outputs against `contracts/` in `make test`, so swapping a fake for the real component rarely breaks.
 
 **Integration checkpoints** (weekly, never blocking: whatever is not real yet stays faked):

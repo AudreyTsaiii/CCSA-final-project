@@ -104,6 +104,11 @@ spec:
             {{- range $k, $v := $c.env }}
             - {name: {{ $k }}, value: {{ $v | quote }}}
             {{- end }}
+            {{- if eq $c.image.repository "drawguess/stub" }}
+            {{- range $k, $v := $c.stubEnv }}
+            - {name: {{ $k }}, value: {{ $v | quote }}}
+            {{- end }}
+            {{- end }}
             {{- if and $c.needsRedis $ctx.Values.redis.enabled }}
             - {name: REDIS_URL, value: "redis://{{ include "drawguess.redis.fullname" $ctx }}:6379"}
             {{- end }}
