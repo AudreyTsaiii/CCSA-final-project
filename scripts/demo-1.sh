@@ -88,5 +88,8 @@ node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients 
   > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" || true
 outages=$(python3 -c "import json; print(json.load(open('$DEMO_TMP/probe.json'))['outages'])" 2>/dev/null || echo "?")
 demo_check "10 players join over /ws and stay connected for 10 s" "$([[ $outages == 0 ]] && echo true || echo false)" "$outages outages"
+probe_game "$DEMO_TMP/probe.json"
+playing=$(python3 -c "import json; print(json.load(open('$DEMO_TMP/probe.json'))['playingClients'])" 2>/dev/null || echo 0)
+demo_check "the 10 players play (match started, strokes sent back)" "$([[ $playing == 10 ]] && echo true || echo false)" "$playing of 10 drawing"
 
 demo_end

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import net from 'node:net';
-import { backoffMs, runClient, summarize, RULES } from '../src/probe.js';
+import { backoffMs, roomOf, runClient, summarize, RULES } from '../src/probe.js';
+import { startFakeGame } from '../fixtures/fake-game.js';
 
 const STUB = new URL('../../../services/stub/src/server.js', import.meta.url).pathname;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -59,6 +60,45 @@ test('backoff grows x2 from 250 ms, caps at 5 s, with +-50 % jitter', () => {
   assert.equal(backoffMs(0, () => 0.999), 375); // 250 x 1.499, rounded
 });
 
+test('rooms: clients fill rooms of roomSize in order; the last room may be short', () => {
+  assert.deepEqual(roomOf(0, 30, 'p', 6), { room: 'p-0', roomSize: 6 });
+  assert.deepEqual(roomOf(29, 30, 'p', 6), { room: 'p-4', roomSize: 6 });
+  assert.deepEqual(roomOf(7, 10, 'p', 6), { room: 'p-1', roomSize: 4 });
+});
+
+// Run n clients in rooms of roomSize against a server, as main() does.
+async function runAll(url, n, roomSize, ms) {
+  const endAt = Date.now() + ms;
+  const results = await Promise.all(Array.from({ length: n }, (_, index) =>
+    runClient({ url, ...roomOf(index, n, 'r', roomSize), index, endAt })));
+  return summarize(results, { url, clients: n, duration: ms / 1000, rooms: Math.ceil(n / roomSize) });
+}
+
+test('proto 2 game server: every room readies, its host starts, everyone draws and gets strokes back', async (t) => {
+  const game = await startFakeGame();
+  t.after(() => game.close());
+  const s = await runAll(game.url, 7, 4, 3500); // rooms of 4 and 3
+  assert.equal(s.server, 'game');
+  assert.equal(s.outages, 0);
+  assert.deepEqual(s.errors, {});
+  assert.equal(s.matchStarts, 7, 'each player saw its match start');
+  assert.equal(s.playingClients, 7);
+  assert.ok(s.strokes.sent >= 7 && s.strokes.acked === s.strokes.sent, JSON.stringify(s.strokes));
+  for (const [id, room] of game.rooms) assert.equal(room.phase, 'drawing', id);
+  const types = new Set(game.received.map((m) => m.type));
+  assert.deepEqual([...types].sort(), ['join', 'pong', 'ready', 'start', 'stroke']);
+  assert.ok(game.received.filter((m) => m.type === 'join').every((m) => m.proto === 2));
+  assert.equal(game.received.filter((m) => m.type === 'start').length, 2, 'one start per room');
+});
+
+test('a server that only speaks another proto: the errors show in the summary', async (t) => {
+  const game = await startFakeGame({ proto: 1 });
+  t.after(() => game.close());
+  const s = await runAll(game.url, 2, 2, 1500);
+  assert.equal(s.playingClients, 0);
+  assert.equal(s.errors.unsupported_protocol, 2);
+});
+
 test('steady connection: no outages', async (t) => {
   const port = await freePort();
   const stub = await startStub(port);
@@ -67,6 +107,8 @@ test('steady connection: no outages', async (t) => {
   const results = await Promise.all([0, 1, 2].map((index) => runClient({ url: `ws://127.0.0.1:${port}/ws`, room: 'r', index, endAt })));
   const s = summarize(results, { url: 'x', clients: 3, duration: 3 });
   assert.equal(s.outages, 0);
+  assert.equal(s.server, 'stub');
+  assert.equal(s.playingClients, 3, 'the stub echoes strokes right away');
 });
 
 test('graceful restart: clients follow `reconnect` and are back quickly', async (t) => {

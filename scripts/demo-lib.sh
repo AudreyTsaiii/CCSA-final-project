@@ -5,7 +5,7 @@
 #   demo_metric <key> <value> [unit]  record a measured number
 #   demo_check <name> <true|false> "<detail>"
 #   demo_end                          print the summary, write the JSON, exit 0 iff all checks pass
-# Helpers: now, elapsed, wait_for, deployments_ready, rebalance, probe_start/probe_stop,
+# Helpers: now, elapsed, wait_for, deployments_ready, rebalance, probe_start/probe_stop/probe_game,
 #          sampler_start/sampler_stop, prom_query.
 #
 # Official vs rehearsal (R4): a run is official only if `scripts/preflight.sh --measure`
@@ -143,6 +143,25 @@ probe_start() {
   DEMO_PROBE_PID=$!
   DEMO_BG_PIDS+=("$DEMO_PROBE_PID")
 }
+# probe_game <probe.json>: record what the server spoke and whether the players played, and
+# check that it accepted them (proto 2: no unsupported_protocol / room_full / bad_message).
+probe_game() {
+  local g server playing matches errors refused
+  g=$(python3 - "$1" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+e = s.get("errors", {})
+refused = sum(e.get(k, 0) for k in ("unsupported_protocol", "room_full", "bad_message"))
+print(s.get("server", "?"), s.get("playingClients", 0), s.get("matchStarts", 0), ",".join(f"{k}:{v}" for k, v in e.items()) or "-", refused)
+EOF
+  ) || g="? 0 0 - 0"
+  read -r server playing matches errors refused <<< "$g"
+  demo_metric probe_server "$server"
+  demo_metric probe_playing_clients "$playing"
+  demo_metric probe_match_starts "$matches"
+  demo_metric probe_errors "$errors"
+  demo_check "players accepted by the server (protocol, room size)" "$([[ $refused == 0 && $server != none ]] && echo true || echo false)" "server $server, errors $errors"
+}
 # probe_stop: end the probe, record its numbers and the reconnect check (G2: < 5 s).
 probe_stop() {
   kill -TERM "$DEMO_PROBE_PID" 2>/dev/null
@@ -153,6 +172,7 @@ probe_stop() {
 import json; s = json.load(open('$DEMO_TMP/probe.json'))
 print(s['clients'], s['affectedClients'], s['outages'], s['unrecovered'], s['reconnectMs']['max'] or 0, s['reconnectMs']['p95'] or 0, s['gapMs']['max'] or 0, ','.join(f'{k}:{v}' for k, v in s['reasons'].items()) or '-')")
   read -r p_clients p_affected p_outages p_unrec p_max p_p95 p_gap p_reasons <<< "$s"
+  probe_game "$DEMO_TMP/probe.json"
   demo_metric probe_clients "$p_clients"
   demo_metric probe_affected_clients "$p_affected"
   demo_metric probe_outages "$p_outages"

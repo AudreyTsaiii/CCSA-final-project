@@ -11,12 +11,14 @@ make demo-5                                   # the same load plus HPA and laten
 
 ## What a virtual player does (`drawguess.js`)
 
-- Rooms of 4, 5, 6, 4, 5, 6 … players (200 players → 40 rooms). Each player sends `join` (I1), then draws in bursts: 2 s at 10 strokes per second (5–15 points each), then a 3 s pause. Players are out of phase, so the average is ~4 strokes per second per player (~800/s for 200).
-- Every stroke carries a `cid`. Its echo (stub) or broadcast (real game-server) gives the client-side **round trip**, `stroke_rtt`.
-- `ping` gets a `pong`. `reconnect` closes the socket, and the next k6 iteration reconnects after 0–500 ms.
+- Rooms of 4, 5, 6, 4, 5, 6 … players (200 players → 40 rooms). Each player sends `join` with **proto 2** (I1, team mode) and keeps its `playerId` (a UUID) across reconnects.
+- Lobby (`tools/probe/src/autopilot.js`, shared with the demo probe): every player presses ready; the room's host presses start once all connected players are ready, both teams have a player, and the room is full (or 5 s passed, for a short last room). After `match_end` they ready again. Against the stub (first message `hello`) there is no lobby.
+- While the round is drawing (and the player has a team), it draws in bursts: 2 s at 10 strokes per second (5–15 points each), then a 3 s pause. Players are out of phase, so the average is ~4 strokes per second per player (~800/s for 200). No strokes between rounds. `too_large` (the canvas is full while the timer is paused, e.g. no AI) → `clear`.
+- Every stroke carries a `cid`. Its echo (stub) or broadcast to the team (real game-server) gives the client-side **round trip**, `stroke_rtt`.
+- `ping` gets a `pong` (the game-server closes a socket it has not heard from for 10 s). `reconnect` closes the socket, and the next k6 iteration reconnects after 0–500 ms.
 - The script uses the legacy `k6/ws` module because it exposes the handshake status, so 429s (rate limit) are counted apart from other connect failures.
 
-Thresholds (k6 exits non-zero when one fails): 0 connect failures, 0 HTTP 429, `stroke_rtt` p99 < 150 ms. G4's official latency is the **server-side** fan-out p99 from Prometheus, which demo 5 checks; `stroke_rtt` adds network and queueing.
+Thresholds (k6 exits non-zero when one fails): 0 connect failures, 0 HTTP 429, `stroke_rtt` p99 < 150 ms, and no `unsupported_protocol` / `room_full` / `bad_message` from the server (`server_errors`, tagged by code; the summary also counts `matches_started`). G4's official latency is the **server-side** fan-out p99 from Prometheus, which demo 5 checks; `stroke_rtt` adds network and queueing.
 
 ## Results
 

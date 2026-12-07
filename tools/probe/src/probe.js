@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 // Player probe for demo scripts (P3-4): N WebSocket clients that follow the client rules of
 // docs/phase-0.5-design.md §2 and measure every outage they live through.
-//   - send `join`, then a small `stroke` every second (the stub echoes it, the real
-//     game-server acknowledges it), so any received message proves the path is alive;
+//   - I1 proto 2 (src/autopilot.js): join, answer pings, ready in the lobby, the room's host
+//     starts the match; rooms of --room-size players (<prefix>-0, <prefix>-1, ...);
+//   - a small `stroke` every second while the round is drawing (the stub echoes it, the real
+//     game-server sends it back to the team); any received message proves the path is alive;
 //   - 5 s without a message = dead connection (D15); 3 s timeout per connection attempt;
 //   - reconnect with backoff 250 ms x 2^n, capped at 5 s, +-50 % jitter (D11); after a
 //     server `reconnect` message, wait 0-500 ms first.
-// Usage: node src/probe.js --url ws://127.0.0.1:8080/ws --clients 30 --duration 60
+// Usage: node src/probe.js --url ws://127.0.0.1:8080/ws --clients 30 --duration 60 [--room demo-probe --room-size 6]
 // Prints one JSON summary on stdout; progress goes to stderr.
 import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
+import { createPlayer, ROOM_SIZE } from './autopilot.js';
 
 export const RULES = { silenceMs: 5000, connectTimeoutMs: 3000, strokeEveryMs: 1000, backoffBaseMs: 250, backoffCapMs: 5000 };
 
@@ -19,16 +22,23 @@ export function backoffMs(attempt, random = Math.random) {
 }
 
 function parseArgs(argv) {
-  const opts = { url: 'ws://127.0.0.1:8080/ws', clients: 30, duration: 60, room: 'demo-probe' };
+  const opts = { url: 'ws://127.0.0.1:8080/ws', clients: 30, duration: 60, room: 'demo-probe', roomSize: ROOM_SIZE };
   for (let i = 0; i < argv.length; i += 2) {
-    const key = argv[i].replace(/^--/, '');
-    opts[key] = ['clients', 'duration'].includes(key) ? Number(argv[i + 1]) : argv[i + 1];
+    const key = argv[i].replace(/^--/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    opts[key] = ['clients', 'duration', 'roomSize'].includes(key) ? Number(argv[i + 1]) : argv[i + 1];
   }
   return opts;
 }
 
-// One simulated player. Resolves with its outages when `endAt` passes or `signal` aborts.
-export function runClient({ url, room, index, endAt, signal, log = () => {} }) {
+// Client i of n -> its room and how many players that room gets (the last one may be short).
+export function roomOf(index, clients, prefix, roomSize) {
+  const r = Math.floor(index / roomSize);
+  return { room: `${prefix}-${r}`, roomSize: Math.min(roomSize, clients - r * roomSize) };
+}
+
+// One simulated player. Resolves with its outages and game counters when `endAt` passes or
+// `signal` aborts.
+export function runClient({ url, room, roomSize = ROOM_SIZE, index, endAt, signal, log = () => {} }) {
   return new Promise((resolveClient) => {
     const playerId = randomUUID();
     const outages = [];
@@ -37,12 +47,14 @@ export function runClient({ url, room, index, endAt, signal, log = () => {} }) {
     let lastMessageAt = null; // last message of the connection that just died
     let outage = null; // {detectedAt, lastMessageAt, attempts, reason}
     let finished = false;
+    const game = { server: null, strokesSent: 0, strokesAcked: 0, roundStarts: 0, matchStarts: 0, errors: {} };
+    const nextCid = () => `${playerId}:${++seq}`;
 
     const finish = () => {
       if (finished) return;
       finished = true;
       if (outage) outages.push({ ...outage, recoveredAt: null, reconnectMs: null, gapMs: null });
-      resolveClient({ index, outages });
+      resolveClient({ index, outages, game });
     };
     const stopTimer = setTimeout(finish, Math.max(0, endAt - Date.now()));
     signal?.addEventListener('abort', finish, { once: true });
@@ -56,13 +68,15 @@ export function runClient({ url, room, index, endAt, signal, log = () => {} }) {
       const connectTimer = setTimeout(() => { closedReason = 'connect-timeout'; ws.terminate(); }, RULES.connectTimeoutMs);
       let strokeTimer = null;
       let watchdog = null;
+      const player = createPlayer({ playerId, nextCid, roomSize });
+      const send = (m) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m)); };
 
       ws.on('open', () => {
-        ws.send(JSON.stringify({ type: 'join', proto: 1, room, name: `probe-${index}`, playerId }));
+        send(player.join(room, `probe-${index}`));
         strokeTimer = setInterval(() => {
-          if (ws.readyState !== WebSocket.OPEN) return;
-          seq += 1;
-          ws.send(JSON.stringify({ type: 'stroke', cid: `${playerId}:${seq}`, points: [[Math.random(), Math.random()]], color: '#000000', width: 4 }));
+          if (ws.readyState !== WebSocket.OPEN || !player.canDraw()) return;
+          game.strokesSent += 1;
+          send({ type: 'stroke', cid: nextCid(), points: [[Math.random(), Math.random()]], color: '#000000', width: 4 });
         }, RULES.strokeEveryMs);
         watchdog = setInterval(() => {
           if (Date.now() - lastAt > RULES.silenceMs) { closedReason = 'silent'; ws.terminate(); }
@@ -82,7 +96,16 @@ export function runClient({ url, room, index, endAt, signal, log = () => {} }) {
         }
         let msg = null;
         try { msg = JSON.parse(data.toString()); } catch { /* not JSON: still proves liveness */ }
-        if (msg && msg.type === 'reconnect') { closedReason = 'server-reconnect'; ws.close(); }
+        if (!msg) return;
+        for (const reply of player.onMessage(msg, lastAt)) send(reply);
+        game.server ??= player.state.server;
+        if (msg.type === 'stroke' && typeof msg.cid === 'string' && msg.cid.startsWith(`${playerId}:`)) game.strokesAcked += 1;
+        if (msg.type === 'round_start') { game.roundStarts += 1; if (msg.matchRound === 1) game.matchStarts += 1; }
+        if (msg.type === 'error') {
+          game.errors[msg.code] = (game.errors[msg.code] || 0) + 1;
+          if (game.errors[msg.code] === 1) log(`client ${index}: error ${msg.code}: ${msg.message}`);
+        }
+        if (msg.type === 'reconnect') { closedReason = 'server-reconnect'; ws.close(); }
       });
       ws.on('error', () => { if (!closedReason) closedReason = 'error'; });
       ws.on('close', () => {
@@ -115,8 +138,20 @@ export function summarize(results, opts) {
   const pct = (p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)] : null);
   const reasons = {};
   for (const o of outages) reasons[o.reason] = (reasons[o.reason] || 0) + 1;
+  const games = results.map((r) => r.game ?? { errors: {} });
+  const errors = {};
+  for (const g of games) for (const [code, n] of Object.entries(g.errors)) errors[code] = (errors[code] || 0) + n;
+  const sum = (k) => games.reduce((n, g) => n + (g[k] ?? 0), 0);
   return {
     url: opts.url, clients: opts.clients, durationS: opts.duration,
+    // What the server spoke (stub = echo, game = proto 2 game-server), and whether the players
+    // got to play: matches started, strokes drawn and sent back, error codes received.
+    server: [...new Set(games.map((g) => g.server ?? 'none'))].sort().join(','),
+    rooms: opts.rooms ?? null,
+    playingClients: games.filter((g) => g.strokesAcked > 0).length,
+    strokes: { sent: sum('strokesSent'), acked: sum('strokesAcked') },
+    roundStarts: sum('roundStarts'), matchStarts: sum('matchStarts'),
+    errors,
     affectedClients: new Set(outages.map((o) => o.client)).size,
     outages: outages.length, unrecovered: outages.length - recovered.length, reasons,
     reconnectMs: { p50: pct(50), p95: pct(95), max: sorted.at(-1) ?? null },
@@ -134,8 +169,9 @@ async function main() {
   const ac = new AbortController();
   process.on('SIGTERM', () => ac.abort());
   process.on('SIGINT', () => ac.abort());
-  const clients = Array.from({ length: opts.clients }, (_, index) => runClient({ url: opts.url, room: opts.room, index, endAt, signal: ac.signal, log }));
-  const summary = summarize(await Promise.all(clients), opts);
+  const clients = Array.from({ length: opts.clients }, (_, index) =>
+    runClient({ url: opts.url, ...roomOf(index, opts.clients, opts.room, opts.roomSize), index, endAt, signal: ac.signal, log }));
+  const summary = summarize(await Promise.all(clients), { ...opts, rooms: Math.ceil(opts.clients / opts.roomSize) });
   process.stdout.write(`${JSON.stringify(summary)}\n`);
   process.exit(0);
 }
