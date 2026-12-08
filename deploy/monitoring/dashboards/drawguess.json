@@ -119,7 +119,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(drawguess_rooms_active{namespace=\"$namespace\"})",
+          "expr": "max(drawguess_rooms_active{namespace=\"$namespace\"})",
           "legendFormat": ""
         }
       ],

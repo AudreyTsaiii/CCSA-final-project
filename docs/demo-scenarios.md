@@ -30,3 +30,4 @@ DEMO_UNOFFICIAL=1 make demo-7 # rehearsal on a busy machine; the result is marke
 - `tools/probe` plays 30 simulated players through the Ingress for the duration of the action, following the client rules in `docs/phase-0.5-design.md` §2. It reports every outage's reconnect time (from detecting the failure) and the player-visible gap.
 - Before a live demo on a fresh cluster: `make preload` (all images into all nodes; see the roadmap P3-4 note on its disk cost).
 - Demos 7 and 10 act on agent nodes only (D13); pick one with `DEMO_NODE=k3d-drawguess-agent-1`.
+- Demo 1 deploys into a namespace that does not exist yet: run it on a fresh cluster (`make cluster-down cluster-up monitoring build`, then `make demo-1`), or `DEMO_RESET=1 make demo-1` to delete `drawguess-<env>` and its data first.

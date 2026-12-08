@@ -27,7 +27,7 @@ The game is small; autoscaling is here to prove the system *adapts*, and to cont
 - Grafana dashboard showing: connections, active rooms, stroke fan-out p99, AI queue pending, AI inference p99, pod counts per deployment, AI circuit state.
 - Alerts (PrometheusRule):
   - `AIUnavailable`: `drawguess_ai_circuit_open == 1` for 30 s
-  - `AIQueueBacklog`: `drawguess_ai_queue_pending > 20` for 1 m
+  - `AIQueueBacklog`: `max(drawguess_ai_queue_pending) > 20` for 1 m
   - `HighFanoutLatency`: stroke fan-out p99 > 150 ms for 2 m
   - `PodCrashLooping`: restarts increasing
 - **Target:** an alert fires **< 1 min** after the corresponding failure is injected.

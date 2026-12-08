@@ -171,7 +171,7 @@ Environment the chart provides (add new names here first):
 | `REDIS_URL` | game-server, worker | `redis://drawguess-redis:6379` |
 | `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD` | game-server | libpq names, read natively by `pg` |
 | `SNAPSHOT_INTERVAL_MS` | game-server | `1000` |
-| `MODEL_PATH` | worker | `/app/model/model.onnx` (to be added to the chart) |
+| `MODEL_PATH` | worker | `/app/model/model.onnx` (chart: `aiInference.env`) |
 
 Local development uses Redis on **16379** and PostgreSQL on **15432** (R3), so every service reads these variables, never hard-coded defaults.
 

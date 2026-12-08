@@ -18,6 +18,12 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - **Fix:** check the cache is running (`docker ps --filter name=k3d-drawguess-cache`, `curl http://127.0.0.1:5005/v2/_catalog`); start it with `make cluster-up` (it re-creates a missing cache); wait for the hourly window or export `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`, then `make cluster-down cache-down cluster-up`.
 - **Verify:** pods pull and become Ready; the image shows up in the cache catalog.
 
+## Pods `Evicted` / `Pending`, nodes tainted `disk-pressure` (R7)
+- `kubectl describe nodes | grep -E '^Name:|DiskPressure'` shows `True`; `make preflight` FAILs on it.
+- `df -h /var/lib/docker`: the kubelets evict below 10 GiB free (`deploy/k3d/cluster.yaml`). Below that, space must be freed on the host (not ours to delete: ask its owners); our own share is the cluster, the image cache (`make cache-down`) and old `drawguess/*` images.
+- Plenty of space but still `DiskPressure`: the cluster was created before the absolute thresholds and still uses the kubelet's percentages. `make cluster-down cluster-up`, then `make monitoring`, `make build`, `make deploy`.
+- Evicted pods stay listed after recovery; the Deployments' new pods replace them. `kubectl -n <ns> delete pod --field-selector=status.phase=Failed` clears the list.
+
 ## Recreate the cluster / reclaim disk
 - `make cluster-down cluster-up`: fresh cluster in about 45 s; images come from the cache.
 - `make cluster-down cache-down`: also deletes the image cache (next `cluster-up` pulls everything from Docker Hub again).

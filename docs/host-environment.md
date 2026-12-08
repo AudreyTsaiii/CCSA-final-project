@@ -1,6 +1,6 @@
-# Host environment risks (R1–R6)
+# Host environment risks (R1–R7)
 
-The demo cluster is k3d on a single Linux host (ADR-006). On a **shared lab machine** that also runs other services, six things can break the project or skew its numbers. Each risk has a check in `make preflight` and a mitigation owned by a roadmap task.
+The demo cluster is k3d on a single Linux host (ADR-006). On a **shared lab machine** that also runs other services, seven things can break the project or skew its numbers. Each risk has a check in `make preflight` and a mitigation owned by a roadmap task.
 
 Run `make preflight` before `make cluster-up`, and `make preflight-measure` before recording any number for `goals.md`.
 
@@ -12,6 +12,7 @@ Run `make preflight` before `make cluster-up`, and `make preflight-measure` befo
 | R4 | Other heavy workloads | Medium (long unattended jobs are easy to forget) | Latency/HPA numbers not reproducible | `preflight-measure` FAIL | P3-4 |
 | R5 | Shared host, public ingress port | Low–medium | Cluster removed by another user's cleanup; Grafana exposed | `preflight` WARN | P0-2, P3-1, AGENTS.md rule 12 |
 | R6 | Host-level Kubernetes | Low | Commands hit the host's cluster instead of ours | `lib.sh` guard, `preflight` | P0-1 (`lib.sh`), P0-2 |
+| R7 | Host disk filled by others | Happened (2026-12-01) | Every node under DiskPressure: all pods evicted, nothing schedules | `preflight` FAIL | P3-4 (absolute kubelet eviction thresholds in `deploy/k3d/cluster.yaml`) |
 
 ## R1 — inotify instance limit
 
@@ -71,3 +72,14 @@ Images from Docker Verified Publishers / sponsored open-source projects (e.g. `r
 - `scripts/lib.sh` refuses to run as root and pins every call to `--context k3d-drawguess` (`kc`, `hc`). Scripts never call bare `kubectl` or `helm`.
 - P0-2: API server on `127.0.0.1:6550` (not exposed to the network, stable port); ingress on 8080 and TLS on 8443, never 80/443/6443.
 - `preflight` fails if `kubectl` resolves to the k3s binary and warns on client/server version skew > 1.
+
+## R7 — host disk filled by others
+
+**Mechanism.** Every k3d node is a container whose kubelet measures the **host's** disk (containerd and pod data live under `/var/lib/docker`). Kubernetes' default hard-eviction thresholds are percentages: below 10 % free (nodefs) or 15 % (imagefs) a node reports `DiskPressure`, gets the `disk-pressure:NoSchedule` taint and evicts its pods. On the lab host's shared 468 GB disk that is 47–70 GB, so other people's VMs and models decide whether our cluster runs: DrawGuess itself uses about 7 GB (25 GB during `make preload`).
+
+**Observed.** On 2026-12-01 the host dropped to 29 GB free (6 %). All four nodes went to `DiskPressure` at the same minute and stayed there; every app pod was evicted or `Pending` for three days. Nothing in the cluster looked broken except the pod list, and `preflight` passed (it only checked for 20 GB free).
+
+**Mitigation.**
+- `deploy/k3d/cluster.yaml` sets absolute thresholds on every kubelet: evict below **10 GiB** free (`nodefs`/`imagefs`), keep the memory and inode defaults, and start image garbage collection only above 95 % used, so a nearly full shared disk does not delete images preloaded for the demo. Applies to clusters created after the change (`make cluster-down cluster-up`).
+- `preflight`: FAIL below 15 GB free (the threshold plus a margin), WARN below 30 GB (not enough for `make preload` on top), and FAIL while any node reports `DiskPressure`.
+- Free space is the host owners' call; this project never deletes data outside its own containers and volumes (rule 12).

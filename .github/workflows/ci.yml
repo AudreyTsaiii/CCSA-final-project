@@ -26,6 +26,25 @@ jobs:
     name: lint + unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Redis + PostgreSQL for integration tests, like `make dev-deps` locally: same images
+    # (deploy/dev/docker-compose.deps.yml, which follows the Helm chart; keep all three in
+    # sync), same ports and credentials (scripts/dev-deps.sh `env`). Fresh and empty per run.
+    services:
+      redis:
+        image: redis:8.10.3-alpine3.23
+        ports: ["16379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+      postgres:
+        image: postgres:18.7-alpine3.24
+        env:
+          POSTGRES_DB: drawguess
+          POSTGRES_USER: drawguess
+          POSTGRES_PASSWORD: drawguess-dev
+        ports: ["15432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U drawguess -d drawguess"
+          --health-interval 2s --health-timeout 2s --health-retries 30
     steps:
       - uses: actions/checkout@v7
 
@@ -63,3 +82,13 @@ jobs:
 
       - name: make test
         run: make test
+        env:
+          # The service containers above; REQUIRE_REDIS=1 makes a test that would skip
+          # for lack of Redis fail instead, so CI really runs the integration tests.
+          REDIS_URL: redis://127.0.0.1:16379
+          PGHOST: 127.0.0.1
+          PGPORT: "15432"
+          PGDATABASE: drawguess
+          PGUSER: drawguess
+          PGPASSWORD: drawguess-dev
+          REQUIRE_REDIS: "1"

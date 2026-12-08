@@ -2,14 +2,17 @@
 # make lint: static checks, identical locally and in CI (.github/workflows/ci.yml).
 #   - shellcheck for scripts/*.sh
 #   - Makefile contract: every script a target calls exists and is executable
-#   - Node projects (services/*/package.json): `npm run lint`
-#   - Python projects (services/**/pyproject.toml, uv): `uv run ruff check .`
-#   - Helm chart (deploy/helm/drawguess): `helm lint` + `helm template` per values file
+#   - Node projects (node_projects in scripts/projects.sh): `npm run lint`
+#   - Python projects (python_projects in scripts/projects.sh, uv): `uv run ruff check .`
+#   - Helm chart (deploy/helm/drawguess): `helm lint` + `helm template` per values file, and
+#     the app env with stub vs real images (stub knobs only on the stub, I4 variables always)
 #   - Grafana dashboards: valid JSON
 # Projects are discovered, so a new service is linted as soon as it exists.
 source "$(dirname "$0")/lib.sh"
 source "$REPO_ROOT/scripts/projects.sh"
 cd "$REPO_ROOT"
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
 
 info "== shellcheck"
 require_tool shellcheck
@@ -59,6 +62,45 @@ if [[ -f $chart/Chart.yaml ]]; then
       --api-versions monitoring.coreos.com/v1/PrometheusRule >/dev/null
     ok "helm lint + template with $v"
   done
+  # Switching a component to its real image (one line, docs/team-plan.md) must drop the
+  # stub's knobs and still give each service the variables it reads (I4, phase-0.5-design §5).
+  render() { hc template drawguess "$chart" --set image.tag=lint "$@"; }
+  render > "$tmp_dir/stub.yaml"
+  render --set frontend.image.repository=drawguess/frontend \
+    --set gameServer.image.repository=drawguess/game-server \
+    --set aiInference.image.repository=drawguess/ai-inference > "$tmp_dir/real.yaml"
+  python3 - "$tmp_dir/stub.yaml" "$tmp_dir/real.yaml" <<'EOF' || die "chart: environment of the app Deployments is wrong (see above)"
+import re, sys
+def envs(path):
+    out = {}
+    for doc in open(path).read().split("\n---\n"):
+        m = re.search(r"^kind: Deployment\n.*?^  name: drawguess-([a-z-]+)$", doc, re.M | re.S)
+        if m:
+            out[m.group(1)] = set(re.findall(r"^ {12}- (?:\{name: |name: )([A-Z_]+)", doc, re.M))
+    return out
+stub, real = envs(sys.argv[1]), envs(sys.argv[2])
+common = {"PORT", "VERSION", "POD_NAME", "COMPONENT"}
+need = {
+    "frontend": common,
+    "game-server": common | {"REDIS_URL", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"},
+    "ai-inference": common | {"REDIS_URL", "MODEL_PATH"},
+}
+bad = []
+for comp, names in need.items():
+    for label, rendered in (("stub", stub), ("real", real)):
+        missing = names - rendered.get(comp, set())
+        if missing:
+            bad.append(f"{comp} ({label} image) lacks {sorted(missing)}")
+    fake = {n for n in real.get(comp, set()) if n.startswith("FAKE_")}
+    if fake:
+        bad.append(f"{comp} (real image) still gets stub-only {sorted(fake)}")
+if "FAKE_METRICS" not in stub.get("game-server", set()):
+    bad.append("game-server (stub) lost FAKE_METRICS (dashboards and alert tests need it)")
+for b in bad:
+    print(f"FAIL {b}", file=sys.stderr)
+sys.exit(1 if bad else 0)
+EOF
+  ok "app env: stub knobs only on the stub; real images get MODEL_PATH / REDIS_URL / PG* (I4)"
 else
   info "== helm chart: $chart/Chart.yaml not there yet (P2-1), skipped"
 fi
