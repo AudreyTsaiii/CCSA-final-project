@@ -2,19 +2,19 @@ import { backoffDelay } from './backoff.ts';
 import { Board } from './board.ts';
 import { CidSource, Outbox } from './outbox.ts';
 import {
-  PROTO, parseServerMessage,
-  type ClientMsg, type JoinMsg, type OutboxMsg, type ServerMsg, type StrokeFields, type Team,
-  type TurnInfo,
+  CLOSE_REPLACED, PROTO, RESEND_PER_SEC, parseServerMessage,
+  type ClientMsg, type JoinMsg, type OutboxMsg, type Phase, type ServerMsg, type StrokeFields, type Team,
 } from './protocol.ts';
 
-export type Status = 'connecting' | 'connected' | 'reconnecting' | 'closed';
+/** replaced: another tab of the same player took the seat (close code 4001); no reconnect. */
+export type Status = 'connecting' | 'connected' | 'reconnecting' | 'closed' | 'replaced';
 
 /** The part of the browser WebSocket this client uses (Node 24 has the same global). */
 export interface SocketLike {
   readonly readyState: number;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
-  onclose: ((ev: unknown) => void) | null;
+  onclose: ((ev: { code?: number }) => void) | null;
   onerror: ((ev: unknown) => void) | null;
   send(data: string): void;
   close(): void;
@@ -31,6 +31,8 @@ export interface ClientOptions {
   heartbeatMs?: number;
   /** A connection attempt that is not open by then is abandoned (D15). */
   connectTimeoutMs?: number;
+  /** At most this many strokes and clears per second (the server refuses more than 30). */
+  sendPerSec?: number;
   onMessage?: (msg: ServerMsg) => void;
   onStatus?: (status: Status) => void;
   /** The board or the outbox changed: repaint. */
@@ -43,11 +45,13 @@ const OPEN = 1;
 /**
  * One player's connection to the game server: join, the outbox of unacknowledged strokes
  * (D5), replay on reconnect, reconnect with backoff and jitter (D11), the heartbeat watchdog
- * (D15), and the player's relay turn (team mode, proto 2). It reconnects until close().
+ * (D15), and the room's phase, host and the player's team (team mode, proto 2). It reconnects
+ * until close(), or until another tab of the same player takes the seat (close code 4001).
  *
- * Replay: a reconnect joins with lastSeq 0, so the server sends the whole own canvas and the
- * board is rebuilt from it. (seq is shared by both teams' strokes and submissions, so a gap
- * in a partial replay cannot tell whether a clear happened while away.)
+ * Replay: the server's state always carries the whole own canvas, and the board is rebuilt from
+ * it. The outbox is resent in order after every reconnect, at most sendPerSec (20) per second:
+ * after a long outage it holds more than the server's 30 per second, and going over gets the
+ * connection closed (1008).
  */
 export class GameClient {
   readonly board = new Board();
@@ -63,8 +67,11 @@ export class GameClient {
   #round: number | null = null;
   #lastSeq = 0;
   #team: Team | null = null;
-  #turn: TurnInfo | null = null;
+  #hostId: string | null = null;
+  #phase: Phase = 'waiting';
   #everJoined = false;
+  #sentAt: number[] = []; // send times of strokes and clears in the last second
+  #pumpTimer: ReturnType<typeof setTimeout> | null = null;
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
   #connectTimer: ReturnType<typeof setTimeout> | null = null;
   #heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -75,6 +82,7 @@ export class GameClient {
       random: Math.random,
       heartbeatMs: 5_000,
       connectTimeoutMs: 3_000,
+      sendPerSec: RESEND_PER_SEC,
       ...options,
     };
     this.#cids = new CidSource(options.playerId);
@@ -100,18 +108,21 @@ export class GameClient {
     return this.#team;
   }
 
-  /** The own team's current relay turn, or null (between rounds, or not in this round's order). */
-  get turn(): TurnInfo | null {
-    return this.#turn;
+  get hostId(): string | null {
+    return this.#hostId;
   }
 
-  get myTurn(): boolean {
-    return this.#turn?.drawer === this.#o.playerId;
+  get isHost(): boolean {
+    return this.#hostId === this.#o.playerId;
   }
 
-  get lastDrawer(): boolean {
-    const t = this.#turn;
-    return this.myTurn && t !== null && t.index === t.order.length - 1;
+  get phase(): Phase {
+    return this.#phase;
+  }
+
+  /** In a round, with a team (not watching): the player may stroke and clear. */
+  get canDraw(): boolean {
+    return this.#joined && this.#phase === 'drawing' && this.#team !== null;
   }
 
   start(): this {
@@ -140,16 +151,19 @@ export class GameClient {
     return this.#send({ type: 'chat', text });
   }
 
-  /** Hand the turn to the next teammate (not for the last drawer). Returns true if sent. */
-  pass(): boolean {
-    if (!this.myTurn || this.lastDrawer) return false;
-    return this.#send({ type: 'pass', cid: this.#cids.next() });
+  /** Lobby: ready or not. Not queued: sent now or never (returns false). */
+  ready(ready: boolean): boolean {
+    return this.#send({ type: 'ready', ready });
   }
 
-  /** Ask the AI to guess the team's canvas (last drawer only). Not queued: sent now or never. */
-  submit(): boolean {
-    if (!this.lastDrawer) return false;
-    return this.#send({ type: 'submit', cid: this.#cids.next() });
+  /** Lobby, host only: start the match. Not queued. */
+  startMatch(): boolean {
+    return this.#send({ type: 'start' });
+  }
+
+  /** Lobby: switch to the other team. Not queued. */
+  switchTeam(team: Team): boolean {
+    return this.#send({ type: 'team', team });
   }
 
   /** Test hook: the socket dies without a close frame (a node stop, D15). */
@@ -162,9 +176,33 @@ export class GameClient {
   }
 
   #enqueue(msg: OutboxMsg): void {
-    const entry = this.outbox.add(msg, this.#lastSeq);
-    if (this.#joined && this.#send(msg)) entry.sentOn = this.#conn;
+    this.outbox.add(msg, this.#lastSeq);
+    this.#pump();
     this.#o.onBoard?.();
+  }
+
+  /**
+   * Sends the outbox entries not sent on this connection, in order, at most sendPerSec in any
+   * second; the rest wait for a timer. Order matters: an echo settles the earlier entries sent
+   * on the same connection (Outbox.ack).
+   */
+  #pump(): void {
+    if (this.#pumpTimer || !this.#joined) return;
+    const now = Date.now();
+    this.#sentAt = this.#sentAt.filter((t) => now - t < 1000);
+    for (const e of this.outbox.entries()) {
+      if (e.sentOn === this.#conn) continue;
+      if (this.#sentAt.length >= this.#o.sendPerSec) {
+        this.#pumpTimer = setTimeout(() => {
+          this.#pumpTimer = null;
+          this.#pump();
+        }, 1000 - (now - this.#sentAt[0]) + 1);
+        return;
+      }
+      if (!this.#send(e.msg)) return;
+      e.sentOn = this.#conn;
+      this.#sentAt.push(now);
+    }
   }
 
   #send(msg: ClientMsg): boolean {
@@ -207,8 +245,18 @@ export class GameClient {
       const msg = parseServerMessage(ev.data);
       if (msg) this.#handle(msg);
     };
-    ws.onclose = () => {
-      if (conn === this.#conn) this.#lost();
+    ws.onclose = (ev) => {
+      if (conn !== this.#conn) return;
+      if (ev?.code === CLOSE_REPLACED) {
+        // Another tab of this player took the seat: reconnecting would take it back and forth.
+        this.#o.log?.('replaced');
+        this.#closed = true;
+        this.#clearTimers();
+        this.#drop();
+        this.#setStatus('replaced');
+        return;
+      }
+      this.#lost();
     };
     ws.onerror = () => {
       if (conn === this.#conn) this.#lost();
@@ -220,22 +268,29 @@ export class GameClient {
     switch (msg.type) {
       case 'state': {
         const sameRound = this.#everJoined && this.#round === msg.round;
-        this.board.reset(msg.strokes); // a larger replay follows as stroke messages
+        this.board.reset(msg.strokes); // a larger canvas follows as stroke messages
         if (!sameRound && this.#round !== null) this.outbox.clear(); // last round's strokes
         this.#round = msg.round;
         this.#lastSeq = msg.seq;
         this.#team = msg.you.team;
-        this.#turn = msg.turn;
-        if (!this.myTurn) this.outbox.clear(); // the turn moved on while away: they would be refused
+        this.#hostId = msg.hostId;
+        this.#phase = msg.phase;
+        if (msg.phase !== 'drawing' || msg.you.team === null) this.outbox.clear(); // would be refused
         for (const s of msg.strokes) if (s.by === this.#o.playerId) this.outbox.ack(s.cid);
         this.#joined = true;
         this.#everJoined = true;
         this.#attempt = 0;
+        this.#sentAt = [];
         this.#setStatus('connected');
-        for (const e of this.outbox.entries()) {
-          if (this.#send(e.msg)) e.sentOn = this.#conn;
-        }
+        this.#pump();
         repaint = true;
+        break;
+      }
+      case 'players': {
+        // The own team changes in the lobby (a switch, a watcher getting a team at match_end).
+        const me = msg.players.find((p) => p.playerId === this.#o.playerId);
+        if (me) this.#team = me.team;
+        this.#hostId = msg.hostId;
         break;
       }
       case 'stroke':
@@ -252,23 +307,21 @@ export class GameClient {
         break;
       case 'round_start':
         this.#round = msg.round;
-        this.#turn = null; // each team's first turn follows
+        this.#phase = 'drawing';
         this.board.reset([]);
-        this.outbox.clear();
+        this.outbox.clear(); // the server forgot the last round's cids
         repaint = true;
         break;
       case 'round_end':
-        this.#turn = null;
+        this.#phase = 'between';
         break;
-      case 'turn':
-        this.#turn = msg;
-        if (!this.myTurn) this.#dropUnsent();
-        repaint = true;
+      case 'match_end':
+        this.#phase = 'waiting'; // back in the lobby
         break;
       case 'error':
-        // A stroke sent just as the turn ended is refused; it would stay painted until the
-        // round ends, so drop everything waiting.
-        if (msg.code === 'not_your_turn' || msg.code === 'not_drawing') {
+        // A stroke sent just as the round ended is refused; it would stay painted until the
+        // next round, so drop everything waiting.
+        if (msg.code === 'not_drawing') {
           this.outbox.clear();
           repaint = true;
         }
@@ -289,11 +342,6 @@ export class GameClient {
     if (repaint) this.#o.onBoard?.();
   }
 
-  /** Strokes not sent yet can no longer be drawn by us; sent ones still get their echo. */
-  #dropUnsent(): void {
-    for (const e of this.outbox.entries()) if (e.sentOn === null) this.outbox.ack(e.msg.cid);
-  }
-
   #lost(): void {
     this.#drop();
     this.#scheduleRetry();
@@ -302,6 +350,10 @@ export class GameClient {
   #drop(): void {
     this.#clear('connect');
     this.#clear('heartbeat');
+    if (this.#pumpTimer) {
+      clearTimeout(this.#pumpTimer);
+      this.#pumpTimer = null;
+    }
     this.#joined = false;
     const ws = this.#ws;
     this.#ws = null;

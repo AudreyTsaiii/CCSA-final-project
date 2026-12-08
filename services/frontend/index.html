@@ -12,7 +12,7 @@
         <h1>DrawGuess</h1>
         <label>Your name <input id="join-name" maxlength="20" required autocomplete="nickname" /></label>
         <label>Room <input id="join-room" maxlength="32" required pattern="[a-z0-9-]{1,32}" /></label>
-        <p class="hint">Room: lowercase letters, digits and "-". Share the page link to play together; you join the smaller team.</p>
+        <p class="hint">Room: lowercase letters, digits and "-". Share the page link to play together; you join the smaller team and can switch in the lobby.</p>
         <button type="submit" class="primary">Join</button>
       </form>
     </dialog>
@@ -46,10 +46,8 @@
           </div>
         </div>
 
-        <div id="relay" class="relay" aria-label="Drawing order"></div>
-
         <div class="canvas-wrap">
-          <div class="mono muted small canvas-label">Your team's canvas · the other team cannot see it</div>
+          <div id="canvas-label" class="mono muted small canvas-label">Your team's canvas · the other team cannot see it</div>
           <canvas id="canvas" aria-label="Your team's canvas"></canvas>
           <div id="overlay" class="overlay" hidden><div id="overlay-text"></div></div>
         </div>
@@ -62,7 +60,11 @@
           <button id="clear" type="button">Clear</button>
         </div>
 
-        <button id="action" type="button" class="action" disabled>Waiting for the round</button>
+        <div id="lobby" class="lobby" hidden>
+          <button id="switch-team" type="button">Switch team</button>
+          <button id="action" type="button" class="action">Ready</button>
+          <button id="start" type="button" class="action start" hidden>Start match</button>
+        </div>
         <div id="action-hint" class="mono muted small center"></div>
         <div id="pending" class="mono muted small center"></div>
       </section>
@@ -70,7 +72,7 @@
       <aside class="side">
         <section class="card">
           <div class="card-head"><span class="mono">AI result</span><span id="guess-note" class="mono muted"></span></div>
-          <div id="verdict" class="verdict">Nothing submitted yet</div>
+          <div id="verdict" class="verdict">Waiting for the match</div>
           <ol id="guesses" class="guesses"></ol>
         </section>
         <section class="card">
