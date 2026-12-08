@@ -363,6 +363,13 @@ class Player {
   }
 }
 
+// --seconds is the upper bound: SIGTERM / SIGINT (a demo script whose scenario is over) stop the
+// drill early, also while the players are still joining, and it still checks and reports.
+let stopEarly = () => {};
+const stopped = new Promise<void>((res) => (stopEarly = res));
+process.once('SIGTERM', () => stopEarly());
+process.once('SIGINT', () => stopEarly());
+
 const players: Player[] = [];
 for (let r = 0; r < ROOMS; r++) {
   for (let i = 0; i < PER_ROOM; i++) players.push(new Player(`${opt.prefix}-${r}`, `P${i}`, urls[(r + i) % urls.length]!));
@@ -370,7 +377,7 @@ for (let r = 0; r < ROOMS; r++) {
 // join one by one per room, so the teams alternate a, b, a, b
 for (let i = 0; i < PER_ROOM; i++) {
   for (let r = 0; r < ROOMS; r++) players[r * PER_ROOM + i]!.connect();
-  await new Promise((res) => setTimeout(res, 300));
+  await Promise.race([stopped, new Promise((res) => setTimeout(res, 300))]);
 }
 const timers = [setInterval(() => players.forEach((p) => p.draw()), STROKE_MS), setInterval(() => players.forEach((p) => p.check()), 500)];
 if (CUT_EVERY_MS > 0) {
@@ -380,7 +387,8 @@ if (CUT_EVERY_MS > 0) {
     }, 1000),
   );
 }
-await new Promise((res) => setTimeout(res, SECONDS * 1000));
+await Promise.race([stopped, new Promise((res) => setTimeout(res, SECONDS * 1000))]);
+const ranMs = at(); // since the first join
 stopping = true;
 for (const t of timers) clearInterval(t);
 for (const p of players) {
@@ -421,7 +429,7 @@ const notTold: { player: string; round: number }[] = [];
 for (const p of players) {
   for (const r of p.started) if (!p.told.has(r) && !stillRunning(`${p.room}/${r}`) && !(p.outage && r === p.round)) notTold.push({ player: p.id, round: r });
 }
-const notRecovered = players.filter((p) => p.outage && p.outage.at < SECONDS * 1000 - 6000);
+const notRecovered = players.filter((p) => p.outage && p.outage.at < ranMs - 6000);
 const noView = players.filter((p) => p.team && !viewsPerPlayer.get(p.id));
 const toState = outages.map((o) => o.toStateMs!).sort((a, b) => a - b);
 const kind = (o: Outage) => `${o.how}${o.code ? `:${o.code}` : ''}${o.reconnectMsg ? '+reconnect' : ''}`;
@@ -443,7 +451,7 @@ const report = {
   fallback: opt.fallback ?? null,
   rooms: ROOMS,
   players: players.length,
-  seconds: SECONDS,
+  seconds: Math.round(ranMs / 100) / 10,
   roundsSeen: rounds.size,
   roundsEnded: [...rounds.values()].filter((r) => r.ended).length,
   strokesConfirmed: [...confirmed.values()].reduce((n, m) => n + [...m.values()].reduce((k, s) => k + s.size, 0), 0),
