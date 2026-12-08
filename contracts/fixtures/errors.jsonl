@@ -1,0 +1,6 @@
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"bad_message","message":"stroke.points: must have at most 256 items"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"unsupported_protocol","message":"proto 2 is not supported; use 1"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"not_joined","message":"send join first"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"room_full","message":"room demo-1 has 8 players"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"too_large","message":"2000 strokes this round"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"rate_limited","message":"at most 30 strokes per second"}}

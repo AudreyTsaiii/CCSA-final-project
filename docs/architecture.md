@@ -18,8 +18,8 @@ Production note: in a real deployment Redis and PostgreSQL would be managed clou
 1. Browser loads static files from `frontend` through the Ingress.
 2. Browser opens `wss://<host>/ws` → Ingress → any `game-server` pod, and sends `join` (room, name, playerId, `lastSeq` on reconnect).
 3. A stroke from a player is appended to Redis (`room:{id}:strokes`) and published on channel `room:{id}`. Every game-server pod subscribed to that channel forwards it to its own connected players in that room.
-4. Every snapshot interval (default 1000 ms, configurable `SNAPSHOT_INTERVAL_MS`) the pod that owns the room's timer tries `SET ai:pending:{room} 1 NX EX 5`. Only if it succeeds does it `XADD ai:snapshots` with `{room, round, seq}`. This guarantees **at most one pending AI request per room**.
-5. An `ai-inference` worker reads from consumer group `ai-workers`, loads the room's strokes from Redis, rasterizes them to 28×28, runs the ONNX model, then publishes `{"type":"ai_guess",...}` on `room:{id}`, `XACK`s the entry and deletes `ai:pending:{room}`.
+4. Every snapshot interval (default 1000 ms, configurable `SNAPSHOT_INTERVAL_MS`) the pod that owns the room's timer tries `SET ai:pending:{room} 1 NX EX 5`. Only if it succeeds does it `XADD ai:snapshots` with `{room, round, seq, enqueuedAt}` (`contracts/ai-stream.schema.json`). This guarantees **at most one pending AI request per room**.
+5. An `ai-inference` worker reads from consumer group `ai-workers`, loads the room's strokes from Redis, rasterizes them to 28×28, runs the ONNX model, then publishes the envelope `{"origin":"ai-inference/<pod>","msg":{"type":"ai_guess",...}}` on `room:{id}`, `XACK`s the entry and deletes `ai:pending:{room}`.
 6. If the request's `seq` is older than the room's current stroke seq by more than `STALE_SEQ_THRESHOLD`, the worker still runs the latest strokes (it always reads fresh strokes), so stale requests never produce stale guesses.
 7. When a guess's top-1 label equals the secret word, the game-server owning the room ends the round, writes scores to PostgreSQL, and publishes `round_end`.
 
@@ -31,7 +31,7 @@ Rooms of up to 8 players draw the shown word together for 60 s; the AI guesses. 
 
 ## 3. WebSocket protocol (JSON messages)
 
-Summary only: the full contract (all fields, limits, error and close codes, client reconnect rules) is `docs/phase-0.5-design.md` §2, and `contracts/ws-protocol.schema.json` once P0.5-1 lands.
+Summary only: the source of truth is `contracts/` (`ws-protocol.schema.json`, fixtures; see `contracts/README.md`). Limits, error and close codes and client reconnect rules are in `docs/phase-0.5-design.md` §2.
 
 Client → server
 
@@ -61,9 +61,11 @@ Every stroke gets a monotonically increasing `seq` per room (`INCR room:{id}:seq
 
 ## 4. Redis key layout
 
+Summary only: values shared by lanes A and B are defined in `contracts/ai-stream.schema.json`; the full table is `docs/phase-0.5-design.md` §3.
+
 | Key | Type | Purpose |
 |---|---|---|
-| `room:{id}:state` | hash | round, word, timeLeftMs, paused, startedAt |
+| `room:{id}:state` | hash | `round`, `word`, `phase`, `deadlineMs`, `paused`, `pausedLeftMs` (B reads `round`) |
 | `room:{id}:strokes` | list | stroke JSON objects for the current round |
 | `room:{id}:seq` | string (counter) | last stroke seq |
 | `room:{id}:players` | hash | playerId → name, score |
@@ -74,7 +76,7 @@ Every stroke gets a monotonically increasing `seq` per room (`INCR room:{id}:seq
 | `ai:snapshots` | stream | AI work queue, consumer group `ai-workers` |
 | `ai:pending:{id}` | string, TTL 5 s | coalescing flag, one pending request per room |
 | `ai:last_ok` | string, TTL 10 s | epoch ms, refreshed by every worker each second even when idle; AI available while < 5 s old |
-| `ai:dead` | stream | dead-letter: snapshots that failed 2 deliveries, kept for inspection |
+| `ai:dead` | stream | dead-letter: snapshots delivered more than twice, with a `reason`, kept for inspection |
 
 All room keys get a TTL (e.g. 2 h) refreshed on activity so abandoned rooms disappear.
 

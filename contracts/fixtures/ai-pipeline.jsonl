@@ -1,0 +1,10 @@
+{"ch":"redis","key":"room:demo-1:strokes:a","value":{"seq":1,"team":"a","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:1","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0.1,0.2],[0.15,0.25],[0.2,0.3]],"color":"#1a1a1a","width":4}}
+{"ch":"redis","key":"room:demo-1:state","field":"round","value":"1"}
+{"ch":"redis","key":"ai:pending:demo-1:a","value":"1"}
+{"ch":"stream","key":"ai:snapshots","fields":{"room":"demo-1","team":"a","round":"1","seq":"1","enqueuedAt":"1764560001000"}}
+{"ch":"redis","key":"ai:last_ok","value":"1764560001500"}
+{"ch":"pubsub","channel":"room:demo-1","msg":{"origin":"ai-inference/drawguess-ai-inference-7c9f8d-x2k4p","msg":{"type":"ai_guess","round":1,"team":"a","seq":1,"guesses":[{"label":"cat","confidence":0.52},{"label":"dog","confidence":0.31},{"label":"tiger","confidence":0.05}]}}}
+{"ch":"pubsub","channel":"room:demo-1","msg":{"origin":"game-server/drawguess-game-server-5d8b6-qq7rt","msg":{"type":"stroke","seq":2,"team":"a","cid":"9f8e7d6c-5b4a-4321-8fed-cba987654321:1","by":"9f8e7d6c-5b4a-4321-8fed-cba987654321","points":[[0.5,0.5],[0.6,0.6]],"color":"#000000","width":2}}}
+{"ch":"pubsub","channel":"room:demo-1","msg":{"origin":"game-server/drawguess-game-server-5d8b6-qq7rt","msg":{"type":"round_end","round":1,"word":"cat","reason":"guessed","winner":"a","teamScores":{"a":1,"b":0},"scores":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","score":1,"delta":1}]}}}
+{"ch":"stream","key":"ai:dead","fields":{"room":"demo-1","team":"a","round":"1","seq":"1","enqueuedAt":"1764560001000","reason":"delivered 3 times without XACK"}}
+{"ch":"pubsub","channel":"room:demo-1","msg":{"origin":"ai-inference/drawguess-ai-inference-7c9f4-x2k8p","msg":{"type":"ai_guess","round":1,"team":"b","seq":5,"guesses":[{"label":"pig","confidence":0.38},{"label":"cat","confidence":0.31},{"label":"dog","confidence":0.12}]}}}

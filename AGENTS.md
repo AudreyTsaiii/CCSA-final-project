@@ -55,6 +55,7 @@ deploy/helm/drawguess/    the Helm chart for all app components + Redis + Postgr
 deploy/monitoring/        values for kube-prometheus-stack, Grafana dashboards (JSON)
 loadtest/                 k6 scripts simulating players
 scripts/                  helper scripts used by the Makefile
+contracts/                interfaces between lanes: JSON Schemas, fixtures, metric names (P0.5-1); `make lint` validates them
 docs/                     design docs, roadmap, runbook
 ```
 
@@ -66,8 +67,8 @@ These rules exist because the demo scenarios depend on them.
 2. **Every service exposes**:
    - `GET /healthz` — liveness: process is alive. Must **not** check dependencies.
    - `GET /readyz` — readiness: dependencies reachable (Redis, and model loaded for AI).
-   - `GET /metrics` — Prometheus metrics.
-3. **Graceful shutdown on SIGTERM**: stop accepting new connections, tell connected clients to reconnect (`{"type":"reconnect"}`), finish in-flight work, exit before `terminationGracePeriodSeconds` (30s).
+   - `GET /metrics` — Prometheus metrics (game-server and ai-inference; the nginx frontend has none, `contracts/services.md`).
+3. **Graceful shutdown on SIGTERM**: stop accepting new connections, tell connected clients to reconnect (`{"type":"reconnect","reason":"…"}`, `contracts/ws-protocol.schema.json`), finish in-flight work, exit before `terminationGracePeriodSeconds` (30s).
 4. **The game must keep working when the AI is completely down.** Drawing and chat continue; the round timer pauses; the UI shows "AI is busy — timer paused". See `docs/architecture.md` §6.
 5. **AI requests are coalesced**: at most one pending snapshot per room; stale snapshots are dropped.
 6. **Containers**: multi-stage Dockerfiles, run as non-root, no secrets baked in, image tag = short git SHA (never `latest` in the chart). The chart runs every app pod as **uid/gid 1000** with a **read-only root filesystem** (only `/tmp` is writable) and expects the service on port **8080**; `make build` builds every `services/<name>/Dockerfile` as `drawguess/<name>:<tag>`.
@@ -84,7 +85,7 @@ Agents should create and keep these Makefile targets working. Their implementati
 
 `make lint` / `make test` discover service projects (`scripts/projects.sh`), and CI (`.github/workflows/ci.yml`) runs exactly these two targets. A new service is covered as soon as it follows the convention; do not edit the workflow per service:
 
-- **Node** (`services/<name>/package.json`): npm scripts `lint` and `test`; commit `package-lock.json` (CI uses `npm ci`).
+- **Node** (`services/<name>/package.json`, `tools/<name>/package.json`, `contracts/package.json`): npm scripts `lint` and `test`; commit `package-lock.json` (CI uses `npm ci`).
 - **Python** (a `pyproject.toml` under `services/`, at most 3 levels deep): managed by **uv**, `ruff` and `pytest` in the `dev` dependency group; commit `uv.lock` (CI runs with `--locked`).
 - **Helm**: `deploy/helm/drawguess/Chart.yaml` is linted and rendered with every `values-*.yaml`.
 

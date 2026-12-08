@@ -26,6 +26,7 @@ loadtest/results/*
 # Demo results: commit official runs only (evidence for docs/goals.md); rehearsals stay local
 results/demos/**/*-unofficial.json
 results/demos/probe-last.json
+results/demos/drill-last.json
 
 # OS / editor
 .DS_Store
