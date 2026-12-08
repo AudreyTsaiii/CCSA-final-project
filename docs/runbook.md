@@ -49,8 +49,8 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - **Fix:** if it started with a release, see "Bad release"; if OOMKilled, raise the memory limit in values; if a dependency is missing, check Redis/PostgreSQL.
 - **Verify:** no restarts for 5 minutes; the alert resolves. (kube-prometheus-stack's own `KubePodCrashLooping` fires only after 15 minutes; ours fires after 2 restarts within 5 minutes.)
 
-## Test an alert before the real services exist
-- The stub (with `FAKE_METRICS=1`) fakes each alert's input: `scripts/stub-fake.sh game-server 'circuit=1'` (AIUnavailable), `scripts/stub-fake.sh ai-inference 'queue=30'` (AIQueueBacklog), `scripts/stub-fake.sh game-server 'fanoutMs=200'` plus WebSocket traffic (HighFanoutLatency), a Deployment of the stub with `CRASH_AFTER_MS=3000` (PodCrashLooping). Reset with `circuit=0`, `queue=0`, `fanoutMs=auto`.
+## Test an alert with the stub
+- The chart runs the real images since IC2; for these tests run that component on the stub (`--set <component>.image.repository=drawguess/stub`, which also sets `FAKE_METRICS=1`). The stub fakes each alert's input: `scripts/stub-fake.sh game-server 'circuit=1'` (AIUnavailable), `scripts/stub-fake.sh ai-inference 'queue=30'` (AIQueueBacklog), `scripts/stub-fake.sh game-server 'fanoutMs=200'` plus WebSocket traffic (HighFanoutLatency), a Deployment of the stub with `CRASH_AFTER_MS=3000` (PodCrashLooping). Reset with `circuit=0`, `queue=0`, `fanoutMs=auto`.
 - Rule logic is unit-tested offline by `make lint` (promtool, `deploy/monitoring/rules-tests/`).
 
 ## Bad release
@@ -82,8 +82,11 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - `deploy` fails with "not built for this tree" when `services/` changed since the last build: run `make build` first.
 - Never `kubectl edit/patch` an object Helm manages: `helm upgrade` leaves the drift in place when the chart did not change. Delete the object and `make deploy` again.
 
-## Rebalance after a drain or a node coming back
-- Kubernetes does not move running pods back. Check: `kubectl -n <ns> get pods -o wide`. Fix: `kubectl -n <ns> rollout restart deploy`. Verify: each Deployment spread over its zones again.
+## Rebalance after a drain, a node coming back or an HPA scale-in
+- Kubernetes does not move running pods back, and an HPA scale-in deletes pods without looking at zones (D17: seen 2-1-0 game-servers after a scale-in). Demo 10 rebalances first when the game-servers are uneven. Check: `kubectl -n <ns> get pods -o wide`. Fix: `kubectl -n <ns> rollout restart deploy`. Verify: each Deployment spread over its zones again.
+
+## New pods stay unready after a node failure (`/readyz` 503, Redis/PostgreSQL "unreachable")
+- Likely the cluster DNS (D16): pods that were already connected keep working, new ones cannot resolve `drawguess-redis`. Check: `kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide` (want 2 Ready, on different nodes, none on the dead node). Fix: `scripts/coredns-ha.sh` (2 replicas, 15 s toleration; also run by `cluster-up` and `make deploy`).
 
 ## Reinstall the chart / reset stateful data
 - `helm uninstall` keeps the PVCs and the PostgreSQL Secret, so a reinstall finds the same data and password.

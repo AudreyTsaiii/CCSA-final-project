@@ -29,6 +29,8 @@ if ((${#missing[@]})); then
   k3d image import -c "$CLUSTER_NAME" "${missing[@]}" >/dev/null
 fi
 ok "images present: ${refs[*]}"
+# D16: the cluster DNS must survive a node failure (a no-op when already set).
+"$REPO_ROOT/scripts/coredns-ha.sh"
 
 hc upgrade --install drawguess "$chart" -n "$ns" --create-namespace \
   -f "$values" --set image.tag="$tag" --wait --timeout 5m

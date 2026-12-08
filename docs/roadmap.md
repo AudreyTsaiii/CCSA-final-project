@@ -7,7 +7,7 @@ How to pick work (people and agents): take the first unchecked task **in your la
 Cross-cutting items are tagged inside the tasks that own them:
 
 - **R1–R7** host-environment risks, see `docs/host-environment.md`.
-- **D1–D15** demo pitfalls: designs or defaults that would make a demo scenario fail or mismeasure.
+- **D1–D17** demo pitfalls: designs or defaults that would make a demo scenario fail or mismeasure.
 
 | # | Pitfall | Demo | Owner tasks |
 |---|---|---|---|
@@ -26,6 +26,8 @@ Cross-cutting items are tagged inside the tasks that own them:
 | D13 | `local-path` volumes are tied to one node: draining or losing the node that holds Redis/PostgreSQL leaves them `Pending` and stops the game | 7, 10 | P2-1, P3-4 |
 | D14 | Behind k3d's load balancer Traefik sees one source IP per k3d node, not per player: a per-IP rate limit is really a shared limit of about nodes × average | 5 | P2-2, P1-2, P3-3 |
 | D15 | For ~45 s after a node dies its pods stay in the endpoints, and k3d's load balancer still routes some connections through the dead node: new connections hang, and some open WebSockets go silent without a close event | 10, 2 | P2-2, P1-2, P1-4 |
+| D16 | k3s runs one CoreDNS replica that stays on a dead node for the default 300 s: no pod can resolve a Service name meanwhile, so replacements never reach Redis/PostgreSQL and stay unready (open connections keep working) | 10, 7 | P0-2, P3-4 |
+| D17 | Zone spread drifts: topology spread applies only when a pod is scheduled, and an HPA scale-in deletes pods without looking at zones (seen: 2-1-0 game-servers). A node failure then takes out more than its share of players | 10, 2 | P3-4 |
 
 ---
 
@@ -38,6 +40,7 @@ Cross-cutting items are tagged inside the tasks that own them:
   - Human note: on a new host run `make preflight` first; if inotify FAILs, run `make host-sysctl` (sudo).
 
 - [x] **P0-2 Local cluster** · Owner: C
+  - D16 (2026-12-08): `cluster-up` runs `scripts/coredns-ha.sh` (CoreDNS 2 replicas, one per node by k3s' own spread, node-failure toleration 15 s like D9); `make deploy` and demos 7 / 10 run it too (idempotent), in case k3s re-applies its add-on manifest. ADR-010.
   - `scripts/cluster-up.sh` creates the cluster from `deploy/k3d/cluster.yaml`.
   - Host safeguards (`docs/host-environment.md`):
     - R6: API server on `127.0.0.1:6550`; TLS on 8443, never host 80/443/6443.
