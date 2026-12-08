@@ -14,12 +14,14 @@ stateful:
     node-role.kubernetes.io/control-plane: "true"
 
 # ---------------------------------------------------------------------------
-# App components (P2-2). Every component starts on the stub image (services/stub);
-# its owner switches `image.repository` to drawguess/<component> when the real
-# image lands (docs/team-plan.md). `env` goes to every image; `stubEnv` (the stub's
-# failure and fake-metric knobs) only while `image.repository` is drawguess/stub, so the
-# switch is that one line. All app images share one tag: the git SHA that
-# `make build` used, passed by `make deploy` as --set image.tag=... (never "latest").
+# App components (P2-2). Each runs its real image, drawguess/<component> (IC2,
+# 2026-12-08); they started on the stub image (services/stub), which demo 8 still uses as
+# its bad release. `env` goes to every image; `stubEnv` (the stub's failure and
+# fake-metric knobs) only while `image.repository` is drawguess/stub, so switching a
+# component back to the stub (`--set <component>.image.repository=drawguess/stub`, e.g.
+# for alert tests with scripts/stub-fake.sh) is that one line. All app images share one
+# tag: the git SHA that `make build` used, passed by `make deploy` as --set image.tag=...
+# (never "latest").
 image:
   tag: ""
   pullPolicy: IfNotPresent
@@ -45,7 +47,7 @@ config:
 frontend:
   enabled: true
   image:
-    repository: drawguess/stub
+    repository: drawguess/frontend
   replicas: 2
   pdb:
     minAvailable: 1
@@ -59,7 +61,7 @@ frontend:
 gameServer:
   enabled: true
   image:
-    repository: drawguess/stub
+    repository: drawguess/game-server
   # Used only when autoscaling is disabled.
   replicas: 3
   # P2-6a: HPA on CPU. minReplicas 3 so one zone can be drained with a PDB of 2 (D1, ADR-009).
@@ -93,7 +95,7 @@ gameServer:
 aiInference:
   enabled: true
   image:
-    repository: drawguess/stub
+    repository: drawguess/ai-inference
   replicas: 2
   # KEDA (P2-6b) takes over the replica count; the PDB stays at 1 (0 replicas in the idle
   # profile is fine: a PDB with no pods blocks nothing).

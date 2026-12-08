@@ -173,6 +173,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - R3: Compose serves the game on **8081** (so it can run next to k3d on 8080) and does not publish Redis/PostgreSQL, or publishes them only as `127.0.0.1:16379` / `127.0.0.1:15432`.
   - Acceptance: `docker compose up` gives a fully playable game at `http://localhost:8081`; `docker run --rm <image> id -u` is not 0 for every image.
   - B (2026-12-08): `services/frontend/Dockerfile` (Vite build → nginx, `nginx.conf`) and `services/ai-inference/Dockerfile` (uv venv + `model.onnx` from the `model-v1` release, sha256-checked). Checked without Docker: `npm run build`, and the worker's `uv sync --locked --no-dev --no-editable` run from the venv alone (model loaded, `/healthz` 200, `/readyz` 503 without Redis). **Not yet built as images** (no Docker access on B's host); the chart still uses the stub image for both (C switches it).
+  - C (2026-12-08, after PR #3): `MODEL_URL` points at this repo's `model-v1` release (same sha256). `make build` at 22fa618 built all four images, each running as uid 1000 (ai-inference 304 MB, game-server 179 MB, frontend 68.5 MB, stub 172 MB); the chart's defaults are now the three real images (IC2 below). Compose (`docker-compose.yml`) is still to do, so the task stays open.
 
 **IC1 — integration checkpoint:** Compose runs the real game-server, AI worker and frontend; a full round can be played. Not blocking: lanes keep using fakes for parts that are not real yet.
 
@@ -280,6 +281,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - The demo-7 script itself (`scripts/demo-7.sh`) is part of P3-4.
 
 **IC2 — integration checkpoint:** the real images run in k3d; all pods Ready; a round is playable through the Ingress.
+- Reached 2026-12-08 (C, images at 22fa618, `make deploy ENV=dev` on the running cluster): every pod Ready within 9.5 s of the upgrade; no `FAKE_*` variable on the real images. The probe through the Ingress (6 players, one room, 95 s): one match started, 3 rounds started per player, every finished round ended (`unended` 0), 504 / 504 strokes acked, no error, no outage. The two real workers read 138 snapshots, 69 each, 10.8 ms per inference on average, none dead-lettered, lag 0. On start-up the game-server's AI breaker opened for 0.3 s (the stub workers were gone, the new ones not yet beating), as P2-5a intends.
 
 ## Phase 3 — Operations & evidence
 
@@ -303,7 +305,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Fixed on the way: node-exporter's `hwmon` and `thermal_zone` collectors took ~25 s per scrape on the lab host, so every scrape timed out and `TargetDown` fired. Both are disabled; scrapes now take 0.05 s.
   - Human notes:
     - Order: `make monitoring` before `make deploy`; otherwise run `make deploy` again so the ServiceMonitors are created.
-    - When switching a component to its real image, remove `FAKE_METRICS` from its values `env`.
+    - The stub's `FAKE_METRICS` is in `stubEnv`, so it applies only while a component runs the stub (the defaults are the real images since IC2); alert tests that need `/fake` run that component on the stub (`--set <component>.image.repository=drawguess/stub`).
 
 - [x] **P3-2 Alerts** · Owner: C (rule thresholds with B) · Needs: P3-1
   - PrometheusRules from `goals.md` G5.

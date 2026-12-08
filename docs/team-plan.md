@@ -21,7 +21,7 @@ Nobody waits for another lane. Phase 0.5 produces the contracts (designed in `do
 | the trained model (AI worker) | dummy `model.onnx` | B |
 | real images (chart, HPA, PDB, monitoring, demos) | `services/stub` | C (done) |
 
-Switching a component from the stub to its real image is one line in `deploy/helm/drawguess/values.yaml`: `image.repository: drawguess/<component>`. The stub-only knobs (`stubEnv`, e.g. `FAKE_METRICS`) then stop applying, and `make lint` checks that every real image still gets the I4 variables it reads (`REDIS_URL`, `PG*`, `MODEL_PATH`). `services/ai-inference/` holds the worker, the shared rasterizer and `categories.txt`, so its Dockerfile belongs at `services/ai-inference/Dockerfile` (build context = that folder, image `drawguess/ai-inference`).
+Switching a component between the stub and its real image is one line in `deploy/helm/drawguess/values.yaml`: `image.repository: drawguess/<component>`. Since IC2 (2026-12-08) the defaults are the real images; `--set <component>.image.repository=drawguess/stub` brings the stub back (e.g. demo 8's bad release, alert tests with `scripts/stub-fake.sh`). The stub-only knobs (`stubEnv`, e.g. `FAKE_METRICS`) apply only to the stub, and `make lint` checks that the defaults are the real images and that both get the I4 variables each service reads (`REDIS_URL`, `PG*`, `MODEL_PATH`). `services/ai-inference/` holds the worker, the shared rasterizer and `categories.txt`, so its Dockerfile belongs at `services/ai-inference/Dockerfile` (build context = that folder, image `drawguess/ai-inference`).
 
 Contract tests keep the fakes honest: every service validates its inputs and outputs against `contracts/` in `make test`, so swapping a fake for the real component rarely breaks.
 
