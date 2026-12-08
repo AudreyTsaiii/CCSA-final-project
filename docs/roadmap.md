@@ -162,6 +162,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Multi-stage, non-root Dockerfiles for all three services; `docker-compose.yml` with Redis + PostgreSQL. Start the compose file with stub images; swap in each real image as it lands.
   - R3: Compose serves the game on **8081** (so it can run next to k3d on 8080) and does not publish Redis/PostgreSQL, or publishes them only as `127.0.0.1:16379` / `127.0.0.1:15432`.
   - Acceptance: `docker compose up` gives a fully playable game at `http://localhost:8081`; `docker run --rm <image> id -u` is not 0 for every image.
+  - B (2026-12-08): `services/frontend/Dockerfile` (Vite build → nginx, `nginx.conf`) and `services/ai-inference/Dockerfile` (uv venv + `model.onnx` from the `model-v1` release, sha256-checked). Checked without Docker: `npm run build`, and the worker's `uv sync --locked --no-dev --no-editable` run from the venv alone (model loaded, `/healthz` 200, `/readyz` 503 without Redis). **Not yet built as images** (no Docker access on B's host); the chart still uses the stub image for both (C switches it).
 
 **IC1 — integration checkpoint:** Compose runs the real game-server, AI worker and frontend; a full round can be played. Not blocking: lanes keep using fakes for parts that are not real yet.
 

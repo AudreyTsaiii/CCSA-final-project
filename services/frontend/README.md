@@ -36,3 +36,12 @@ Mock admin knobs to try: `curl -XPOST 127.0.0.1:8090/admin/reconnect` (pod shutd
 ## Tests
 
 `npm test` (also run by `make test`): unit tests (outbox, board, stroke chunking, backoff, clocks, the lobby buttons and the AI countdown, every client message type against the contract), plus integration tests that start `tools/mock-ws` in-process (`test/ensure-mock-deps.mjs` installs its packages if missing) and drive `GameClient`s: the lobby (teams, host, `not_ready`, `not_host`, start), teammates drawing together on a canvas the other team never sees, AI answers about every second and a right one winning the round, a watcher getting a team back in the lobby, strokes drawn during a forced reconnect appearing once, 45 strokes after an outage resent at 20 per second without `rate_limited`, a silently dead socket found by the heartbeat, a clear missed while away, another tab taking the seat (4001), connection timeouts with backoff. `npm run lint` type-checks; `npm run build` type-checks and builds `dist/`.
+
+## Image (P1-5)
+
+`Dockerfile` builds the bundle with Vite and serves `dist/` with nginx 1.30 on port 8080 as uid 1000; `nginx.conf` keeps the pid and temp files in `/tmp`, so the read-only root filesystem works. `/healthz` and `/readyz` always answer 200, assets under `/assets/` are cached for a year (hashed names) and `index.html` is never cached, so a rollout is picked up on the next page load. Access logs are JSON lines on stdout (without `pod` / `version`: nginx cannot read them from the environment without a module). `/ws` is not proxied: the Ingress sends it to game-server.
+
+```bash
+docker build -t drawguess/frontend:test services/frontend
+docker run --rm --read-only --tmpfs /tmp -u 1000:1000 -p 127.0.0.1:18080:8080 drawguess/frontend:test
+```
