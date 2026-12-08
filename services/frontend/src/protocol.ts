@@ -1,5 +1,6 @@
-// I1 WebSocket protocol, proto 2 = team mode (contracts/ws-protocol.schema.json,
-// docs/phase-0.5-design.md §10).
+// I1 WebSocket protocol, proto 2 = team mode as revised by C (contracts/ws-protocol.schema.json,
+// docs/phase-0.5-design.md §10): lobby with ready / team / start, the whole team draws, the AI
+// guesses every second.
 // The tests validate every message this client builds against that schema.
 
 export const PROTO = 2;
@@ -39,15 +40,18 @@ export interface PongMsg {
   type: 'pong';
   t: number;
 }
-export interface PassMsg {
-  type: 'pass';
-  cid: string;
+export interface ReadyMsg {
+  type: 'ready';
+  ready: boolean;
 }
-export interface SubmitMsg {
-  type: 'submit';
-  cid: string;
+export interface StartMsg {
+  type: 'start';
 }
-export type ClientMsg = JoinMsg | StrokeMsg | ClearMsg | ChatMsg | PongMsg | PassMsg | SubmitMsg;
+export interface TeamMsg {
+  type: 'team';
+  team: Team;
+}
+export type ClientMsg = JoinMsg | StrokeMsg | ClearMsg | ChatMsg | PongMsg | ReadyMsg | StartMsg | TeamMsg;
 /** Messages kept in the outbox until the server echoes them with a seq (D5). */
 export type OutboxMsg = StrokeMsg | ClearMsg;
 
@@ -60,22 +64,16 @@ export interface StrokeRecord extends StrokeFields {
 export interface PlayerInfo {
   playerId: string;
   name: string;
-  team: Team;
+  /** null: joined during a match, watching until the next one. */
+  team: Team | null;
+  /** The team's points in this match (0 in the lobby and for watchers). */
   score: number;
+  /** Pressed ready in the lobby (false during a match). */
+  ready: boolean;
   connected: boolean;
 }
 export type TeamScores = Record<Team, number>;
-export interface TurnInfo {
-  round: number;
-  team: Team;
-  /** Shuffled at round start; drawer = order[index]; the last one submits. */
-  order: string[];
-  index: number;
-  drawer: string;
-  cause: 'round_start' | 'pass' | 'timeout' | 'left';
-  durationMs: number;
-  leftMs: number;
-}
+export type Phase = 'waiting' | 'drawing' | 'between';
 export interface Guess {
   label: string;
   confidence: number;
@@ -85,26 +83,31 @@ export type ServerMsg =
   | {
       type: 'state';
       room: string;
-      you: { playerId: string; team: Team };
+      you: { playerId: string; team: Team | null };
+      hostId: string | null;
       round: number;
       matchRound: number;
       matchRounds: number;
-      word: string;
-      phase: 'drawing' | 'between';
+      /** Absent in the lobby (phase waiting). */
+      word?: string;
+      phase: Phase;
       timeLeftMs: number;
+      aiDelayMs: number;
       paused: boolean;
       players: PlayerInfo[];
       teamScores: TeamScores;
+      /** The whole own canvas; a larger one continues in stroke messages (merge by seq). */
       strokes: StrokeRecord[];
       seq: number;
-      pendingSubmit: number | null;
-      turn: TurnInfo | null;
     }
   | ({ type: 'stroke' } & StrokeRecord)
   | { type: 'clear'; seq: number; team: Team; cid: string; by: string }
   | { type: 'chat'; by: string; name: string; text: string; ts: number }
-  | { type: 'players'; players: PlayerInfo[] }
-  | { type: 'round_start'; round: number; matchRound: number; matchRounds: number; word: string; durationMs: number }
+  | { type: 'players'; players: PlayerInfo[]; hostId: string | null }
+  | {
+      type: 'round_start'; round: number; matchRound: number; matchRounds: number; word: string;
+      durationMs: number; aiDelayMs: number;
+    }
   | {
       type: 'round_end';
       round: number;
@@ -114,8 +117,6 @@ export type ServerMsg =
       teamScores: TeamScores;
       scores: { playerId: string; name: string; score: number; delta: number }[];
     }
-  | ({ type: 'turn' } & TurnInfo)
-  | { type: 'submitted'; round: number; team: Team; seq: number; cid: string; by: string }
   | { type: 'ai_guess'; round: number; team: Team; seq: number; guesses: Guess[] }
   | { type: 'match_end'; winner: Team | null; teamScores: TeamScores }
   | { type: 'ai_status'; available: boolean }
@@ -127,7 +128,7 @@ export type ServerType = ServerMsg['type'];
 
 const SERVER_TYPES: ReadonlySet<string> = new Set<ServerType>([
   'state', 'stroke', 'clear', 'chat', 'players', 'round_start', 'round_end',
-  'ai_guess', 'ai_status', 'ping', 'reconnect', 'error', 'turn', 'submitted', 'match_end',
+  'ai_guess', 'ai_status', 'ping', 'reconnect', 'error', 'match_end',
 ]);
 
 /** The guess is right when the top label is the word (case-insensitive), as the server judges. */
@@ -153,4 +154,7 @@ export const ROOM_PATTERN = /^[a-z0-9-]{1,32}$/;
 export const NAME_MAX = 20;
 export const CHAT_MAX = 200;
 export const MAX_POINTS = 256;
-export const SUBMIT_GAP_MS = 3_000;
+/** Close code: a newer connection of the same player took the seat (another tab). */
+export const CLOSE_REPLACED = 4001;
+/** Outbox resend after a reconnect: at most this many per second (the server allows 30). */
+export const RESEND_PER_SEC = 20;

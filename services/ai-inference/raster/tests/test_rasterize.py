@@ -89,14 +89,19 @@ def test_deterministic():
     assert np.array_equal(rasterize(s), rasterize(s))
 
 
-@pytest.mark.parametrize("n_strokes", [2000])
-def test_worst_case_snapshot_is_fast(n_strokes):
-    # game-server caps (contract): 2000 strokes per round, 256 points per stroke, i.e. 512 000
-    # points. A guard against accidental quadratic work, not a latency target: Pillow draws a
-    # round joint per point (~1.3 s on an i9-12900K, 2-3 s on a GitHub runner), and real
-    # drawings have tens of strokes. Pixels must not change (training used this function).
+POINTS_CAP = 30_000  # game-server cap per canvas since its last clear (I1, lane A; may be tuned)
+
+
+@pytest.mark.parametrize("n_strokes,n_points", [(117, 256), (2000, 15)])
+def test_worst_case_canvas_is_fast(n_strokes, n_points):
+    # The largest canvas the game-server lets through: POINTS_CAP points (long strokes, or the
+    # 2000-stroke cap with short ones), random points, the widest pen. Its rasterization must
+    # stay well below the 3 s after which XAUTOCLAIM hands an entry to another worker (P2-5b):
+    # about 0.09 s on an i9-12900K, so 1 s leaves room for a slow CI runner or a CPU-limited pod.
+    # Pixels must not change for speed (training used this function).
+    assert n_strokes * n_points <= POINTS_CAP
     rng = np.random.default_rng(0)
-    strokes = [stroke(rng.random((256, 2)).tolist(), width=20) for _ in range(n_strokes)]
+    strokes = [stroke(rng.random((n_points, 2)).tolist(), width=20) for _ in range(n_strokes)]
     start = time.perf_counter()
     rasterize(strokes)
-    assert time.perf_counter() - start < 8.0
+    assert time.perf_counter() - start < 1.0

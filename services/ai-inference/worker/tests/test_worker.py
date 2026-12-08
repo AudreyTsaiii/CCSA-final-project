@@ -19,13 +19,15 @@ def run(coro):
 
 
 async def seed(r, strokes, round_="1", state_round="1", team="a"):
-    """The team's canvas holds `strokes` (seq 1..n); the submission gets seq n + 1."""
+    """The team's canvas holds `strokes` (seq 1..n); the snapshot's seq is n, the canvas' last
+    change, and ai:pending holds it (as the game-server writes them)."""
     await r.hset(f"room:{ROOM}:state", "round", state_round)
     for s in strokes:
         await r.rpush(f"room:{ROOM}:strokes:{team}", json.dumps({**s, "team": team}))
-    await r.set(f"ai:pending:{ROOM}:{team}", "1", nx=True, ex=5)
+    seq = str(strokes[-1]["seq"] if strokes else 1)
+    await r.set(f"ai:pending:{ROOM}:{team}", seq, nx=True, ex=5)
     return await r.xadd("ai:snapshots", {
-        "room": ROOM, "team": team, "round": round_, "seq": str(len(strokes) + 1),
+        "room": ROOM, "team": team, "round": round_, "seq": seq,
         "enqueuedAt": str(int(time.time() * 1000)),
     })
 
@@ -63,7 +65,7 @@ def test_snapshot_becomes_a_valid_ai_guess(cfg, dummy_classifier, metrics, logge
         contract("ai-stream.schema.json#/$defs/aiGuessEnvelope", envelope)
         contract("ai-stream.schema.json#/$defs/pubsubEnvelope", envelope)
         assert envelope["origin"] == f"ai-inference/{cfg.pod}"
-        assert envelope["msg"]["round"] == 1 and envelope["msg"]["seq"] == len(cat["strokes"]) + 1
+        assert envelope["msg"]["round"] == 1 and envelope["msg"]["seq"] == len(cat["strokes"])
         assert envelope["msg"]["team"] == "a"
         assert await pending_count(r) == 0  # XACKed
         assert await r.exists(f"ai:pending:{ROOM}:a") == 0
@@ -197,9 +199,9 @@ def test_redis_down_at_start_then_back(cfg, dummy_classifier, metrics, logger, c
     run(go())
 
 
-def test_only_the_team_canvas_before_the_submission_is_seen(cfg, metrics, logger, cat):
-    """Strokes with a seq >= the submission's (drawn while the AI works) and the other team's
-    canvas are not part of the snapshot."""
+def test_only_the_team_canvas_up_to_the_snapshot_is_seen(cfg, metrics, logger, cat):
+    """The snapshot is the team's canvas up to its seq, that stroke included: strokes drawn
+    since (larger seq, while the AI works) and the other team's canvas are not part of it."""
     seen = []
 
     class Spy:
@@ -210,13 +212,59 @@ def test_only_the_team_canvas_before_the_submission_is_seen(cfg, metrics, logger
 
     async def go():
         r, w = await setup(cfg, Spy(), metrics, logger)
-        strokes = cat["strokes"][:3]  # seq 1, 2, 3; the submission is seq 4
+        strokes = cat["strokes"][:3]  # seq 1, 2, 3; the snapshot is seq 3
         await seed(r, strokes, team="b")
-        late = {**cat["strokes"][3], "seq": 5, "team": "b"}  # drawn after submitting
+        late = {**cat["strokes"][3], "seq": 5, "team": "b"}  # drawn after the snapshot
         await r.rpush(f"room:{ROOM}:strokes:b", json.dumps(late))
         await r.rpush(f"room:{ROOM}:strokes:a", json.dumps({**cat["strokes"][4], "team": "a"}))
         assert await w.process(*await read_one(w)) == "guessed"
         assert seen == [[1, 2, 3]]
         assert await r.exists(f"ai:pending:{ROOM}:b") == 0
+
+    run(go())
+
+
+def test_canvas_cleared_after_the_snapshot_gets_no_guess(cfg, dummy_classifier, metrics, logger,
+                                                         cat):
+    """A clear after the snapshot leaves only later strokes (or none): nothing to guess, so the
+    entry is acknowledged and the pending key released without publishing."""
+
+    async def go():
+        r, w = await setup(cfg, dummy_classifier, metrics, logger)
+        sub = r.pubsub()
+        await sub.subscribe(f"room:{ROOM}")
+        await sub.get_message(timeout=1)
+        await seed(r, cat["strokes"][:3])  # snapshot seq 3
+        # clear (seq 4) empties the list; a stroke drawn after it has seq 5
+        await r.delete(f"room:{ROOM}:strokes:a")
+        await r.rpush(f"room:{ROOM}:strokes:a", json.dumps({**cat["strokes"][4], "team": "a"}))
+        assert await w.process(*await read_one(w)) == "empty"
+        assert await sub.get_message(ignore_subscribe_messages=True, timeout=0.2) is None
+        assert await pending_count(r) == 0
+        assert await r.exists(f"ai:pending:{ROOM}:a") == 0
+        assert metrics.processed._value.get() == 0
+
+    run(go())
+
+
+@pytest.mark.parametrize("outcome", ["guessed", "stale", "empty", "dead"])
+def test_a_newer_snapshot_keeps_its_pending_key(cfg, dummy_classifier, metrics, logger, cat,
+                                                outcome):
+    """Compare and delete: when the pending key already holds a newer snapshot's seq (this one's
+    key expired and the game-server sent the next), finishing this entry must not free it."""
+
+    async def go():
+        r, w = await setup(cfg, dummy_classifier, metrics, logger)
+        await seed(r, cat["strokes"][:3], state_round="2" if outcome == "stale" else "1")
+        if outcome == "empty":
+            await r.delete(f"room:{ROOM}:strokes:a")
+        await r.set(f"ai:pending:{ROOM}:a", "9", ex=5)  # the next snapshot, seq 9
+        entry_id, fields = await read_one(w)
+        if outcome == "dead":
+            await w.dead_letter(entry_id, fields, 3)
+        else:
+            assert await w.process(entry_id, fields) == outcome
+        assert await pending_count(r) == 0
+        assert await r.get(f"ai:pending:{ROOM}:a") == "9"
 
     run(go())

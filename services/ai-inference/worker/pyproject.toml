@@ -16,7 +16,7 @@ drawguess-worker = "drawguess_worker.__main__:main"
 
 [dependency-groups]
 dev = [
-    "fakeredis>=2.26",
+    "fakeredis[lua]>=2.26",
     "jsonschema>=4.23",
     "onnx>=1.17",
     "pytest>=8.3",

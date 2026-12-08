@@ -7,8 +7,8 @@ import { BACKOFF, backoffDelay } from '../src/backoff.ts';
 import { Board } from '../src/board.ts';
 import { Countdown, formatClock } from '../src/countdown.ts';
 import { CidSource, Outbox } from '../src/outbox.ts';
-import { MAX_POINTS, PROTO, isCorrect, parseServerMessage, type StrokeRecord, type TurnInfo } from '../src/protocol.ts';
-import { action, legs, type ActionInput } from '../src/relay.ts';
+import { aiCountdown, lobby } from '../src/lobby.ts';
+import { MAX_POINTS, PROTO, isCorrect, parseServerMessage, type PlayerInfo, type StrokeRecord } from '../src/protocol.ts';
 import { CHUNK_MS, StrokeBuilder, normalize } from '../src/strokeBuilder.ts';
 
 const schema = JSON.parse(readFileSync(new URL('../../../contracts/ws-protocol.schema.json', import.meta.url), 'utf8'));
@@ -146,8 +146,9 @@ describe('protocol', () => {
     valid('c2s_clear', { type: 'clear', cid: new CidSource(ME).next() });
     valid('c2s_chat', { type: 'chat', text: 'hi' });
     valid('c2s_pong', { type: 'pong', t: Date.now() });
-    valid('c2s_pass', { type: 'pass', cid: new CidSource(ME).next() });
-    valid('c2s_submit', { type: 'submit', cid: new CidSource(ME).next() });
+    valid('c2s_ready', { type: 'ready', ready: true });
+    valid('c2s_start', { type: 'start' });
+    valid('c2s_team', { type: 'team', team: 'b' });
   });
 
   test('lenient receiver: unknown types and bad JSON are ignored', () => {
@@ -158,53 +159,40 @@ describe('protocol', () => {
 });
 
 const [P1, P2, P3] = [randomUUID(), randomUUID(), randomUUID()];
-const NAMES = new Map([[ME, 'Alice'], [P1, 'Chen'], [P2, 'Eve'], [P3, 'Bob']]);
-const turn = (order: string[], index: number, leftMs = 4000, durationMs = 6666): TurnInfo => ({
-  round: 3, team: 'a', order, index, drawer: order[index], cause: 'round_start', durationMs, leftMs,
+const pl = (playerId: string, team: 'a' | 'b' | null, ready = false, connected = true): PlayerInfo => ({
+  playerId, name: playerId === ME ? 'Alice' : 'Bob', team, score: 0, ready, connected,
 });
 
-describe('relay strip', () => {
-  test('done, drawing, next; the last one submits; max time per leg', () => {
-    const l = legs(turn([P1, P2, ME], 1, 3333), 3333, NAMES, ME);
-    assert.deepEqual(l.map((x) => x.state), ['done', 'drawing', 'next']);
-    assert.deepEqual(l.map((x) => x.status), ['done', 'drawing', 'last · submits']);
-    assert.equal(l[0].label, '1 / 3 · max 0:07');
-    assert.equal(l[2].label, '3 / 3 · until the end');
-    assert.equal(l[2].name, 'Alice (you)');
-    assert.equal(l[1].pct, 50);
-    assert.deepEqual(legs(null, 0, NAMES, ME), []);
-  });
-});
-
-describe('the big button', () => {
-  const base: ActionInput = {
-    connected: true, phase: 'drawing', turn: null, me: ME, names: NAMES, pending: null,
-    sinceSubmitMs: Infinity, canvasEmpty: false, turnLeftMs: 4000,
-  };
-
-  test('my turn in the middle: pass to the next drawer', () => {
-    const a = action({ ...base, turn: turn([P1, ME, P2], 1) });
-    assert.deepEqual([a.kind, a.enabled, a.label], ['pass', true, 'Done — pass to Eve']);
-    assert.match(a.hint, /Eve draws last and submits/);
+describe('lobby', () => {
+  test('the host can start once both teams have players and everyone connected is ready', () => {
+    const players = [pl(ME, 'a', true), pl(P1, 'b', false), pl(P2, 'b', false, false)];
+    const v = lobby({ players, hostId: ME, me: ME, connected: true });
+    assert.deepEqual([v.isHost, v.ready, v.readyLabel, v.canStart], [true, true, 'Not ready', false]);
+    assert.equal(v.hint, 'waiting for 1 player to get ready');
+    players[1] = pl(P1, 'b', true);
+    const go = lobby({ players, hostId: ME, me: ME, connected: true });
+    assert.deepEqual([go.canStart, go.hint], [true, 'everyone is ready · start when you like']);
+    const other = lobby({ players, hostId: ME, me: P1, connected: true });
+    assert.deepEqual([other.isHost, other.canStart], [false, false]);
+    assert.equal(other.hint, 'everyone is ready · waiting for Alice to start');
+    assert.equal(lobby({ players, hostId: ME, me: ME, connected: false }).canStart, false);
   });
 
-  test('last drawer: submit, unless waiting, too soon or empty', () => {
-    const t = turn([P1, ME], 1);
-    assert.deepEqual([action({ ...base, turn: t }).kind, action({ ...base, turn: t }).label], ['submit', 'Submit to the AI']);
-    assert.equal(action({ ...base, turn: t, submits: 1 }).label, 'Submit again');
-    assert.equal(action({ ...base, turn: t, pending: 9 }).enabled, false);
-    assert.equal(action({ ...base, turn: t, sinceSubmitMs: 1200 }).label, 'Submit again in 2 s');
-    assert.equal(action({ ...base, turn: t, canvasEmpty: true }).enabled, false);
+  test('one team empty: no start; switching only to a team with room', () => {
+    const alone = lobby({ players: [pl(ME, 'a', true)], hostId: ME, me: ME, connected: true });
+    assert.equal(alone.canStart, false);
+    assert.match(alone.hint, /each team needs at least one player/);
+    assert.deepEqual([alone.switchTo, alone.switchLabel], ['b', 'Switch to Team B']);
+    const full = [pl(ME, 'a'), pl(P1, 'b'), pl(P2, 'b'), pl(P3, 'b'), pl(randomUUID(), 'b')];
+    const v = lobby({ players: full, hostId: ME, me: ME, connected: true });
+    assert.deepEqual([v.switchTo, v.switchLabel], [null, 'Team B is full']);
+    assert.equal(lobby({ players: [pl(ME, null)], hostId: ME, me: ME, connected: true }).switchTo, null);
   });
 
-  test('not my turn, offline, between rounds, joined mid-round', () => {
-    const w = action({ ...base, turn: turn([P1, P2, ME], 0) });
-    assert.deepEqual([w.enabled, w.label, w.hint], [false, 'Chen is drawing', 'you draw last and submit']);
-    assert.equal(action({ ...base, turn: turn([P1, ME], 0) }).hint, 'your turn is next: you draw last and submit');
-    assert.equal(action({ ...base, turn: turn([ME, P1], 1) }).hint, 'your part is done · help in the chat');
-    assert.equal(action({ ...base, connected: false }).label, 'Reconnecting…');
-    assert.equal(action({ ...base, phase: 'between' }).label, 'Waiting for the next round');
-    assert.equal(action({ ...base }).label, 'You join the relay next round');
+  test('the AI countdown during the first seconds of a round', () => {
+    assert.equal(aiCountdown(0, 5000), 'the AI starts guessing in 5 s');
+    assert.equal(aiCountdown(3200, 5000), 'the AI starts guessing in 2 s');
+    assert.equal(aiCountdown(5000, 5000), 'the AI guesses every second');
   });
 
   test('a guess is right when the top label is the word, case-insensitive', () => {

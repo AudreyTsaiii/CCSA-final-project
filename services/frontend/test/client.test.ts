@@ -1,6 +1,7 @@
-// P1-4 acceptance against tools/mock-ws (team mode, proto 2), in-process: teammates draw
-// together on a hidden canvas, the relay passes, the last drawer submits, the AI answers, a
-// correct answer ends the round, strokes drawn while disconnected appear once.
+// P1-4 acceptance against tools/mock-ws (team mode as revised by C, proto 2), in-process: the
+// lobby (ready, switch, the host starts), teammates draw together on a hidden canvas, the AI
+// answers every second, a correct answer ends the round, watchers, strokes drawn while
+// disconnected appear once and are resent within the server's rate limit.
 import { afterEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -18,7 +19,9 @@ afterEach(async () => {
 });
 
 async function mock(opts: Record<string, unknown> = {}): Promise<Mock> {
-  const s = createMockServer({ port: 0, log: () => {}, pCorrect: 0, aiDelayMs: 30, submitGapMs: 0, ...opts });
+  const s = createMockServer({
+    port: 0, log: () => {}, pCorrect: 0, aiDelayMs: 0, snapshotMs: 30, aiAnswerMs: 20, roundMs: 10_000, ...opts,
+  });
   await s.start();
   servers.push(s);
   return s;
@@ -48,7 +51,7 @@ async function until(pred: () => boolean, ms = 3000, what = 'condition'): Promis
   }
 }
 
-/** Joins in order: teams alternate a, b, a, b (T1). */
+/** Joins in order: teams alternate a, b, a, b; the first is the host. */
 async function joinAll(...ps: Player[]): Promise<void> {
   for (const p of ps) {
     p.c.start();
@@ -56,75 +59,92 @@ async function joinAll(...ps: Player[]): Promise<void> {
   }
 }
 
+/** Everyone presses ready, the host (the first) starts: round 1 of a match. */
+async function startMatch(...ps: Player[]): Promise<void> {
+  await joinAll(...ps);
+  for (const p of ps) assert.equal(p.c.ready(true), true);
+  await until(() => ps.every((p) => p.has('players', (m: { players: { ready: boolean }[] }) =>
+    m.players.length === ps.length && m.players.every((x) => x.ready))), 3000, 'all ready');
+  assert.equal(ps[0].c.isHost, true);
+  assert.equal(ps[0].c.startMatch(), true);
+  await until(() => ps.every((p) => p.c.phase === 'drawing'), 3000, 'round 1');
+}
+
 const line = (y: number) => ({ points: [[0.1, y], [0.9, y]] as [number, number][], color: '#141416', width: 4 });
 const cidsOn = (c: GameClient) => c.board.strokes.map((s) => s.cid);
 
 describe('P1-4 client against the mock server (team mode)', () => {
-  test('teammates share a canvas the other team never sees; only the drawer draws', async () => {
-    const s = await mock();
-    const a1 = player(s, 'Alice');
-    const b1 = player(s, 'Bob');
-    const a2 = player(s, 'Chen');
+  test('lobby: teams alternate, the first is the host, only the host starts once everyone is ready', async () => {
+    const s = await mock({ chatsPerSec: 100 }); // ready and start count as chat
+    const [a1, b1, a2] = [player(s, 'Alice'), player(s, 'Bob'), player(s, 'Chen')];
     await joinAll(a1, b1, a2);
     assert.deepEqual([a1.c.team, b1.c.team, a2.c.team], ['a', 'b', 'a']);
-    await until(() => a1.c.myTurn, 3000, 'Alice drawing');
-    assert.equal(a2.c.myTurn, false);
+    assert.deepEqual([a1.c.phase, a1.c.canDraw, a1.c.isHost, b1.c.hostId], ['waiting', false, true, a1.c.playerId]);
+    assert.equal(a2.c.switchTeam('b'), true);
+    await until(() => a2.c.team === 'b', 3000, 'switch');
+    a1.c.ready(true);
+    await until(() => a1.has('players', (m: { players: { ready: boolean }[] }) => m.players.some((x) => x.ready)), 3000, 'ready');
+    a1.c.startMatch();
+    await until(() => a1.errors().some((e) => e.type === 'error' && e.code === 'not_ready'), 3000, 'not_ready');
+    b1.c.ready(true);
+    a2.c.ready(true);
+    b1.c.startMatch();
+    await until(() => b1.errors().some((e) => e.type === 'error' && e.code === 'not_host'), 3000, 'not_host');
+    await until(() => a1.has('players', (m: { players: { ready: boolean }[] }) => m.players.every((x) => x.ready)), 3000, 'all ready');
+    a1.c.startMatch();
+    await until(() => [a1, b1, a2].every((p) => p.c.phase === 'drawing' && p.c.canDraw), 3000, 'match');
+    assert.deepEqual(s.violations, []);
+  });
+
+  test('teammates draw together on a canvas the other team never sees', async () => {
+    const s = await mock();
+    const [a1, b1, a2] = [player(s, 'Alice'), player(s, 'Bob'), player(s, 'Chen')];
+    await startMatch(a1, b1, a2);
     a1.c.stroke(line(0.2));
-    a1.c.stroke(line(0.6));
-    await until(() => a2.c.board.strokes.length === 2 && a1.c.outbox.size === 0, 3000, 'strokes');
+    a2.c.stroke(line(0.6));
+    await until(() => a1.c.board.strokes.length === 2 && a2.c.board.strokes.length === 2
+      && a1.c.outbox.size === 0 && a2.c.outbox.size === 0, 3000, 'strokes');
     assert.deepEqual(cidsOn(a1.c), cidsOn(a2.c));
-    a1.c.clear();
-    await until(() => a2.c.board.strokes.length === 0, 3000, 'clear');
+    a2.c.clear();
+    await until(() => a1.c.board.strokes.length === 0, 3000, 'clear');
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(b1.c.board.strokes.length, 0);
     assert.equal(b1.has('stroke'), false, 'team b never sees team a\'s canvas');
     assert.deepEqual([...a1.errors(), ...b1.errors(), ...a2.errors()], []);
-    assert.deepEqual(s.violations, []);
   });
 
-  test('relay: pass, the last drawer submits, AI answers, a right answer wins the round', async () => {
-    const s2 = await mock({ roundMs: 10_000, betweenMs: 100 });
-    const qs = [player(s2, 'Alice'), player(s2, 'Bob'), player(s2, 'Chen'), player(s2, 'Dana')];
-    await joinAll(...qs);
-    // round 1 started before anyone joined: Alice and Bob draw alone; wait for a fresh round
-    s2.forceGuess('demo-1', 'a');
-    const first = qs[0];
-    first.c.stroke(line(0.5));
-    await until(() => first.c.board.strokes.length === 1, 3000, 'stroke');
-    assert.ok(first.c.lastDrawer, 'a relay of one: Alice is the last drawer');
-    assert.equal(first.c.submit(), true);
-    await until(() => first.has('round_end'), 3000, 'round_end');
-    const end = first.msgs.find((m) => m.type === 'round_end');
+  test('the AI answers about every second while the canvas changes; a right answer wins the round', async () => {
+    const s = await mock({ betweenMs: 100 });
+    const [a, b] = [player(s, 'Alice'), player(s, 'Bob')];
+    await startMatch(a, b);
+    a.c.stroke(line(0.5));
+    await until(() => a.has('ai_guess'), 3000, 'first guess');
+    const g = a.msgs.find((m) => m.type === 'ai_guess');
+    assert.ok(g && g.type === 'ai_guess' && g.team === 'a' && g.guesses.length === 3);
+    assert.equal(b.has('ai_guess'), false, 'b drew nothing: no snapshot, and a\'s guesses are hidden');
+    s.forceGuess('demo-1', 'a');
+    a.c.stroke(line(0.7));
+    await until(() => a.has('round_end'), 3000, 'round_end');
+    const end = a.msgs.find((m) => m.type === 'round_end');
     assert.ok(end && end.type === 'round_end' && end.winner === 'a' && end.teamScores.a === 1);
-    assert.ok(first.has('submitted') && first.has('ai_guess'));
-    // round 2: both teams have 2 players, shuffled
-    await until(() => qs.every((p) => p.c.turn?.round === 2), 8000, 'round 2 turns');
-    const team = qs.filter((p) => p.c.team === 'a');
-    const d0 = team.find((p) => p.c.myTurn)!;
-    const d1 = team.find((p) => p !== d0)!;
-    assert.equal(d0.c.turn!.order.length, 2);
-    assert.equal(d0.c.submit(), false, 'the first drawer cannot submit');
-    d0.c.stroke(line(0.3));
-    await until(() => d1.c.board.strokes.length === 1, 3000, 'first leg stroke');
-    assert.equal(d0.c.pass(), true);
-    await until(() => d1.c.myTurn && d1.c.lastDrawer, 3000, 'pass');
-    assert.equal(d1.c.turn!.cause, 'pass');
-    d1.c.stroke(line(0.7));
-    await until(() => d1.c.board.strokes.length === 2, 3000, 'second leg stroke');
-    assert.equal(d1.c.submit(), true);
-    await until(() => d1.has('ai_guess', (m: { round: number }) => m.round === 2), 3000, 'wrong answer');
-    s2.forceGuess('demo-1', 'a');
-    d1.c.submit();
-    await until(() => d0.has('round_end', (m: { round: number; winner: string }) => m.round === 2 && m.winner === 'a'), 3000, 'win');
-    assert.deepEqual(qs.flatMap((p) => p.errors()), []);
+    assert.deepEqual([...a.errors(), ...b.errors()], []);
+  });
+
+  test('a player who comes during a match watches, then gets a team back in the lobby', async () => {
+    const s = await mock({ roundMs: 300, matchRounds: 1 });
+    const [a, b] = [player(s, 'Alice'), player(s, 'Bob')];
+    await startMatch(a, b);
+    const w = player(s, 'Wen');
+    await joinAll(w);
+    assert.deepEqual([w.c.team, w.c.phase, w.c.canDraw], [null, 'drawing', false]);
+    await until(() => w.has('match_end') && w.c.team !== null, 3000, 'back in the lobby');
+    assert.deepEqual([w.c.phase, a.c.phase], ['waiting', 'waiting']);
   });
 
   test('after the mock asks to reconnect, strokes drawn while disconnected appear once', async () => {
     const s = await mock();
-    const a = player(s, 'Alice');
-    const b = player(s, 'Bob');
-    const a2 = player(s, 'Chen');
-    await joinAll(a, b, a2);
+    const [a, b, a2] = [player(s, 'Alice'), player(s, 'Bob'), player(s, 'Chen')];
+    await startMatch(a, b, a2);
     a.c.stroke(line(0.1));
     await until(() => a2.c.board.strokes.length === 1, 3000, 'first stroke');
 
@@ -139,16 +159,28 @@ describe('P1-4 client against the mock server (team mode)', () => {
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(new Set(cidsOn(a2.c)).size, 3, 'no duplicates');
     assert.deepEqual(cidsOn(a.c), cidsOn(a2.c));
-    assert.ok(a.c.myTurn, 'a short blip keeps the turn');
     assert.deepEqual(a.errors(), []);
+  });
+
+  test('a long outage: the outbox is resent at 20 per second, under the server\'s limit of 30', async () => {
+    const s = await mock({ roundMs: 30_000 });
+    const [a, b, a2] = [player(s, 'Alice'), player(s, 'Bob'), player(s, 'Chen')];
+    await startMatch(a, b, a2);
+    s.reconnectAll('test: long outage');
+    await until(() => a.c.status === 'reconnecting', 3000, 'disconnect');
+    for (let i = 0; i < 45; i += 1) a.c.stroke(line(i / 50));
+    const t0 = Date.now();
+    await until(() => a.c.status === 'connected', 5000, 'reconnect');
+    await until(() => a2.c.board.strokes.length === 45 && a.c.outbox.size === 0, 8000, 'resend');
+    assert.ok(Date.now() - t0 >= 1900, 'three batches of at most 20');
+    assert.deepEqual(a.errors(), [], 'never rate_limited');
+    assert.equal(new Set(cidsOn(a2.c)).size, 45);
   });
 
   test('a silently dead socket is detected by the heartbeat and nothing is lost', async () => {
     const s = await mock({ pingMs: 100 });
-    const a = player(s, 'Alice', { heartbeatMs: 400 });
-    const b = player(s, 'Bob');
-    const a2 = player(s, 'Chen');
-    await joinAll(a, b, a2);
+    const [a, b, a2] = [player(s, 'Alice', { heartbeatMs: 400 }), player(s, 'Bob'), player(s, 'Chen')];
+    await startMatch(a, b, a2);
     a.c.simulateSilentDeath(); // the server still gets what we send, we hear nothing back
     a.c.stroke(line(0.5)); // its echo is lost
     await until(() => a.c.status === 'reconnecting', 3000, 'heartbeat timeout');
@@ -158,12 +190,10 @@ describe('P1-4 client against the mock server (team mode)', () => {
     assert.deepEqual(cidsOn(a.c), cidsOn(a2.c));
   });
 
-  test('a clear made while a teammate was away is applied (full replay on reconnect)', async () => {
+  test('a clear made while a teammate was away is applied (the whole canvas on reconnect)', async () => {
     const s = await mock();
-    const a = player(s, 'Alice');
-    const b = player(s, 'Bob');
-    const a2 = player(s, 'Chen', { heartbeatMs: 400 });
-    await joinAll(a, b, a2);
+    const [a, b, a2] = [player(s, 'Alice'), player(s, 'Bob'), player(s, 'Chen', { heartbeatMs: 400 })];
+    await startMatch(a, b, a2);
     a.c.stroke(line(0.2));
     b.c.stroke(line(0.4)); // the other team's seq numbers interleave
     await until(() => a2.c.board.strokes.length === 1, 3000, 'stroke');
@@ -173,6 +203,18 @@ describe('P1-4 client against the mock server (team mode)', () => {
     await until(() => a.c.board.strokes.length === 1 && a.c.outbox.size === 0, 3000, 'clear + stroke');
     await until(() => a2.c.status === 'connected' && a2.c.board.strokes.length === 1
       && a2.c.board.strokes[0].cid === a.c.board.strokes[0].cid, 5000, 'replay');
+  });
+
+  test('another tab of the same player takes the seat (4001): this one stops reconnecting', async () => {
+    const s = await mock();
+    const a = player(s, 'Alice');
+    await joinAll(a);
+    const again = player(s, 'Alice', { playerId: a.c.playerId });
+    await joinAll(again);
+    await until(() => a.c.status === 'replaced', 3000, 'replaced');
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(a.c.status, 'replaced');
+    assert.equal(again.c.status, 'connected');
   });
 
   test('a connection attempt that never opens is retried with backoff', async () => {

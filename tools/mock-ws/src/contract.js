@@ -14,11 +14,11 @@ strict.addSchema(schema);
 const lenient = new Ajv2020({ strict: true, allErrors: true, removeAdditional: true });
 lenient.addSchema(schema);
 
-export const CLIENT_TYPES = ['join', 'stroke', 'clear', 'chat', 'pong', 'pass', 'submit'];
+export const CLIENT_TYPES = ['join', 'stroke', 'clear', 'chat', 'pong', 'ready', 'start', 'team'];
 export const PROTO = 2;
 export const SERVER_TYPES = [
   'state', 'stroke', 'clear', 'chat', 'players', 'round_start', 'round_end',
-  'ai_guess', 'ai_status', 'ping', 'reconnect', 'error', 'turn', 'submitted', 'match_end',
+  'ai_guess', 'ai_status', 'ping', 'reconnect', 'error', 'match_end',
 ];
 
 function get(ajv, def) {
