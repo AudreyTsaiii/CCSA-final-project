@@ -143,23 +143,30 @@ probe_start() {
   DEMO_PROBE_PID=$!
   DEMO_BG_PIDS+=("$DEMO_PROBE_PID")
 }
-# probe_game <probe.json>: record what the server spoke and whether the players played, and
-# check that it accepted them (proto 2: no unsupported_protocol / room_full / bad_message).
+# probe_game <probe.json>: record what the server spoke, whether the players played and the
+# rounds they saw (rounds_unended: seen starting, never ending; demo 4 checks it is 0), and
+# check that the server accepted them (proto 2: no unsupported_protocol / room_full / bad_message).
 probe_game() {
-  local g server playing matches errors refused
+  local g server playing matches errors refused r_started r_ended r_state r_unended
   g=$(python3 - "$1" <<'EOF'
 import json, sys
 s = json.load(open(sys.argv[1]))
 e = s.get("errors", {})
 refused = sum(e.get(k, 0) for k in ("unsupported_protocol", "room_full", "bad_message"))
-print(s.get("server", "?"), s.get("playingClients", 0), s.get("matchStarts", 0), ",".join(f"{k}:{v}" for k, v in e.items()) or "-", refused)
+r = s.get("rounds", {})
+print(s.get("server", "?"), s.get("playingClients", 0), s.get("matchStarts", 0), ",".join(f"{k}:{v}" for k, v in e.items()) or "-", refused,
+      r.get("started", 0), r.get("ended", 0), r.get("endedFromState", 0), r.get("unended", 0))
 EOF
-  ) || g="? 0 0 - 0"
-  read -r server playing matches errors refused <<< "$g"
+  ) || g="? 0 0 - 0 0 0 0 0"
+  read -r server playing matches errors refused r_started r_ended r_state r_unended <<< "$g"
   demo_metric probe_server "$server"
   demo_metric probe_playing_clients "$playing"
   demo_metric probe_match_starts "$matches"
   demo_metric probe_errors "$errors"
+  demo_metric probe_rounds_started "$r_started"
+  demo_metric probe_rounds_ended "$r_ended"
+  demo_metric probe_rounds_ended_from_state "$r_state"
+  demo_metric probe_rounds_unended "$r_unended"
   demo_check "players accepted by the server (protocol, room size)" "$([[ $refused == 0 && $server != none ]] && echo true || echo false)" "server $server, errors $errors"
 }
 # probe_stop: end the probe, record its numbers and the reconnect check (G2: < 5 s).

@@ -36,6 +36,31 @@ export function roomOf(index, clients, prefix, roomSize) {
   return { room: `${prefix}-${r}`, roomSize: Math.min(roomSize, clients - r * roomSize) };
 }
 
+// Rounds as one player sees them (demo 4, D6: every round_start has a round_end). Kept across
+// the player's reconnects. A round ends with round_end, or, for a player who was away when it
+// ended, with the state it gets back (a later round, or the same round no longer drawing):
+// counted apart as endedFromState. The round still drawing when the probe stops is not missing.
+export function newRounds() {
+  return { started: new Set(), ended: new Set(), endedFromState: 0, current: null };
+}
+export function trackRounds(r, msg) {
+  if (msg.type === 'round_start') { r.started.add(msg.round); r.current = msg.round; }
+  else if (msg.type === 'round_end') { r.ended.add(msg.round); r.current = null; }
+  else if (msg.type === 'match_end') r.current = null;
+  else if (msg.type === 'state' && Number.isInteger(msg.round)) {
+    for (const n of r.started) {
+      if (!r.ended.has(n) && (n < msg.round || (n === msg.round && msg.phase !== 'drawing'))) {
+        r.ended.add(n);
+        r.endedFromState += 1;
+      }
+    }
+    r.current = msg.phase === 'drawing' ? msg.round : null;
+  }
+}
+export function unendedRounds(r) {
+  return [...r.started].filter((n) => !r.ended.has(n) && n !== r.current);
+}
+
 // One simulated player. Resolves with its outages and game counters when `endAt` passes or
 // `signal` aborts.
 export function runClient({ url, room, roomSize = ROOM_SIZE, index, endAt, signal, log = () => {} }) {
@@ -47,7 +72,7 @@ export function runClient({ url, room, roomSize = ROOM_SIZE, index, endAt, signa
     let lastMessageAt = null; // last message of the connection that just died
     let outage = null; // {detectedAt, lastMessageAt, attempts, reason}
     let finished = false;
-    const game = { server: null, strokesSent: 0, strokesAcked: 0, roundStarts: 0, matchStarts: 0, errors: {} };
+    const game = { server: null, strokesSent: 0, strokesAcked: 0, roundStarts: 0, matchStarts: 0, errors: {}, rounds: newRounds() };
     const nextCid = () => `${playerId}:${++seq}`;
 
     const finish = () => {
@@ -101,6 +126,7 @@ export function runClient({ url, room, roomSize = ROOM_SIZE, index, endAt, signa
         game.server ??= player.state.server;
         if (msg.type === 'stroke' && typeof msg.cid === 'string' && msg.cid.startsWith(`${playerId}:`)) game.strokesAcked += 1;
         if (msg.type === 'round_start') { game.roundStarts += 1; if (msg.matchRound === 1) game.matchStarts += 1; }
+        trackRounds(game.rounds, msg);
         if (msg.type === 'error') {
           game.errors[msg.code] = (game.errors[msg.code] || 0) + 1;
           if (game.errors[msg.code] === 1) log(`client ${index}: error ${msg.code}: ${msg.message}`);
@@ -151,6 +177,15 @@ export function summarize(results, opts) {
     playingClients: games.filter((g) => g.strokesAcked > 0).length,
     strokes: { sent: sum('strokesSent'), acked: sum('strokesAcked') },
     roundStarts: sum('roundStarts'), matchStarts: sum('matchStarts'),
+    // Per player: rounds seen starting, seen ending (round_end or the state after a reconnect),
+    // and seen starting but never ending (not counting the one still drawing at the stop).
+    rounds: {
+      started: games.reduce((n, g) => n + (g.rounds?.started.size ?? 0), 0),
+      ended: games.reduce((n, g) => n + (g.rounds ? [...g.rounds.started].filter((x) => g.rounds.ended.has(x)).length : 0), 0),
+      endedFromState: games.reduce((n, g) => n + (g.rounds?.endedFromState ?? 0), 0),
+      unended: games.reduce((n, g) => n + (g.rounds ? unendedRounds(g.rounds).length : 0), 0),
+      unendedDetail: results.flatMap((r) => (r.game?.rounds ? unendedRounds(r.game.rounds).map((round) => ({ client: r.index, round })) : [])),
+    },
     errors,
     affectedClients: new Set(outages.map((o) => o.client)).size,
     outages: outages.length, unrecovered: outages.length - recovered.length, reasons,

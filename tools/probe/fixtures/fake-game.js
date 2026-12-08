@@ -1,13 +1,16 @@
-// A minimal proto 2 game server for the probe's tests: lobby, teams, host, ready/start, one
-// endless drawing round, strokes sent back to the sender's team, pings. Only the parts the
-// probe relies on; the real rules are the game-server's (contracts/ws-protocol.schema.json).
+// A minimal proto 2 game server for the probe's tests: lobby, teams, host, ready/start, strokes
+// sent back to the sender's team, pings. Rounds: one endless round by default; with roundMs,
+// matches of matchRounds rounds (roundMs drawing, betweenMs break), then match_end and the
+// lobby. skipEndOf: a round number whose round_end is never sent (an interrupted round seen
+// from the client). Only the parts the probe relies on; the real rules are the game-server's
+// (contracts/ws-protocol.schema.json).
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 
 const MAX_PLAYERS = 8;
 
-export async function startFakeGame({ pingMs = 500, proto = 2 } = {}) {
-  const rooms = new Map(); // id -> { phase, hostOrder: [], players: Map(playerId -> {team, ready, ws, joinedAt}), seq }
+export async function startFakeGame({ pingMs = 500, proto = 2, roundMs = 0, betweenMs = 200, matchRounds = 5, skipEndOf = null } = {}) {
+  const rooms = new Map(); // id -> { phase, players: Map(playerId -> {team, ready, ws, joinedAt}), seq, round, matchRound, timers }
   const received = []; // every client frame, parsed
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/ws' });
   await once(wss, 'listening');
@@ -21,6 +24,29 @@ export async function startFakeGame({ pingMs = 500, proto = 2 } = {}) {
     for (const [, p] of connected(room)) send(p.ws, m);
   };
   const error = (ws, code) => send(ws, { type: 'error', code, message: code });
+  const toAll = (room, m) => { for (const [, p] of connected(room)) send(p.ws, m); };
+  const timers = new Set();
+  const later = (ms, fn) => { const t = setTimeout(() => { timers.delete(t); fn(); }, ms); timers.add(t); };
+
+  function startRound(room) {
+    room.round += 1;
+    room.matchRound += 1;
+    room.phase = 'drawing';
+    toAll(room, { type: 'round_start', round: room.round, matchRound: room.matchRound, matchRounds, word: 'cat', durationMs: roundMs || 35000, aiDelayMs: 5000 });
+    if (roundMs) later(roundMs, () => endRound(room));
+  }
+  function endRound(room) {
+    room.phase = 'between';
+    if (room.round !== skipEndOf) {
+      toAll(room, { type: 'round_end', round: room.round, word: 'cat', reason: 'timeout', winner: null, teamScores: { a: 0, b: 0 }, scores: [] });
+    }
+    if (room.matchRound < matchRounds) return later(betweenMs, () => startRound(room));
+    room.phase = 'waiting';
+    for (const [, p] of room.players) p.ready = false;
+    broadcastPlayers(room);
+    toAll(room, { type: 'match_end', winner: null, teamScores: { a: 0, b: 0 } });
+    return undefined;
+  }
 
   wss.on('connection', (ws) => {
     let me = null; // { room, id }
@@ -38,7 +64,7 @@ export async function startFakeGame({ pingMs = 500, proto = 2 } = {}) {
       if (msg.type === 'pong') return;
       if (msg.type === 'join') {
         if (msg.proto !== proto) return error(ws, 'unsupported_protocol');
-        if (!rooms.has(msg.room)) rooms.set(msg.room, { phase: 'waiting', players: new Map(), seq: 0 });
+        if (!rooms.has(msg.room)) rooms.set(msg.room, { phase: 'waiting', players: new Map(), seq: 0, round: 0, matchRound: 0 });
         const room = rooms.get(msg.room);
         let p = room.players.get(msg.playerId);
         if (!p) {
@@ -50,7 +76,7 @@ export async function startFakeGame({ pingMs = 500, proto = 2 } = {}) {
         }
         p.ws = ws;
         me = { room: msg.room, id: msg.playerId };
-        send(ws, { type: 'state', room: msg.room, you: { playerId: msg.playerId, team: p.team }, hostId: hostOf(room), round: 0, matchRound: 1, matchRounds: 5, phase: room.phase, timeLeftMs: 0, aiDelayMs: 5000, paused: false, players: list(room), teamScores: { a: 0, b: 0 }, strokes: [], seq: room.seq });
+        send(ws, { type: 'state', room: msg.room, you: { playerId: msg.playerId, team: p.team }, hostId: hostOf(room), round: room.round, matchRound: Math.max(1, room.matchRound), matchRounds, phase: room.phase, timeLeftMs: 0, aiDelayMs: 5000, paused: false, players: list(room), teamScores: { a: 0, b: 0 }, strokes: [], seq: room.seq });
         return broadcastPlayers(room);
       }
       if (!me) return error(ws, 'not_joined');
@@ -66,9 +92,9 @@ export async function startFakeGame({ pingMs = 500, proto = 2 } = {}) {
         if (hostOf(room) !== me.id) return error(ws, 'not_host');
         const c = connected(room).map(([, q]) => q);
         if (!c.every((q) => q.ready) || !c.some((q) => q.team === 'a') || !c.some((q) => q.team === 'b')) return error(ws, 'not_ready');
-        room.phase = 'drawing';
         for (const q of c) q.ready = false;
-        for (const q of c) send(q.ws, { type: 'round_start', round: 1, matchRound: 1, matchRounds: 5, word: 'cat', durationMs: 35000, aiDelayMs: 5000 });
+        room.matchRound = 0;
+        startRound(room);
         return broadcastPlayers(room);
       }
       if (msg.type === 'stroke') {
@@ -87,6 +113,7 @@ export async function startFakeGame({ pingMs = 500, proto = 2 } = {}) {
     rooms,
     received,
     async close() {
+      for (const t of timers) clearTimeout(t);
       for (const c of wss.clients) c.terminate();
       await new Promise((r) => wss.close(r));
     },

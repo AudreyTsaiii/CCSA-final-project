@@ -115,6 +115,7 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
 
 - [x] **P0.5-6 Stub: I5 room count** · Owner: C · Needs: P0-5
   - `GET /internal/rooms` → `{"activeRooms": n}` (connections / 4 with `FAKE_METRICS`); `POST /fake?rooms=N` overrides it and the `drawguess_rooms_active` gauge, so KEDA's rooms trigger (P2-6b) can be tested before the real game-server.
+  - Team mode (2026-12-08, ADR-008 update): also `activeCanvases` = 2 × n (the stub has no lobby), `POST /fake?canvases=N|auto` overrides it alone; 15 stub tests.
   - Acceptance: unit tests cover both; through the chart, `GET http://drawguess-game-server/internal/rooms` answers inside the cluster; the Ingress does not route `/internal` to the game-server.
   - Done: 13 stub tests pass. In the cluster: `{"activeRooms":0}`; through the Ingress the frontend answers 404.
     - Each stub pod keeps its own fake values, so `scripts/stub-fake.sh <component> '<query>'` POSTs `/fake` to **every** pod. After `rooms=40`, all 6 in-cluster requests returned 40. Use it for KEDA (P2-6b) and alert (P3-2) tests.
@@ -256,13 +257,13 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
 - [ ] **P2-6b AI autoscaling with KEDA** · Owner: B · Needs: P2-1, P1-3 · Design: ADR-008
   - Install KEDA (`make keda`); ScaledObject for ai-inference with `play` (min 2) and `idle` (min 0) profiles, max 6.
   - Two triggers, KEDA takes the higher (ADR-008):
-    - **active rooms** (proactive): `ceil(rooms / R) + 1` replicas, i.e. the live capacity plus one spare (N+1). Source: a game-server endpoint with the global room count (`metrics-api` scaler), or Prometheus once P3-1 is in.
+    - **active canvases** (proactive): `ceil(canvases / R) + 1` replicas, i.e. the live capacity plus one spare (N+1). Source: `activeCanvases` from game-server's `GET /internal/rooms` (I5, `metrics-api` scaler): 2 per room playing a match (team mode), 0 for lobbies.
     - **stream lag** (reactive safety net): `ceil(lag / 5)`.
   - Demo pitfall (D8): use the redis-streams scaler's lag metric (`lagCount`, needs Redis ≥ 7), **not** `pendingEntriesCount`. Verify: enqueue 50 snapshots with no workers running and check the replica count rises.
   - Demo pitfall (D4, demo 6): KEDA checks the queue every `pollingInterval` (default 30 s), which dominates the measured cold start. Set it to 5 s and keep `cooldownPeriod` explicit. Demo 6 reports the cold start broken down: queue seen by KEDA → pod scheduled → model loaded (`/readyz`) → first `ai_guess`; and compares "warm-up on room creation" (rooms trigger) with "warm-up on first snapshot" (lag trigger).
-  - Before the real game-server: drive the rooms trigger with `scripts/stub-fake.sh game-server 'rooms=N'` (the stub serves I5, P0.5-6).
-  - Measure **R** (rooms one replica serves at 1 snapshot/s per room) with one worker: add rooms until queue wait rises (needs D12). Record it in ADR-008.
-  - `cooldownPeriod` and scale-down stabilization longer than the gap between rounds, so replicas do not flap at every round end.
+  - Before the real game-server: drive the canvases trigger with `scripts/stub-fake.sh game-server 'rooms=N'` (activeCanvases = 2N) or `'canvases=N'` (the stub serves I5, P0.5-6).
+  - Measure **R** (canvases one replica serves at 1 snapshot/s per canvas) with one worker: add canvases until queue wait rises (needs D12). Record it in ADR-008.
+  - `cooldownPeriod` and scale-down stabilization longer than the gap between rounds (and a short lobby between matches, where a room's canvases drop to 0), so replicas do not flap at every round or match end.
   - Overload: at `maxReplicaCount` with lag still rising, game-servers raise `SNAPSHOT_INTERVAL_MS` (1 s → 2 s), halving AI load (same idea as pausing the timer).
   - Record the HPA / KEDA timing values next to the demo 5 / 6 numbers in `goals.md`.
   - Acceptance: `kubectl get scaledobject` healthy; more rooms scale AI pods up before a backlog forms; enqueuing 50 snapshots scales them up; they scale down after the load stops.
@@ -346,6 +347,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - Framework helpers: a ready-count sampler, Prometheus queries, `rebalance`.
     - **Player probe** `tools/probe`: 30 WebSocket clients following the I1 client rules, measuring each outage's reconnect time and player-visible gap (5 tests, including a silently frozen path for D15).
     - **Probe and k6 speak proto 2** (2026-12-07, ahead of A's team-mode game-server, branch `p2-proto2`): `tools/probe/src/autopilot.js`, shared by both, joins with proto 2, answers pings, readies in the lobby, and the room's host starts the match; players draw only while a round is drawing and they have a team. The probe puts its clients in rooms of 6 (`--room-size`; the game allows 8). Its summary adds `server` (stub / game), `playingClients`, `matchStarts`, `strokes` and `errors`; demos record them, and demos 1 and 5 fail when the server refuses players (`unsupported_protocol`, `room_full`, `bad_message`). Tested against the stub and a proto 2 fake (`tools/probe/fixtures/fake-game.js`); every frame the probe sends is valid against A's proto 2 schema. k6 against both: 15 players, 0 errors, 3 matches started, all strokes sent back.
+    - **Probe counts rounds** (2026-12-08, for demo 4 / D6): per player, the rounds it saw start and whether each ended (`round_end`, or the `state` after a reconnect, counted apart as `endedFromState`); the round still drawing at the stop is not missing. Summary `rounds.unended` (with `unendedDetail`), recorded by every demo as `probe_rounds_unended`; demo 4 should check it is 0. Tested with a fake that plays whole matches and one that drops a `round_end`.
     - **`make preload`** (`SAVE=1` records the image list in `deploy/k3d/preload-images.txt`, 17 images). It takes ~5.5 min and costs disk: `k3d image import` stores a copy on **every** node. On the lab host that was ~16 GB across 4 nodes (freed by `cluster-down`) plus 3.2 GB in local Docker. Run it on demo day only; app-only demo 1 is already covered by the docker.io cache.
     - **Demo 7** (rehearsal, stub): drains in 9.1 s / 8.1 s; minimum Ready frontend 1, game-server 2, ai-inference 1 (all ≥ PDB); 10 affected players back in ≤ 497 ms. 7/7 checks.
     - **Demo 5** (rehearsal, stub, 200 players): HPA 3 → **8** (its maximum), first scale-out 66 s after the start (30 s ramp + metrics lag). Server-side fan-out p99 **≤ 5 ms** (the first bucket; bucket resolution); client round trip p99 22 ms; 0 failed connects, 0 HTTP 429. Back to 3 replicas 91.1 s after the load stopped (60 s window + metrics lag). 5/5 checks. Reaching the maximum means the stub load saturates 8 replicas; size the real capacity at IC2.
