@@ -3,15 +3,15 @@
 // Redis, PostgreSQL or AI. For frontend development (P1-4) and load tests until the real
 // game-server is ready.
 //
-// Team mode: one room, teams a and b (a new player joins the smaller team, T1), same word, one
-// hidden canvas per team. Inside a team players draw in a shuffled relay: each turn lasts at most
-// roundMs / team size, a drawer may pass early, the last drawer keeps the turn until the round
-// ends and is the only one who may submit. A submission is judged by a fake AI after aiDelayMs
-// (right with probability pCorrect); the team with the earliest correct submission (by seq) wins
-// the round and 1 point. 5 rounds per match, then match_end. seq is one counter per room;
-// strokes, clears, submissions and AI answers go to the sender's team only.
-// Admin endpoints simulate a pod shutdown (`reconnect`), an AI outage and a right answer.
-// Every message it sends is validated against the contract.
+// Team mode as revised by C: a room with no match running is a lobby (phase waiting). Players
+// switch team, press ready, and the host (the connected player who joined first) starts a match;
+// the players connected then are the roster, and later arrivals watch (team null). Both teams
+// draw the same word, each on its own hidden canvas, everyone of a team at once. From aiDelayMs
+// into the round the mock takes a snapshot of each changed canvas every snapshotMs; a fake AI
+// answers it after aiAnswerMs (right with probability pCorrect). The earliest correct snapshot
+// (by seq) wins the round and 1 point. 5 rounds per match, then match_end and back to the lobby.
+// Admin endpoints simulate a pod shutdown (`reconnect`), an AI outage, a right answer and a
+// forced start. Every message it sends is validated against the contract.
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { WebSocketServer } from 'ws';
@@ -26,25 +26,26 @@ export const TEAMS = ['a', 'b'];
 export const DEFAULTS = {
   host: '127.0.0.1',
   port: 8090,
-  roundMs: 20_000,
+  roundMs: 35_000,
+  aiDelayMs: 5_000, // the AI does not guess before this much of the round
+  snapshotMs: 1_000, // one snapshot per changed canvas this often
+  aiAnswerMs: 300, // fake inference time
+  pCorrect: 0.05, // per answer; about 30 answers per canvas and round
   betweenMs: 5_000,
-  matchBreakMs: 10_000, // T5
   matchRounds: 5,
   pingMs: 2_000,
   joinTimeoutMs: 5_000,
-  aiDelayMs: 600, // fake AI answer time per submission
-  pCorrect: 0.4,
-  submitGapMs: 3_000,
-  leftGraceMs: 3_000, // a drawer disconnected this long has left (T6); a reconnect blip is not
   maxPlayers: 8,
   maxPerTeam: 4,
   maxStrokes: 2_000,
+  maxPoints: 30_000, // POINTS_CAP: points on a canvas since its last clear
   maxFrameBytes: 16 * 1024,
   strokesPerSec: 30,
   chatsPerSec: 2,
   violationsToClose: 3,
   violationWindowMs: 10_000,
   roomIdleMs: 60_000,
+  abandonMs: 30_000, // a match nobody is connected to goes back to the lobby
   words: WORDS,
   random: Math.random,
   log: (obj) => process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), ...obj })}\n`),
@@ -56,6 +57,7 @@ export function createMockServer(options = {}) {
   const conns = new Set(); // every open socket's state
   const violations = []; // contract violations of messages we sent (should stay empty)
   let aiAvailable = true;
+  let joins = 0; // join order, for the host
   let httpServer;
   let wss;
   let janitor;
@@ -70,49 +72,63 @@ export function createMockServer(options = {}) {
     if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(msg));
   }
   const connected = (room) => [...conns].filter((c) => c.room === room);
+  const teamOf = (room, playerId) => room.players.get(playerId)?.team ?? null;
   const broadcast = (room, msg) => connected(room).forEach((c) => send(c, msg));
-  const toTeam = (room, team, msg) => connected(room).filter((c) => c.team === team).forEach((c) => send(c, msg));
+  const toTeam = (room, team, msg) => connected(room).filter((c) => teamOf(room, c.playerId) === team).forEach((c) => send(c, msg));
   const error = (c, code, message) => send(c, { type: 'error', code, message: message.slice(0, 200) });
 
-  // ---------- rooms ----------
-  function newTeam() {
-    return {
-      strokes: [], firstSeq: 1, // canvas
-      turn: null, // { order, index, cause, endsAt, pausedLeftMs, timer }
-      pending: null, // { seq, cid, by, timer }
-      lastSubmitAt: 0,
-      forceCorrect: false,
-    };
-  }
+  // ---------- rooms and players ----------
+  const newCanvas = () => ({
+    strokes: [], points: 0, lastChange: 0, lastSnap: 0, // lastChange = seq of the last stroke or clear
+    pending: null, // { seq, timer }: the snapshot waiting for the fake AI
+    forceCorrect: false,
+  });
 
   function getRoom(id) {
     let room = rooms.get(id);
     if (!room) {
       room = {
-        id, seq: 0, round: 0, matchRound: 0, word: o.words[0], phase: 'between', endsAt: Date.now(),
-        pausedLeftMs: null, closed: false, cids: new Set(), teamScores: { a: 0, b: 0 },
-        teams: { a: newTeam(), b: newTeam() }, results: [], // this round's judged submissions
-        players: new Map(), timer: null, idleSince: null, leftTimers: new Map(),
+        id, seq: 0, round: 0, matchRound: 1, word: null, phase: 'waiting', endsAt: 0,
+        pausedLeftMs: null, cids: new Set(), teamScores: { a: 0, b: 0 }, roster: null,
+        canvases: { a: newCanvas(), b: newCanvas() }, results: [], // this round's answered snapshots
+        players: new Map(), // playerId -> { name, team, ready, joinedAt }
+        timer: null, ticker: null, idleSince: null,
       };
       rooms.set(id, room);
-      startRound(room);
     }
     return room;
   }
 
   const isConnected = (room, playerId) => connected(room).some((c) => c.playerId === playerId);
-  const connectedIn = (room, team) => [...room.players].filter(([id, p]) => p.team === team && isConnected(room, id));
+  const inMatch = (room) => room.phase !== 'waiting';
+  const connectedIn = (room, team, except = null) => [...room.players]
+    .filter(([id, p]) => id !== except && p.team === team && isConnected(room, id)).length;
 
+  /** The connected player who joined first (a reconnecting player keeps their join time). */
+  function hostId(room) {
+    let best = null;
+    for (const [id, p] of room.players) {
+      if (isConnected(room, id) && (!best || p.joinedAt < room.players.get(best).joinedAt)) best = id;
+    }
+    return best;
+  }
+
+  /** Listed: connected players, and during a match also the roster's disconnected players. */
   function playerList(room) {
     const list = [];
     for (const [playerId, p] of room.players) {
       const on = isConnected(room, playerId);
-      if (on || p.score > 0) list.push({ playerId, name: p.name, team: p.team, score: p.score, connected: on });
+      const rostered = inMatch(room) && room.roster.has(playerId);
+      if (!on && !rostered) continue;
+      const score = rostered ? room.teamScores[p.team] : 0;
+      list.push({ playerId, name: p.name, team: p.team, score, ready: !inMatch(room) && p.ready, connected: on });
     }
     return list;
   }
+  const sendPlayers = (room) => broadcast(room, { type: 'players', players: playerList(room), hostId: hostId(room) });
 
   function timeLeftMs(room) {
+    if (room.phase === 'waiting') return 0;
     if (room.pausedLeftMs !== null) return room.pausedLeftMs;
     return Math.max(0, room.endsAt - Date.now());
   }
@@ -123,191 +139,134 @@ export function createMockServer(options = {}) {
     room.timer = setTimeout(fn, ms);
   }
 
-  // ---------- relay turns ----------
-  const turnMs = (room, t) => (t.index === t.order.length - 1 ? timeLeftMs(room) : Math.floor(o.roundMs / t.order.length));
-  const turnLeft = (t) => (t.pausedLeftMs !== null ? t.pausedLeftMs : Math.max(0, t.endsAt - Date.now()));
-
-  function turnInfo(room, team) {
-    const t = room.teams[team].turn;
-    if (!t) return null;
-    return {
-      round: room.round, team, order: [...t.order], index: t.index, drawer: t.order[t.index],
-      cause: t.cause, durationMs: t.durationMs, leftMs: turnLeft(t),
-    };
+  /** Lobby team for a player: their last team if it has room, else the smaller team (a on a tie). */
+  function pickTeam(room, playerId) {
+    const known = room.players.get(playerId)?.team;
+    const n = { a: connectedIn(room, 'a', playerId), b: connectedIn(room, 'b', playerId) };
+    const free = (t) => n[t] < o.maxPerTeam;
+    if (known && free(known)) return known;
+    if (!free('a') && !free('b')) return null;
+    if (!free('a')) return 'b';
+    if (!free('b')) return 'a';
+    return n.b < n.a ? 'b' : 'a';
   }
 
-  /** Start turn `index` of the team's relay; skips drawers who have left (T6). */
-  function startTurn(room, team, index, cause) {
-    const t = room.teams[team].turn;
-    clearTimeout(t.timer);
-    // A drawer gone for good is skipped; if it is the last one, they leave the order so the
-    // previous connected drawer becomes the last drawer (the submitter).
-    while (index < t.order.length && hasLeft(room, t.order[index])) {
-      cause = 'left';
-      if (index === t.order.length - 1) {
-        t.order.splice(index, 1);
-        index = t.order.length - 1;
-        if (index < 0) break;
-        if (!hasLeft(room, t.order[index])) break;
-      } else {
-        index += 1;
-      }
-    }
-    if (t.order.length === 0 || index < 0) {
-      room.teams[team].turn = null; // nobody left to draw for this team this round
-      return;
-    }
-    t.index = index;
-    t.cause = cause;
-    t.durationMs = turnMs(room, t);
-    t.pausedLeftMs = null;
-    t.endsAt = Date.now() + t.durationMs;
-    const last = index === t.order.length - 1;
-    if (!last) t.timer = setTimeout(() => startTurn(room, team, t.index + 1, 'timeout'), t.durationMs);
-    if (room.pausedLeftMs !== null) pauseTurn(t);
-    toTeam(room, team, { type: 'turn', ...turnInfo(room, team) });
+  // ---------- match and rounds ----------
+  function startMatch(room) {
+    room.roster = new Map();
+    for (const c of connected(room)) room.roster.set(c.playerId, teamOf(room, c.playerId));
+    for (const p of room.players.values()) p.ready = false;
+    room.teamScores = { a: 0, b: 0 };
+    room.matchRound = 0;
+    o.log({ level: 'info', msg: 'match start', room: room.id, roster: room.roster.size });
+    startRound(room);
+    sendPlayers(room); // nobody ready any more
   }
 
-  function pauseTurn(t) {
-    if (!t || t.pausedLeftMs !== null) return;
-    t.pausedLeftMs = turnLeft(t);
-    clearTimeout(t.timer);
-  }
-
-  function resumeTurn(room, team) {
-    const t = room.teams[team].turn;
-    if (!t || t.pausedLeftMs === null) return;
-    const left = t.pausedLeftMs;
-    t.pausedLeftMs = null;
-    t.endsAt = Date.now() + left;
-    if (t.index < t.order.length - 1) t.timer = setTimeout(() => startTurn(room, team, t.index + 1, 'timeout'), left);
-  }
-
-  const isDrawer = (room, c) => {
-    const t = room.teams[c.team].turn;
-    return Boolean(t) && t.order[t.index] === c.playerId;
-  };
-  const isLastDrawer = (room, c) => {
-    const t = room.teams[c.team].turn;
-    return isDrawer(room, c) && t.index === t.order.length - 1;
-  };
-
-  // A player counts as gone once disconnected for leftGraceMs (a reconnect blip is not leaving).
-  const hasLeft = (room, playerId) => !isConnected(room, playerId) && !room.leftTimers.has(playerId);
-
-  function onPlayerGone(room, playerId) {
-    clearTimeout(room.leftTimers.get(playerId));
-    room.leftTimers.set(playerId, setTimeout(() => {
-      room.leftTimers.delete(playerId);
-      if (isConnected(room, playerId) || room.phase !== 'drawing') return;
-      const team = room.players.get(playerId)?.team;
-      const t = team && room.teams[team].turn;
-      if (t && t.order[t.index] === playerId) startTurn(room, team, t.index, 'left');
-    }, o.leftGraceMs));
-  }
-
-  // ---------- rounds ----------
   function startRound(room) {
     room.round += 1;
-    if (room.matchRound >= o.matchRounds || room.matchRound === 0) {
-      room.matchRound = 1; // a new match
-      room.teamScores = { a: 0, b: 0 };
-    } else {
-      room.matchRound += 1;
-    }
+    room.matchRound += 1;
     const others = o.words.filter((w) => w !== room.word);
     room.word = others[Math.floor(o.random() * others.length)] ?? o.words[0];
     room.phase = 'drawing';
-    room.closed = false;
+    room.cids = new Set();
     room.results = [];
     room.pausedLeftMs = null;
-    setPhaseTimer(room, o.roundMs, () => onDeadline(room));
     for (const team of TEAMS) {
-      const tm = room.teams[team];
-      clearTimeout(tm.turn?.timer);
-      clearTimeout(tm.pending?.timer);
-      tm.strokes = [];
-      tm.firstSeq = room.seq + 1;
-      tm.pending = null;
-      tm.lastSubmitAt = 0;
-      tm.forceCorrect = false;
-      const order = shuffle(connectedIn(room, team).map(([id]) => id)).slice(0, o.maxPerTeam);
-      tm.turn = order.length ? { order, index: 0, cause: 'round_start', endsAt: 0, pausedLeftMs: null, timer: null } : null;
+      clearTimeout(room.canvases[team].pending?.timer);
+      room.canvases[team] = newCanvas();
     }
+    setPhaseTimer(room, o.roundMs, () => onDeadline(room));
     if (!aiAvailable) {
       room.pausedLeftMs = o.roundMs;
       clearTimeout(room.timer);
     }
+    clearInterval(room.ticker);
+    room.ticker = setInterval(() => snapshotTick(room), o.snapshotMs);
     broadcast(room, {
       type: 'round_start', round: room.round, matchRound: room.matchRound, matchRounds: o.matchRounds,
-      word: room.word, durationMs: o.roundMs,
+      word: room.word, durationMs: o.roundMs, aiDelayMs: o.aiDelayMs,
     });
-    for (const team of TEAMS) if (room.teams[team].turn) startTurn(room, team, 0, 'round_start');
     o.log({ level: 'info', msg: 'round start', room: room.id, round: room.round, matchRound: room.matchRound, word: room.word });
   }
 
-  function shuffle(list) {
-    const a = [...list];
-    for (let i = a.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(o.random() * (i + 1));
-      [a[i], a[j]] = [a[j], a[i]];
-    }
-    return a;
-  }
+  const earliestCorrect = (room) => room.results.filter((r) => r.correct).sort((x, y) => x.seq - y.seq)[0];
 
-  /** Time is up: no more drawing; submissions still waiting are judged, then the round ends. */
+  /** Time is up: the earliest correct answer so far wins; snapshots still waiting are dropped. */
   function onDeadline(room) {
     if (room.phase !== 'drawing') return;
-    room.closed = true;
-    for (const team of TEAMS) clearTimeout(room.teams[team].turn?.timer);
-    settle(room);
+    const correct = earliestCorrect(room);
+    endRound(room, correct ? 'guessed' : 'timeout', correct?.team ?? null);
   }
 
-  /**
-   * The winner is the team of the earliest correct submission (smallest seq). A correct answer
-   * ends the round only when no earlier submission is still waiting for its answer.
-   */
+  /** A correct answer ends the round once no earlier snapshot is still waiting. */
   function settle(room) {
     if (room.phase !== 'drawing') return;
-    const waiting = TEAMS.map((t) => room.teams[t].pending).filter(Boolean);
-    const correct = room.results.filter((r) => r.correct).sort((x, y) => x.seq - y.seq)[0];
-    if (correct && !waiting.some((p) => p.seq < correct.seq)) return endRound(room, 'guessed', correct.team);
-    if (room.closed && waiting.length === 0) endRound(room, 'timeout', null);
+    const correct = earliestCorrect(room);
+    if (!correct) return;
+    const earlier = TEAMS.some((t) => room.canvases[t].pending && room.canvases[t].pending.seq < correct.seq);
+    if (!earlier) endRound(room, 'guessed', correct.team);
   }
 
   function endRound(room, reason, winner) {
     if (room.phase !== 'drawing') return;
     room.phase = 'between';
     room.pausedLeftMs = null;
+    clearInterval(room.ticker);
     for (const team of TEAMS) {
-      const tm = room.teams[team];
-      clearTimeout(tm.turn?.timer);
-      clearTimeout(tm.pending?.timer);
-      tm.pending = null;
-      tm.turn = null;
+      clearTimeout(room.canvases[team].pending?.timer);
+      room.canvases[team].pending = null;
     }
     if (winner) room.teamScores[winner] += 1;
-    const scores = [];
-    for (const [playerId, p] of room.players) {
-      const delta = winner && p.team === winner && isConnected(room, playerId) ? 1 : 0;
-      p.score += delta;
-      if (isConnected(room, playerId) || p.score > 0) scores.push({ playerId, name: p.name, score: p.score, delta });
-    }
-    const matchOver = room.matchRound >= o.matchRounds;
-    setPhaseTimer(room, matchOver ? o.matchBreakMs : o.betweenMs, () => startRound(room));
+    const scores = [...room.roster].map(([playerId, team]) => ({
+      playerId, name: room.players.get(playerId).name, score: room.teamScores[team], delta: winner === team ? 1 : 0,
+    }));
     broadcast(room, {
       type: 'round_end', round: room.round, word: room.word, reason, winner,
       teamScores: { ...room.teamScores }, scores,
     });
-    if (winner) broadcast(room, { type: 'players', players: playerList(room) });
-    if (matchOver) {
+    sendPlayers(room);
+    o.log({ level: 'info', msg: 'round end', room: room.id, round: room.round, reason, winner });
+    if (room.matchRound >= o.matchRounds) {
       const { a, b } = room.teamScores;
       broadcast(room, { type: 'match_end', winner: a > b ? 'a' : b > a ? 'b' : null, teamScores: { a, b } });
+      return toLobby(room);
     }
-    o.log({ level: 'info', msg: 'round end', room: room.id, round: room.round, reason, winner });
+    setPhaseTimer(room, o.betweenMs, () => startRound(room));
   }
 
-  // ---------- the fake AI ----------
+  /** Back in the lobby: no roster, nobody ready, watchers get a team. */
+  function toLobby(room) {
+    clearTimeout(room.timer);
+    clearInterval(room.ticker);
+    for (const team of TEAMS) clearTimeout(room.canvases[team].pending?.timer);
+    room.phase = 'waiting';
+    room.roster = null;
+    room.matchRound = 1;
+    room.pausedLeftMs = null;
+    room.canvases = { a: newCanvas(), b: newCanvas() };
+    for (const p of room.players.values()) p.ready = false;
+    for (const c of connected(room)) {
+      const p = room.players.get(c.playerId);
+      if (p.team === null) p.team = pickTeam(room, c.playerId);
+    }
+    sendPlayers(room);
+    o.log({ level: 'info', msg: 'back in the lobby', room: room.id });
+  }
+
+  // ---------- snapshots and the fake AI ----------
+  function snapshotTick(room) {
+    if (room.phase !== 'drawing' || !aiAvailable || room.pausedLeftMs !== null) return;
+    if (o.roundMs - timeLeftMs(room) < o.aiDelayMs) return;
+    for (const team of TEAMS) {
+      const cv = room.canvases[team];
+      if (cv.pending || cv.strokes.length === 0 || cv.lastChange === cv.lastSnap) continue;
+      cv.lastSnap = cv.lastChange;
+      cv.pending = { seq: cv.lastChange, timer: null };
+      scheduleAnswer(room, team);
+    }
+  }
+
   function guessFor(room, correct) {
     const pool = o.words.filter((w) => w !== room.word);
     const labels = [];
@@ -323,31 +282,32 @@ export function createMockServer(options = {}) {
     return labels.map((label, i) => ({ label, confidence: round([c1, c2, c3][i]) }));
   }
 
-  function scheduleAnswer(room, team, delay = o.aiDelayMs) {
-    const p = room.teams[team].pending;
-    if (!p || !aiAvailable) return; // judged when the AI is back (setAiAvailable)
+  function scheduleAnswer(room, team, delay = o.aiAnswerMs) {
+    const p = room.canvases[team].pending;
+    if (!p || !aiAvailable) return; // answered when the AI is back (setAiAvailable)
     clearTimeout(p.timer);
     p.timer = setTimeout(() => answer(room, team), delay);
   }
 
   function answer(room, team) {
-    const tm = room.teams[team];
-    const p = tm.pending;
+    const cv = room.canvases[team];
+    const p = cv.pending;
     if (!p || room.phase !== 'drawing' || !aiAvailable) return;
-    const correct = tm.forceCorrect || o.random() < o.pCorrect;
-    tm.forceCorrect = false;
-    tm.pending = null;
+    const correct = cv.forceCorrect || o.random() < o.pCorrect;
+    cv.forceCorrect = false;
+    cv.pending = null;
     room.results.push({ team, seq: p.seq, correct });
     toTeam(room, team, { type: 'ai_guess', round: room.round, team, seq: p.seq, guesses: guessFor(room, correct) });
     settle(room);
   }
 
-  /** Admin/test: the team's waiting submission (or its next one) is answered right. */
+  /** Admin/test: the team's waiting snapshot (or its next one) is answered right. */
   function forceGuess(roomId, team = 'a') {
     const room = rooms.get(roomId);
     if (!room || room.phase !== 'drawing' || !TEAMS.includes(team)) return false;
-    room.teams[team].forceCorrect = true;
-    if (room.teams[team].pending) scheduleAnswer(room, team, 0);
+    const cv = room.canvases[team];
+    cv.forceCorrect = true;
+    if (cv.pending) scheduleAnswer(room, team, 0);
     return true;
   }
 
@@ -355,19 +315,17 @@ export function createMockServer(options = {}) {
     if (available === aiAvailable) return;
     aiAvailable = available;
     for (const room of rooms.values()) {
-      if (room.phase === 'drawing' && !room.closed) {
+      if (room.phase === 'drawing') {
         if (available && room.pausedLeftMs !== null) {
           const left = room.pausedLeftMs;
           room.pausedLeftMs = null;
           setPhaseTimer(room, left, () => onDeadline(room));
-          for (const team of TEAMS) resumeTurn(room, team);
         } else if (!available && room.pausedLeftMs === null) {
           room.pausedLeftMs = timeLeftMs(room);
           clearTimeout(room.timer);
-          for (const team of TEAMS) pauseTurn(room.teams[team].turn);
         }
       }
-      if (available) for (const team of TEAMS) scheduleAnswer(room, team);
+      if (available) for (const team of TEAMS) scheduleAnswer(room, team); // waiting snapshots are not given up
       broadcast(room, { type: 'ai_status', available });
     }
     o.log({ level: 'info', msg: 'ai status', available });
@@ -375,11 +333,8 @@ export function createMockServer(options = {}) {
 
   function dropRoom(room) {
     clearTimeout(room.timer);
-    for (const team of TEAMS) {
-      clearTimeout(room.teams[team].turn?.timer);
-      clearTimeout(room.teams[team].pending?.timer);
-    }
-    for (const t of room.leftTimers.values()) clearTimeout(t);
+    clearInterval(room.ticker);
+    for (const team of TEAMS) clearTimeout(room.canvases[team].pending?.timer);
     rooms.delete(room.id);
   }
 
@@ -403,128 +358,139 @@ export function createMockServer(options = {}) {
   }
 
   // ---------- message handlers ----------
-  function pickTeam(room, playerId) {
-    const known = room.players.get(playerId)?.team; // T1: a reconnecting player keeps the team
-    const count = (t) => connectedIn(room, t).filter(([id]) => id !== playerId).length;
-    if (known) return count(known) < o.maxPerTeam ? known : null;
-    const [a, b] = [count('a'), count('b')];
-    if (a >= o.maxPerTeam && b >= o.maxPerTeam) return null;
-    if (a >= o.maxPerTeam) return 'b';
-    if (b >= o.maxPerTeam) return 'a';
-    return b < a ? 'b' : 'a';
-  }
-
   function onJoin(c, msg) {
     if (c.room) return error(c, 'bad_message', 'already joined');
     const room = getRoom(msg.room);
-    const others = playerList(room).filter((p) => p.connected && p.playerId !== msg.playerId);
-    const team = others.length >= o.maxPlayers ? null : pickTeam(room, msg.playerId);
-    if (!team) {
+    const rostered = inMatch(room) && room.roster.has(msg.playerId);
+    // Seats taken: connected players and, during a match, the roster's absent players.
+    const taken = new Set(connected(room).map((x) => x.playerId));
+    if (inMatch(room)) for (const id of room.roster.keys()) taken.add(id);
+    taken.delete(msg.playerId);
+    let team = null; // a watcher during a match
+    if (rostered) team = room.roster.get(msg.playerId);
+    else if (!inMatch(room)) team = pickTeam(room, msg.playerId);
+    if ((!rostered && taken.size >= o.maxPlayers) || (!inMatch(room) && !team)) {
       error(c, 'room_full', `room ${room.id} is full (${o.maxPlayers} players, ${o.maxPerTeam} per team)`);
       c.ws.close(1000, 'room full');
       return;
     }
     for (const old of connected(room).filter((x) => x.playerId === msg.playerId)) {
-      old.room = null; // newest join of a playerId wins
-      old.ws.close(1000, 'joined elsewhere');
+      old.room = null; // the newest connection of a playerId takes the seat
+      old.ws.close(4001, 'replaced by a newer connection');
     }
     clearTimeout(c.joinTimer);
-    clearTimeout(room.leftTimers.get(msg.playerId));
-    room.leftTimers.delete(msg.playerId);
     c.room = room;
     c.playerId = msg.playerId;
     c.name = msg.name;
-    c.team = team;
     room.idleSince = null;
-    const p = room.players.get(msg.playerId) ?? { name: msg.name, score: 0, team };
+    const p = room.players.get(msg.playerId) ?? { name: msg.name, team, ready: false, joinedAt: (joins += 1) };
     p.name = msg.name;
     p.team = team;
     room.players.set(msg.playerId, p);
 
-    const canvas = room.teams[team];
-    const fresh = msg.lastSeq === undefined || msg.lastSeq < canvas.firstSeq - 1;
-    const strokes = fresh ? canvas.strokes : canvas.strokes.filter((s) => s.seq > msg.lastSeq);
-    const turn = turnInfo(room, team);
+    const strokes = team && inMatch(room) ? room.canvases[team].strokes : []; // always the whole canvas
+    const waiting = room.phase === 'waiting';
     const state = {
-      type: 'state', room: room.id, you: { playerId: msg.playerId, team }, round: room.round,
-      matchRound: room.matchRound, matchRounds: o.matchRounds, word: room.word, phase: room.phase,
-      timeLeftMs: timeLeftMs(room), paused: room.pausedLeftMs !== null, players: playerList(room),
-      teamScores: { ...room.teamScores }, strokes, seq: room.seq,
-      pendingSubmit: canvas.pending?.seq ?? null,
-      turn: turn && turn.order.includes(msg.playerId) ? turn : null, // T7
+      type: 'state', room: room.id, you: { playerId: msg.playerId, team }, hostId: hostId(room),
+      round: room.round, matchRound: room.matchRound, matchRounds: o.matchRounds,
+      ...(waiting ? {} : { word: room.word }), phase: room.phase,
+      timeLeftMs: timeLeftMs(room), aiDelayMs: o.aiDelayMs, paused: room.pausedLeftMs !== null,
+      players: playerList(room), teamScores: { ...room.teamScores }, strokes, seq: room.seq,
     };
     if (Buffer.byteLength(JSON.stringify(state)) <= o.maxFrameBytes) {
       send(c, state);
-    } else { // replay too big for one frame: state first, then the strokes one by one
-      send(c, { ...state, strokes: [] });
-      for (const s of strokes) send(c, { type: 'stroke', ...s });
+    } else { // the canvas does not fit one frame: state with the first strokes, then the rest
+      let n = strokes.length;
+      while (n > 0 && Buffer.byteLength(JSON.stringify({ ...state, strokes: strokes.slice(0, n) })) > o.maxFrameBytes) n = Math.floor(n / 2);
+      send(c, { ...state, strokes: strokes.slice(0, n), seq: n ? strokes[n - 1].seq : 0 });
+      for (const s of strokes.slice(n)) send(c, { type: 'stroke', ...s });
     }
     if (!aiAvailable) send(c, { type: 'ai_status', available: false });
-    broadcast(room, { type: 'players', players: playerList(room) });
-    // Mock convenience beyond T7: a player whose team has nobody drawing this round starts a
-    // relay of one at once (otherwise the first player in a room would wait a whole round).
-    if (room.phase === 'drawing' && !room.closed && !canvas.turn) {
-      canvas.turn = { order: [msg.playerId], index: 0, cause: 'round_start', endsAt: 0, pausedLeftMs: null, timer: null };
-      startTurn(room, team, 0, 'round_start');
-    }
+    sendPlayers(room);
     o.log({ level: 'info', msg: 'join', room: room.id, team, playerId: msg.playerId, lastSeq: msg.lastSeq ?? null });
   }
 
-  /** Common checks for stroke, clear, pass, submit; returns false (after an error) if refused. */
-  function mayAct(c, msg, { last = false } = {}) {
+  /** Common checks for stroke and clear; returns the canvas team, or null (after an error) if refused. */
+  function drawingTeam(c, msg) {
     const room = c.room;
-    if (room.cids.has(msg.cid)) return false; // duplicate (outbox resend): dropped silently
-    if (room.phase !== 'drawing' || room.closed) return error(c, 'not_drawing', 'the round is over'), false;
-    if (!isDrawer(room, c)) return error(c, 'not_your_turn', 'wait for your turn'), false;
-    if (last && !isLastDrawer(room, c)) return error(c, 'not_your_turn', 'only the last drawer submits'), false;
-    return true;
+    if (room.cids.has(msg.cid)) return null; // duplicate (outbox resend): dropped silently
+    if (room.phase !== 'drawing') return error(c, 'not_drawing', 'the round is not running'), null;
+    if (!room.roster.has(c.playerId)) return error(c, 'not_drawing', 'you are watching this match'), null;
+    return room.roster.get(c.playerId);
   }
 
   function onStroke(c, msg) {
     const room = c.room;
-    if (!allowed(c, 'stroke') || !mayAct(c, msg)) return;
-    const canvas = room.teams[c.team];
-    if (canvas.strokes.length >= o.maxStrokes) return error(c, 'too_large', `at most ${o.maxStrokes} strokes per canvas`);
+    if (!allowed(c, 'stroke')) return;
+    const team = drawingTeam(c, msg);
+    if (!team) return;
+    const cv = room.canvases[team];
+    if (cv.strokes.length >= o.maxStrokes) return error(c, 'too_large', `at most ${o.maxStrokes} strokes on a canvas`);
+    if (cv.points + msg.points.length > o.maxPoints) return error(c, 'too_large', `at most ${o.maxPoints} points on a canvas`);
     room.cids.add(msg.cid);
     room.seq += 1;
     const record = {
-      seq: room.seq, team: c.team, cid: msg.cid, by: c.playerId, points: msg.points, color: msg.color, width: msg.width,
+      seq: room.seq, team, cid: msg.cid, by: c.playerId, points: msg.points, color: msg.color, width: msg.width,
     };
-    canvas.strokes.push(record);
-    toTeam(room, c.team, { type: 'stroke', ...record });
+    cv.strokes.push(record);
+    cv.points += msg.points.length;
+    cv.lastChange = room.seq;
+    toTeam(room, team, { type: 'stroke', ...record });
   }
 
   function onClear(c, msg) {
     const room = c.room;
-    if (!allowed(c, 'stroke') || !mayAct(c, msg)) return;
+    if (!allowed(c, 'stroke')) return;
+    const team = drawingTeam(c, msg);
+    if (!team) return;
     room.cids.add(msg.cid);
     room.seq += 1;
-    room.teams[c.team].strokes = [];
-    toTeam(room, c.team, { type: 'clear', seq: room.seq, team: c.team, cid: msg.cid, by: c.playerId });
+    const cv = room.canvases[team];
+    cv.strokes = [];
+    cv.points = 0;
+    cv.lastChange = room.seq;
+    toTeam(room, team, { type: 'clear', seq: room.seq, team, cid: msg.cid, by: c.playerId });
   }
 
-  function onPass(c, msg) {
-    const room = c.room;
-    if (!mayAct(c, msg)) return;
-    if (isLastDrawer(room, c)) return error(c, 'cannot_pass', 'you are the last drawer: submit instead');
-    room.cids.add(msg.cid);
-    const t = room.teams[c.team].turn;
-    startTurn(room, c.team, t.index + 1, 'pass');
+  /** ready, start, team: lobby only, counted as chat. */
+  function lobbyOnly(c) {
+    if (!allowed(c, 'chat')) return false;
+    if (inMatch(c.room)) return error(c, 'match_in_progress', 'wait for the current match to end'), false;
+    return true;
   }
 
-  function onSubmit(c, msg) {
+  function onReady(c, msg) {
+    if (!lobbyOnly(c)) return;
+    c.room.players.get(c.playerId).ready = msg.ready;
+    sendPlayers(c.room);
+  }
+
+  function onTeam(c, msg) {
+    if (!lobbyOnly(c)) return;
     const room = c.room;
-    if (!mayAct(c, msg, { last: true })) return;
-    const tm = room.teams[c.team];
-    if (tm.pending) return error(c, 'submit_pending', 'wait for the AI to answer your last submission');
-    if (Date.now() - tm.lastSubmitAt < o.submitGapMs) return error(c, 'submit_too_soon', `at least ${o.submitGapMs / 1000} s between submissions`);
-    if (tm.strokes.length === 0) return error(c, 'empty_canvas', 'draw something first');
-    room.cids.add(msg.cid);
-    room.seq += 1;
-    tm.pending = { seq: room.seq, cid: msg.cid, by: c.playerId, timer: null };
-    tm.lastSubmitAt = Date.now();
-    toTeam(room, c.team, { type: 'submitted', round: room.round, team: c.team, seq: room.seq, cid: msg.cid, by: c.playerId });
-    scheduleAnswer(room, c.team);
+    const p = room.players.get(c.playerId);
+    if (p.team === msg.team) return;
+    if (connectedIn(room, msg.team, c.playerId) >= o.maxPerTeam) return error(c, 'team_full', `team ${msg.team} already has ${o.maxPerTeam} players`);
+    p.team = msg.team;
+    for (const q of room.players.values()) q.ready = false;
+    sendPlayers(room);
+  }
+
+  /** null when the room may start, else why not. */
+  function startProblem(room) {
+    const on = connected(room).map((x) => room.players.get(x.playerId));
+    if (TEAMS.some((t) => !on.some((p) => p.team === t))) return 'each team needs at least one player';
+    if (on.some((p) => !p.ready)) return 'every player must be ready';
+    return null;
+  }
+
+  function onStart(c) {
+    if (!lobbyOnly(c)) return;
+    const room = c.room;
+    if (hostId(room) !== c.playerId) return error(c, 'not_host', 'only the host can start the match');
+    const problem = startProblem(room);
+    if (problem) return error(c, 'not_ready', problem);
+    startMatch(room);
   }
 
   function onChat(c, msg) {
@@ -532,7 +498,7 @@ export function createMockServer(options = {}) {
     broadcast(c.room, { type: 'chat', by: c.playerId, name: c.name, text: msg.text, ts: Date.now() });
   }
 
-  const HANDLERS = { stroke: onStroke, clear: onClear, pass: onPass, submit: onSubmit, chat: onChat };
+  const HANDLERS = { stroke: onStroke, clear: onClear, chat: onChat, ready: onReady, team: onTeam, start: onStart };
 
   function onMessage(c, data, isBinary) {
     if (isBinary) return error(c, 'bad_message', 'text frames only');
@@ -547,7 +513,7 @@ export function createMockServer(options = {}) {
   }
 
   function onConnection(ws) {
-    const c = { ws, room: null, playerId: null, name: null, team: null, hits: { stroke: [], chat: [] }, violations: [] };
+    const c = { ws, room: null, playerId: null, name: null, hits: { stroke: [], chat: [] }, violations: [] };
     conns.add(c);
     c.joinTimer = setTimeout(() => !c.room && ws.close(1008, 'join timeout'), o.joinTimeoutMs);
     c.pingTimer = setInterval(() => send(c, { type: 'ping', t: Date.now() }), o.pingMs);
@@ -564,15 +530,13 @@ export function createMockServer(options = {}) {
       conns.delete(c);
       const room = c.room;
       if (!room) return;
-      // The player record stays (T1: a reconnecting player keeps the team); the list shows
-      // only connected players and those who scored.
-      if (!isConnected(room, c.playerId)) onPlayerGone(room, c.playerId);
+      // The player record stays: a reconnecting player keeps their team, join time and seat.
       if (connected(room).length === 0) room.idleSince = Date.now();
-      broadcast(room, { type: 'players', players: playerList(room) });
+      sendPlayers(room);
     });
   }
 
-  // ---------- admin (simulate a pod shutdown, an AI outage, a right answer) ----------
+  // ---------- admin (simulate a pod shutdown, an AI outage, a right answer, a start) ----------
   function reconnectAll(reason = 'mock: admin reconnect') {
     const all = [...conns];
     for (const c of all) {
@@ -583,12 +547,21 @@ export function createMockServer(options = {}) {
     return all.length;
   }
 
+  /** Admin/test: start the room's match now, ready or not (needs one connected player). */
+  function forceStart(roomId) {
+    const room = rooms.get(roomId);
+    if (!room || inMatch(room) || connected(room).length === 0) return false;
+    startMatch(room);
+    return true;
+  }
+
   function summary() {
     return [...rooms.values()].map((r) => ({
       room: r.id, round: r.round, matchRound: r.matchRound, word: r.word, phase: r.phase,
       timeLeftMs: timeLeftMs(r), paused: r.pausedLeftMs !== null, seq: r.seq, teamScores: r.teamScores,
-      teams: Object.fromEntries(TEAMS.map((t) => [t, {
-        strokes: r.teams[t].strokes.length, pendingSubmit: r.teams[t].pending?.seq ?? null, turn: turnInfo(r, t),
+      hostId: hostId(r), roster: r.roster ? Object.fromEntries(r.roster) : null,
+      canvases: Object.fromEntries(TEAMS.map((t) => [t, {
+        strokes: r.canvases[t].strokes.length, points: r.canvases[t].points, pendingSnapshot: r.canvases[t].pending?.seq ?? null,
       }])),
       players: playerList(r),
     }));
@@ -611,9 +584,10 @@ export function createMockServer(options = {}) {
       setAiAvailable(v === 'true');
       return json(res, 200, { aiAvailable });
     }
-    if (route === 'POST /admin/guess') {
+    if (route === 'POST /admin/guess' || route === 'POST /admin/start') {
       const id = url.searchParams.get('room') ?? '';
       if (!rooms.has(id)) return json(res, 404, { error: 'no such room' });
+      if (route === 'POST /admin/start') return json(res, 200, { started: forceStart(id) });
       return json(res, 200, { forced: forceGuess(id, url.searchParams.get('team') ?? 'a') });
     }
     return json(res, 404, { error: 'not found' });
@@ -628,6 +602,7 @@ export function createMockServer(options = {}) {
     reconnectAll,
     setAiAvailable,
     forceGuess,
+    forceStart,
     start() {
       httpServer = http.createServer(onRequest);
       wss = new WebSocketServer({ noServer: true, maxPayload: 4 * o.maxFrameBytes });
@@ -636,10 +611,13 @@ export function createMockServer(options = {}) {
         wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws));
       });
       janitor = setInterval(() => {
-        for (const room of rooms.values()) {
-          if (room.idleSince && Date.now() - room.idleSince > o.roomIdleMs) dropRoom(room);
+        for (const room of [...rooms.values()]) {
+          if (!room.idleSince) continue;
+          const idle = Date.now() - room.idleSince;
+          if (idle > o.roomIdleMs) dropRoom(room);
+          else if (inMatch(room) && idle > o.abandonMs) toLobby(room);
         }
-      }, Math.min(o.roomIdleMs, 10_000));
+      }, Math.min(o.abandonMs, o.roomIdleMs, 10_000));
       return new Promise((resolve) => httpServer.listen(o.port, o.host, () => resolve(this)));
     },
     async stop() {

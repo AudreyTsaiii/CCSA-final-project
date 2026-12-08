@@ -7,12 +7,13 @@ const num = (name, fallback) => (process.env[name] === undefined ? fallback : Nu
 const server = createMockServer({
   host: process.env.HOST ?? '127.0.0.1',
   port: num('PORT', 8090),
-  roundMs: num('ROUND_MS', 20_000),
+  roundMs: num('ROUND_MS', 35_000),
+  aiDelayMs: num('AI_DELAY_MS', 5_000),
+  snapshotMs: num('SNAPSHOT_MS', 1_000),
+  aiAnswerMs: num('AI_ANSWER_MS', 300),
+  pCorrect: num('P_CORRECT', 0.05),
   betweenMs: num('BETWEEN_MS', 5_000),
-  matchBreakMs: num('MATCH_BREAK_MS', 10_000),
   matchRounds: num('MATCH_ROUNDS', 5),
-  aiDelayMs: num('AI_DELAY_MS', 600),
-  pCorrect: num('P_CORRECT', 0.4),
 });
 
 await server.start();
