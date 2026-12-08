@@ -15,7 +15,7 @@ RUN cd worker && uv sync --locked --no-dev --no-editable
 
 # ---- model: the trained model.onnx (P1-1) from a fixed release URL, checked by sha256 ----------
 FROM python:3.12.16-slim-bookworm AS model
-ARG MODEL_URL=https://github.com/AudreyTsaiii/CCSA-final-project/releases/download/model-v1/model.onnx
+ARG MODEL_URL=https://github.com/hokusai0603/CCSA-final-project/releases/download/model-v1/model.onnx
 ARG MODEL_SHA256=16d86f5ac0d7ab95f070acca1c937d842bbed1f4e2b9bbca2c337d324b9e2bb0
 RUN python - "$MODEL_URL" "$MODEL_SHA256" <<'PY'
 import hashlib, sys, urllib.request
