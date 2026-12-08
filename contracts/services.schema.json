@@ -4,12 +4,13 @@
   "title": "I4/I5 machine-checkable parts: /internal/rooms response and the log line (docs/phase-0.5-design.md §5-§6)",
   "$defs": {
     "internalRooms": {
-      "description": "GET /internal/rooms on game-server port 8080 (I5). Rooms in rooms:active with activity in the last 60 s; global, so every pod answers the same. Read by KEDA's metrics-api trigger.",
+      "description": "GET /internal/rooms on game-server port 8080 (I5). activeRooms: rooms in rooms:active with activity in the last 60 s. activeCanvases: 2 x the rooms among them playing a match (lobbies do not count); KEDA's metrics-api trigger reads it (ADR-008). Global, so every pod answers the same.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["activeRooms"],
+      "required": ["activeRooms", "activeCanvases"],
       "properties": {
-        "activeRooms": { "type": "integer", "minimum": 0 }
+        "activeRooms": { "type": "integer", "minimum": 0 },
+        "activeCanvases": { "type": "integer", "minimum": 0 }
       }
     },
     "logLine": {

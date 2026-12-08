@@ -195,11 +195,11 @@ test("receivers strip with removeAdditional: true; 'all' would lose player data"
     for (const f of ['ws-protocol.schema.json', 'ai-stream.schema.json', 'services.schema.json']) {
       ajv.addSchema(JSON.parse(readFileSync(join(here, f), 'utf8')));
     }
-    const msg = { type: 'players', players: [{ playerId: P, name: 'A', team: 'a', score: 1, connected: true, avatar: 'x' }] };
+    const msg = { type: 'players', hostId: P, players: [{ playerId: P, name: 'A', team: 'a', score: 1, connected: true, ready: false, avatar: 'x' }] };
     ajv.getSchema('https://drawguess.local/contracts/ws-protocol.schema.json#/$defs/s2c_players')(msg);
     return msg.players[0];
   };
-  assert.deepEqual(strip(true), { playerId: P, name: 'A', team: 'a', score: 1, connected: true });
+  assert.deepEqual(strip(true), { playerId: P, name: 'A', team: 'a', score: 1, connected: true, ready: false });
   assert.deepEqual(strip('all'), { connected: true });
   assert.match(readFileSync(validator, 'utf8'), /makeAjv\(\{ removeAdditional: true \}\)/);
 });
@@ -352,7 +352,7 @@ test('a WebSocket example larger than one 16 KB frame fails', () => {
     addLine(d, 'fixtures/session-basic.jsonl', {
       ch: 'ws',
       dir: 's2c',
-      msg: { type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes, seq: 4, pendingSubmit: null, turn: null },
+      msg: { type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes, seq: 4, aiDelayMs: 5000, hostId: P },
     }),
   );
   assert.equal(r.status, 1);
@@ -371,7 +371,7 @@ test('size caps: 256 points and 2000 strokes are the limits', async () => {
   assert.equal(def('c2s_stroke')(stroke(256)), true);
   assert.equal(def('c2s_stroke')(stroke(257)), false);
   const rec = { seq: 1, team: 'a', cid: `${P}:1`, by: P, points: [[0.5, 0.5]], color: '#000000', width: 4 };
-  const state = (n) => ({ type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes: Array(n).fill(rec), seq: n, pendingSubmit: null, turn: null });
+  const state = (n) => ({ type: 'state', room: 'demo-1', you: { playerId: P, team: 'a' }, round: 1, matchRound: 1, matchRounds: 5, word: 'cat', phase: 'drawing', timeLeftMs: 1, paused: false, players: [], teamScores: { a: 0, b: 0 }, strokes: Array(n).fill(rec), seq: n, aiDelayMs: 5000, hostId: P });
   assert.equal(def('s2c_state')(state(2000)), true);
   assert.equal(def('s2c_state')(state(2001)), false);
 });
@@ -388,7 +388,7 @@ test('length limits added by the contracts sit at their boundaries', async () =>
     assert.equal(v(file, name, make(max)), true, `${name} at ${max}`);
     assert.equal(v(file, name, make(max + 1)), false, `${name} at ${max + 1}`);
   };
-  pair('ws-protocol.schema.json', 's2c_round_start', (n) => ({ type: 'round_start', round: 1, matchRound: 1, matchRounds: 5, word: s(n), durationMs: 1 }), 64);
+  pair('ws-protocol.schema.json', 's2c_round_start', (n) => ({ type: 'round_start', round: 1, matchRound: 1, matchRounds: 5, word: s(n), durationMs: 1, aiDelayMs: 5000 }), 64);
   const g = (n) => ({ type: 'ai_guess', round: 1, team: 'a', seq: 1, guesses: [{ label: s(n), confidence: 1 }, { label: 'b', confidence: 0 }, { label: 'c', confidence: 0 }] });
   pair('ws-protocol.schema.json', 's2c_ai_guess', g, 64);
   pair('ws-protocol.schema.json', 's2c_reconnect', (n) => ({ type: 'reconnect', reason: s(n) }), 200);

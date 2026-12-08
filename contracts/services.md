@@ -47,6 +47,6 @@ Frontend specifics: nginx (or similar) on 8080 as uid 1000 with a read-only root
 
 ## I5 — `GET /internal/rooms` (game-server)
 
-- Response: `{"activeRooms": <n>}` (`services.schema.json#/$defs/internalRooms`), `n` = rooms in `rooms:active` with activity in the last 60 s. Global (from Redis), so every pod answers the same.
+- Response: `{"activeRooms": <n>, "activeCanvases": <m>}` (`services.schema.json#/$defs/internalRooms`): `n` = rooms in `rooms:active` with activity in the last 60 s; `m` = 2 x the rooms playing a match (from `start` until back in the lobby; lobbies do not count; a room whose players all left mid-match drops out within 60 s). Global (from Redis), so every pod answers the same.
 - Port 8080, not reachable from outside: the Ingress sends only `/ws` to game-server.
-- Read by KEDA's `metrics-api` trigger for ai-inference (ADR-008, P2-6b). Until the real game-server exists, `services/stub` serves it (P0.5-6) and `POST /fake?rooms=N` sets the value.
+- Read by KEDA's `metrics-api` trigger for ai-inference (ADR-008, P2-6b): `activeCanvases` (team mode). Until the real game-server exists, `services/stub` serves it (P0.5-6) and `POST /fake?rooms=N` sets the value.

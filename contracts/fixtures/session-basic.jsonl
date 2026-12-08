@@ -1,14 +1,12 @@
 {"ch":"ws","dir":"c2s","msg":{"type":"join","proto":2,"room":"demo-1","name":"Alice","playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"state","room":"demo-1","you":{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","team":"a"},"round":1,"matchRound":1,"matchRounds":5,"word":"cat","phase":"drawing","timeLeftMs":28000,"paused":false,"players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","team":"a","score":0,"connected":true}],"teamScores":{"a":0,"b":0},"strokes":[],"seq":0,"pendingSubmit":null,"turn":{"round":1,"team":"a","order":["9f8e7d6c-5b4a-4321-8fed-cba987654321","0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"],"index":1,"drawer":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","cause":"timeout","durationMs":10000,"leftMs":8000}}}
-{"ch":"ws","dir":"s2c","msg":{"type":"players","players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","team":"a","score":0,"connected":true},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","team":"a","score":0,"connected":true}]}}
+{"ch":"ws","dir":"s2c","msg":{"type":"state","room":"demo-1","you":{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","team":"a"},"hostId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","round":1,"matchRound":1,"matchRounds":5,"word":"cat","phase":"drawing","timeLeftMs":28000,"aiDelayMs":5000,"paused":false,"players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","team":"a","score":0,"connected":true,"ready":false}],"teamScores":{"a":0,"b":0},"strokes":[],"seq":0}}
+{"ch":"ws","dir":"s2c","msg":{"type":"players","hostId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","team":"a","score":0,"connected":true,"ready":false},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","team":"a","score":0,"connected":true,"ready":false}]}}
 {"ch":"ws","dir":"s2c","msg":{"type":"ping","t":1764560000000}}
 {"ch":"ws","dir":"c2s","msg":{"type":"pong","t":1764560000000}}
 {"ch":"ws","dir":"c2s","msg":{"type":"stroke","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:1","points":[[0.1,0.2],[0.15,0.25],[0.2,0.3]],"color":"#1a1a1a","width":4}}
 {"ch":"ws","dir":"s2c","msg":{"type":"stroke","seq":1,"team":"a","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:1","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0.1,0.2],[0.15,0.25],[0.2,0.3]],"color":"#1a1a1a","width":4}}
 {"ch":"ws","dir":"c2s","msg":{"type":"stroke","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:2","points":[[0,0],[1,1]],"color":"#FF0000","width":20}}
 {"ch":"ws","dir":"s2c","msg":{"type":"stroke","seq":2,"team":"a","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:2","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0,0],[1,1]],"color":"#FF0000","width":20}}
-{"ch":"ws","dir":"c2s","msg":{"type":"submit","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:103"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"submitted","round":1,"team":"a","seq":3,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:103","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"}}
 {"ch":"ws","dir":"s2c","msg":{"type":"ai_guess","round":1,"team":"a","seq":3,"guesses":[{"label":"dog","confidence":0.41},{"label":"cat","confidence":0.33},{"label":"lion","confidence":0.08}]}}
 {"ch":"ws","dir":"c2s","msg":{"type":"chat","text":"draw the ears bigger"}}
 {"ch":"ws","dir":"s2c","msg":{"type":"chat","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","text":"draw the ears bigger","ts":1764560003000}}
@@ -18,20 +16,22 @@
 {"ch":"ws","dir":"s2c","msg":{"type":"ai_status","available":true}}
 {"ch":"ws","dir":"c2s","msg":{"type":"stroke","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:4","points":[[0.3,0.3],[0.5,0.2],[0.7,0.3]],"color":"#000000","width":5}}
 {"ch":"ws","dir":"s2c","msg":{"type":"stroke","seq":5,"team":"a","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:4","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","points":[[0.3,0.3],[0.5,0.2],[0.7,0.3]],"color":"#000000","width":5}}
-{"ch":"ws","dir":"c2s","msg":{"type":"submit","cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:105"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"submitted","round":1,"team":"a","seq":6,"cid":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21:105","by":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"}}
 {"ch":"ws","dir":"s2c","msg":{"type":"ai_guess","round":1,"team":"a","seq":6,"guesses":[{"label":"cat","confidence":0.87},{"label":"lion","confidence":0.06},{"label":"dog","confidence":0.03}]}}
 {"ch":"ws","dir":"s2c","msg":{"type":"round_end","round":1,"word":"cat","reason":"guessed","winner":"a","teamScores":{"a":1,"b":0},"scores":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","score":1,"delta":1},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","score":1,"delta":1}]}}
-{"ch":"ws","dir":"s2c","msg":{"type":"round_start","round":2,"matchRound":2,"matchRounds":5,"word":"bicycle","durationMs":20000}}
-{"ch":"ws","dir":"s2c","msg":{"type":"turn","round":2,"team":"a","order":["9f8e7d6c-5b4a-4321-8fed-cba987654321","0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"],"index":0,"drawer":"9f8e7d6c-5b4a-4321-8fed-cba987654321","cause":"round_start","durationMs":10000,"leftMs":10000}}
-{"ch":"ws","dir":"c2s","msg":{"type":"pass","cid":"9f8e7d6c-5b4a-4321-8fed-cba987654321:20"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"turn","round":2,"team":"a","order":["9f8e7d6c-5b4a-4321-8fed-cba987654321","0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21"],"index":1,"drawer":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","cause":"pass","durationMs":16500,"leftMs":16500}}
+{"ch":"ws","dir":"s2c","msg":{"type":"round_start","round":2,"matchRound":2,"matchRounds":5,"word":"bicycle","durationMs":35000,"aiDelayMs":5000}}
 {"ch":"ws","dir":"s2c","msg":{"type":"round_end","round":2,"word":"bicycle","reason":"timeout","winner":null,"teamScores":{"a":1,"b":0},"scores":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","score":1,"delta":0}]}}
 {"ch":"ws","dir":"s2c","msg":{"type":"match_end","winner":"a","teamScores":{"a":3,"b":1}}}
 {"ch":"ws","dir":"s2c","msg":{"type":"match_end","winner":null,"teamScores":{"a":2,"b":2}}}
-{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"submit_too_soon","message":"wait 3 s between submissions"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"submit_pending","message":"the AI is still looking at your last submission"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"empty_canvas","message":"draw something first"}}
 {"ch":"ws","dir":"s2c","msg":{"type":"error","code":"not_drawing","message":"the round is over"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"not_your_turn","message":"wait for your turn"}}
-{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"cannot_pass","message":"you are the last drawer: submit instead"}}
+{"ch":"ws","dir":"c2s","msg":{"type":"ready","ready":true}}
+{"ch":"ws","dir":"c2s","msg":{"type":"ready","ready":false}}
+{"ch":"ws","dir":"c2s","msg":{"type":"start"}}
+{"ch":"ws","dir":"c2s","msg":{"type":"team","team":"b"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"state","room":"demo-1","you":{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","team":"a"},"hostId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","round":0,"matchRound":1,"matchRounds":5,"phase":"waiting","timeLeftMs":0,"aiDelayMs":5000,"paused":false,"players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","team":"a","score":0,"connected":true,"ready":true},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","team":"b","score":0,"connected":true,"ready":false},{"playerId":"5c4b3a29-1807-4f6e-8d5c-4b3a29180706","name":"Carol","team":"a","score":0,"connected":true,"ready":false}],"teamScores":{"a":0,"b":0},"strokes":[],"seq":0}}
+{"ch":"ws","dir":"s2c","msg":{"type":"state","room":"demo-1","you":{"playerId":"5c4b3a29-1807-4f6e-8d5c-4b3a29180706","team":null},"hostId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","round":2,"matchRound":2,"matchRounds":5,"word":"bicycle","phase":"drawing","timeLeftMs":21000,"aiDelayMs":5000,"paused":false,"players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","team":"a","score":1,"connected":true,"ready":false},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","team":"b","score":0,"connected":true,"ready":false},{"playerId":"5c4b3a29-1807-4f6e-8d5c-4b3a29180706","name":"Watcher","team":null,"score":0,"connected":true,"ready":false}],"teamScores":{"a":1,"b":0},"strokes":[],"seq":0}}
+{"ch":"ws","dir":"s2c","msg":{"type":"players","hostId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","players":[{"playerId":"0b5e4a1c-1f2d-4c3b-9a8e-7d6c5b4a3f21","name":"Alice","team":"a","score":0,"connected":true,"ready":true},{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","team":"b","score":0,"connected":true,"ready":false},{"playerId":"5c4b3a29-1807-4f6e-8d5c-4b3a29180706","name":"Watcher","team":null,"score":0,"connected":true,"ready":false}]}}
+{"ch":"ws","dir":"s2c","msg":{"type":"players","hostId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","players":[{"playerId":"9f8e7d6c-5b4a-4321-8fed-cba987654321","name":"Bob","team":"b","score":0,"connected":true,"ready":true},{"playerId":"5c4b3a29-1807-4f6e-8d5c-4b3a29180706","name":"Watcher","team":null,"score":0,"connected":false,"ready":false}]}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"not_host","message":"only the host can start the match"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"not_ready","message":"every team member must be ready"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"team_full","message":"team b already has 4 players"}}
+{"ch":"ws","dir":"s2c","msg":{"type":"error","code":"match_in_progress","message":"wait for the current match to end"}}
