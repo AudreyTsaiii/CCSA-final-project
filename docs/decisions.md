@@ -35,14 +35,15 @@ Short records of decisions and their trade-offs. Add a new entry instead of sile
 **Decision:** the frontend is served by nginx through the Ingress; a CDN is documented as production design only.
 **Why:** with all players on one network a CDN shows no measurable effect. A CDN would only speed up static assets, not WebSocket or AI traffic.
 
-## ADR-008 AI autoscaling: every replica active, N+1 spare, rooms + lag triggers
-**Decision:** all ai-inference replicas consume the queue (no standby pods). KEDA scales them on two triggers and takes the higher: **active rooms** (proactive, `ceil(rooms / R) + 1`, i.e. live capacity plus one spare replica) and **stream lag** (reactive safety net, `ceil(lag / 5)`, the redis-streams lag metric, not `pendingEntriesCount`). Bounds: min 2 in `play` (spread across zones), 0 in `idle`, max 6. `R` = rooms one replica serves at one snapshot per second, measured in P2-6b; ONNX Runtime runs one intra-op thread per replica so throughput scales with replicas.
+## ADR-008 AI autoscaling: every replica active, N+1 spare, canvases + lag triggers
+**Decision:** all ai-inference replicas consume the queue (no standby pods). KEDA scales them on two triggers and takes the higher: **active canvases** (proactive, `ceil(canvases / R) + 1`, i.e. live capacity plus one spare replica; `activeCanvases` from game-server's `GET /internal/rooms`, I5) and **stream lag** (reactive safety net, `ceil(lag / 5)`, the redis-streams lag metric, not `pendingEntriesCount`). Bounds: min 2 in `play` (spread across zones), 0 in `idle`, max 6. `R` = canvases one replica serves at one snapshot per second, measured in P2-6b; ONNX Runtime runs one intra-op thread per replica so throughput scales with replicas.
+**Update 2026-12-08 (team mode, proto 2):** the trigger was active rooms. In team mode each team draws on its own canvas and the AI guesses each canvas once per second, with at most one pending snapshot per canvas (`ai:pending:{id}:{team}`); rooms in their lobby send nothing. So the load is 2 × the rooms playing a match = `activeCanvases`, not `activeRooms` (which also counts lobbies).
 **Why:**
 - Workers are stateless queue consumers; a standby pod would idle while a crashed worker's entries are reclaimed by the others anyway (`XAUTOCLAIM`).
-- AI load follows **rooms**, not players: coalescing allows one pending snapshot per room.
-- Scaling only on lag reacts after players already see late guesses, plus the cold start; the rooms trigger adds capacity as rooms open.
-- With one spare, a single crash costs no capacity. Two simultaneous crashes degrade gracefully: coalescing bounds the backlog to the number of rooms, so guesses slow down (e.g. 1 s → ~1.3 s per room) instead of piling up.
-**Cost:** one extra replica during play; the rooms trigger needs a room-count source (a game-server endpoint, or Prometheus). Node failure is not covered by the triggers: dead pods still count as replicas, so D9 (`tolerationSeconds` 15 s) is required. Losing a whole zone keeps full capacity only with `ceil(need × 3/2)` replicas (stretch S-7).
+- AI load follows **canvases**, not players: coalescing allows one pending snapshot per canvas (2 per room in a match, none in a lobby).
+- Scaling only on lag reacts after players already see late guesses, plus the cold start; the canvases trigger adds capacity as matches start (the host presses start).
+- With one spare, a single crash costs no capacity. Two simultaneous crashes degrade gracefully: coalescing bounds the backlog to the number of canvases, so guesses slow down (e.g. 1 s → ~1.3 s per canvas) instead of piling up.
+**Cost:** one extra replica during play; the canvases trigger needs a global count (game-server's I5 endpoint). Node failure is not covered by the triggers: dead pods still count as replicas, so D9 (`tolerationSeconds` 15 s) is required. Losing a whole zone keeps full capacity only with `ceil(need × 3/2)` replicas (stretch S-7).
 
 ## ADR-009 game-server runs at least 3 replicas; PDBs must leave room to evict
 **Decision:** game-server's HPA minimum is 3 with a PDB of `minAvailable: 2`. frontend (2 replicas) and ai-inference (≥ 2 in `play`) have `minAvailable: 1`. The chart refuses to render any PDB whose `minAvailable` is not below the component's minimum replica count, and every PDB sets `unhealthyPodEvictionPolicy: AlwaysAllow`.

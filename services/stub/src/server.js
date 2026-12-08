@@ -70,13 +70,18 @@ function observe(h, seconds) {
 }
 const fanout = newHistogram(); // observed on every echoed WebSocket message
 const inference = newHistogram(); // synthetic, FAKE_METRICS only
-const fake = { circuitOpen: 0, queuePending: 0, processed: 0, reconnects: 0, rooms: null, fanoutMs: null };
+const fake = { circuitOpen: 0, queuePending: 0, processed: 0, reconnects: 0, rooms: null, canvases: null, fanoutMs: null };
 
 // I5 (docs/phase-0.5-design.md §6): active rooms. A /fake?rooms=N override wins; otherwise
 // one room per 4 connected sockets with FAKE_METRICS, else 0.
 function activeRooms() {
   if (fake.rooms !== null) return fake.rooms;
   return cfg.fakeMetrics ? Math.ceil(clients.size / 4) : 0;
+}
+// I5 activeCanvases (team mode, ADR-008: what KEDA scales ai-inference on): 2 x the rooms
+// playing a match. The stub has no lobby, so every active room counts; /fake?canvases=N wins.
+function activeCanvases() {
+  return fake.canvases !== null ? fake.canvases : 2 * activeRooms();
 }
 
 if (cfg.fakeMetrics && cfg.component === 'ai-inference') {
@@ -159,7 +164,7 @@ const server = http.createServer((req, res) => {
     case '/internal/rooms':
       // I5: what KEDA's metrics-api trigger reads. Only the game-server serves it.
       if (cfg.component !== 'game-server') return send(res, 404, { error: 'not found' });
-      return send(res, 200, { activeRooms: activeRooms() });
+      return send(res, 200, { activeRooms: activeRooms(), activeCanvases: activeCanvases() });
     case '/fake': {
       // FAKE_METRICS only: POST /fake?circuit=1&queue=30&reconnects=5 sets gauges/adds to counters.
       if (!cfg.fakeMetrics) return send(res, 404, { error: 'FAKE_METRICS is off' });
@@ -170,6 +175,8 @@ const server = http.createServer((req, res) => {
       if (q.has('reconnects')) fake.reconnects += Math.max(0, int(q.get('reconnects'), 0));
       // rooms=N overrides the active-room count (I5, KEDA tests); rooms=auto goes back to connections / 4.
       if (q.has('rooms')) fake.rooms = q.get('rooms') === 'auto' ? null : Math.max(0, int(q.get('rooms'), 0));
+      // canvases=N overrides activeCanvases (rooms in a lobby, i.e. fewer than 2 x rooms); auto = 2 x rooms.
+      if (q.has('canvases')) fake.canvases = q.get('canvases') === 'auto' ? null : Math.max(0, int(q.get('canvases'), 0));
       // fanoutMs=N records every echoed message as N ms of fan-out latency (HighFanoutLatency tests).
       if (q.has('fanoutMs')) fake.fanoutMs = q.get('fanoutMs') === 'auto' ? null : Math.max(0, int(q.get('fanoutMs'), 0));
       log('info', 'fake metrics set', { ...fake });

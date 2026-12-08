@@ -192,19 +192,24 @@ test('FAKE_METRICS: /fake sets circuit and queue; rooms follow connections', asy
   for (const c of conns) c.ws.close();
 });
 
-test('I5: /internal/rooms follows connections, /fake?rooms overrides it', async (t) => {
+test('I5: /internal/rooms follows connections, /fake?rooms and ?canvases override it', async (t) => {
   const gs = await start({ COMPONENT: 'game-server', FAKE_METRICS: '1' });
   const fe = await start({ COMPONENT: 'frontend', FAKE_METRICS: '1' });
   t.after(() => Promise.all([stop(gs), stop(fe)]));
-  const rooms = async () => (await (await gs.get('/internal/rooms')).json()).activeRooms;
-  assert.equal(await rooms(), 0);
+  const i5 = async () => (await gs.get('/internal/rooms')).json();
+  const rooms = async () => (await i5()).activeRooms;
+  // Exactly the contract's shape (contracts/services.schema.json#/$defs/internalRooms).
+  assert.deepEqual(await i5(), { activeRooms: 0, activeCanvases: 0 });
   const conns = await Promise.all([1, 2, 3, 4, 5, 6].map(async () => { const c = openWs(gs.port); await c.opened; return c; }));
-  assert.equal(await rooms(), 2, '6 connections -> 2 rooms');
+  assert.deepEqual(await i5(), { activeRooms: 2, activeCanvases: 4 }, '6 connections -> 2 rooms, 2 canvases each');
   await fetch(`${gs.base}/fake?rooms=40`, { method: 'POST' });
-  assert.equal(await rooms(), 40);
+  assert.deepEqual(await i5(), { activeRooms: 40, activeCanvases: 80 }, 'canvases follow the rooms override');
   assert.match(await (await gs.get('/metrics')).text(), /^drawguess_rooms_active 40$/m, 'gauge follows the override');
-  await fetch(`${gs.base}/fake?rooms=auto`, { method: 'POST' });
+  await fetch(`${gs.base}/fake?canvases=10`, { method: 'POST' });
+  assert.deepEqual(await i5(), { activeRooms: 40, activeCanvases: 10 }, 'e.g. 35 of the 40 rooms in their lobby');
+  await fetch(`${gs.base}/fake?rooms=auto&canvases=auto`, { method: 'POST' });
   assert.equal(await rooms(), 2);
+  assert.equal((await i5()).activeCanvases, 4);
   assert.equal((await fe.get('/internal/rooms')).status, 404, 'only the game-server serves I5');
   for (const c of conns) c.ws.close();
 });

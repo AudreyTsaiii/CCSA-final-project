@@ -172,11 +172,11 @@ Metrics (architecture §8): names as listed there. Histograms use the buckets **
 
 Frontend specifics: nginx (or similar) on 8080 as uid 1000 with a read-only root filesystem. Temp, cache and pid paths go under `/tmp`. `/healthz` and `/readyz` are served by nginx itself. The page connects to the same-origin `/ws`.
 
-## 6. I5 — Active-room count for KEDA (A → B, C)
+## 6. I5 — Active-room and active-canvas count for KEDA (A → B, C)
 
-- game-server serves `GET /internal/rooms` on port 8080 → `{"activeRooms": <n>}`, where n is the number of rooms in `rooms:active` with activity in the last 60 s. The count is global (from Redis), so any pod answers the same.
+- game-server serves `GET /internal/rooms` on port 8080 → `{"activeRooms": <n>, "activeCanvases": <m>}` (`contracts/services.schema.json#/$defs/internalRooms` once team mode lands). n = rooms in `rooms:active` with activity in the last 60 s. m = 2 × the rooms playing a match (from `start` until back in the lobby; lobbies do not count; a room whose players all left mid-match drops out within 60 s). Both are global (from Redis), so any pod answers the same.
 - It is not reachable from outside: the Ingress sends only `/ws` to game-server.
-- KEDA's `metrics-api` trigger (ADR-008, P2-6b) reads `activeRooms`. Until A implements it, the stub serves the same endpoint (P0.5-6); `POST /fake?rooms=N` sets the count for scaling tests.
+- KEDA's `metrics-api` trigger (ADR-008, P2-6b) reads `activeCanvases` (team mode: one snapshot per canvas per second). Until the real game-server is deployed, the stub serves the same endpoint (P0.5-6): `POST /fake?rooms=N` sets n (and m = 2n), `canvases=N` sets m alone.
 
 ## 7. Fakes and local services (what each lane delivers in Phase 0.5)
 

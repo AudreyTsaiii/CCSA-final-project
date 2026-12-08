@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import net from 'node:net';
-import { backoffMs, roomOf, runClient, summarize, RULES } from '../src/probe.js';
+import { backoffMs, newRounds, roomOf, runClient, summarize, trackRounds, unendedRounds, RULES } from '../src/probe.js';
 import { startFakeGame } from '../fixtures/fake-game.js';
 
 const STUB = new URL('../../../services/stub/src/server.js', import.meta.url).pathname;
@@ -89,6 +89,47 @@ test('proto 2 game server: every room readies, its host starts, everyone draws a
   assert.deepEqual([...types].sort(), ['join', 'pong', 'ready', 'start', 'stroke']);
   assert.ok(game.received.filter((m) => m.type === 'join').every((m) => m.proto === 2));
   assert.equal(game.received.filter((m) => m.type === 'start').length, 2, 'one start per room');
+});
+
+test('rounds: round_end or the state after a reconnect ends a round; the running one is not missing', () => {
+  const r = newRounds();
+  const feed = (m) => trackRounds(r, m);
+  feed({ type: 'round_start', round: 1 });
+  feed({ type: 'round_end', round: 1 });
+  feed({ type: 'round_start', round: 2 });
+  // away while round 2 ended; back during round 3: the state says round 2 is over.
+  feed({ type: 'state', round: 3, phase: 'drawing' });
+  assert.deepEqual([...r.ended].sort(), [1, 2]);
+  assert.equal(r.endedFromState, 1);
+  assert.deepEqual(unendedRounds(r), [], 'round 3 is still drawing: not missing');
+  feed({ type: 'round_start', round: 4 }); // round 3's round_end never came
+  assert.deepEqual(unendedRounds(r), [], 'round 3 was never seen starting by this player');
+  feed({ type: 'round_start', round: 5 }); // round 4 had no round_end
+  assert.deepEqual(unendedRounds(r), [4]);
+  // Same round, back between rounds: it ended.
+  const q = newRounds();
+  trackRounds(q, { type: 'round_start', round: 7 });
+  trackRounds(q, { type: 'state', round: 7, phase: 'between' });
+  assert.deepEqual(unendedRounds(q), []);
+  assert.equal(q.endedFromState, 1);
+});
+
+test('proto 2 game server with whole matches: every round seen starting is seen ending', async (t) => {
+  const game = await startFakeGame({ roundMs: 400, betweenMs: 100, matchRounds: 3 });
+  t.after(() => game.close());
+  const s = await runAll(game.url, 4, 4, 5000);
+  assert.deepEqual(s.errors, {});
+  assert.ok(s.matchStarts >= 8, `two matches or more per player: ${s.matchStarts}`);
+  assert.ok(s.rounds.started >= 24 && s.rounds.ended >= s.rounds.started - 4, JSON.stringify(s.rounds));
+  assert.equal(s.rounds.unended, 0, JSON.stringify(s.rounds.unendedDetail));
+});
+
+test('a round_end that never comes is reported (D6 from the client side)', async (t) => {
+  const game = await startFakeGame({ roundMs: 400, betweenMs: 100, matchRounds: 3, skipEndOf: 2 });
+  t.after(() => game.close());
+  const s = await runAll(game.url, 4, 4, 2500);
+  assert.equal(s.rounds.unended, 4, JSON.stringify(s.rounds));
+  assert.deepEqual([...new Set(s.rounds.unendedDetail.map((d) => d.round))], [2]);
 });
 
 test('a server that only speaks another proto: the errors show in the summary', async (t) => {
