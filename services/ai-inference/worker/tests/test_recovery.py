@@ -41,15 +41,16 @@ def rcfg(cfg):
     return dataclasses.replace(cfg, claim_idle_ms=50, claim_interval_s=0.02)
 
 
-async def submit(r, room, team="a", poison=False):
-    """A canvas with one stroke (seq 1) and its submission (seq 2), as the game-server does."""
+async def snapshot(r, room, team="a", poison=False):
+    """A canvas with one stroke (seq 1) and its snapshot (seq 1, the canvas' last change), as
+    the game-server writes them."""
     await r.hset(f"room:{room}:state", "round", "1")
     stroke = {"seq": 1, "team": team, "points": [[0.1, 0.1], [0.9, 0.9]], "width": 4}
     if poison:
         stroke["poison"] = True
     await r.rpush(f"room:{room}:strokes:{team}", json.dumps(stroke))
     await r.set(f"ai:pending:{room}:{team}", "1", nx=True, ex=5)
-    return await r.xadd("ai:snapshots", {"room": room, "team": team, "round": "1", "seq": "2",
+    return await r.xadd("ai:snapshots", {"room": room, "team": team, "round": "1", "seq": "1",
                                          "enqueuedAt": str(int(time.time() * 1000))})
 
 
@@ -79,7 +80,7 @@ def test_an_abandoned_entry_is_taken_over(rcfg, metrics, logger, log_buf):
         sub = r.pubsub()
         await sub.subscribe("room:room-1")
         await sub.get_message(timeout=1)
-        await submit(r, "room-1")
+        await snapshot(r, "room-1")
         entry_id = await crashed_worker_reads(r, rcfg)
 
         assert await w.reclaim() == []  # not idle long enough: its worker may still be busy
@@ -89,7 +90,7 @@ def test_an_abandoned_entry_is_taken_over(rcfg, metrics, logger, log_buf):
         msg = await sub.get_message(ignore_subscribe_messages=True, timeout=1)
         envelope = json.loads(msg["data"])
         assert envelope["origin"] == f"ai-inference/{rcfg.pod}"
-        assert envelope["msg"]["team"] == "a" and envelope["msg"]["seq"] == 2
+        assert envelope["msg"]["team"] == "a" and envelope["msg"]["seq"] == 1
         assert await pending(r, rcfg) == 0
         assert await r.exists("ai:pending:room-1:a") == 0
         assert await r.xlen(rcfg.dead_stream) == 0
@@ -103,8 +104,8 @@ def test_poison_snapshot_dead_lettered_after_two_attempts(rcfg, metrics, logger,
     async def go():
         clf = Poisonable()
         r, w = await setup(rcfg, clf, metrics, logger)
-        poison_id = await submit(r, "poison-1", team="b", poison=True)
-        await submit(r, "room-1")
+        poison_id = await snapshot(r, "poison-1", team="b", poison=True)
+        await snapshot(r, "room-1")
 
         # attempt 1: a worker reads the poison snapshot and crashes on it
         assert await crashed_worker_reads(r, rcfg) == poison_id
@@ -124,18 +125,18 @@ def test_poison_snapshot_dead_lettered_after_two_attempts(rcfg, metrics, logger,
         assert await w.reclaim() == [(poison_id, "dead")]
         assert clf.calls == 2
         assert await pending(r, rcfg) == 0
-        assert await r.exists("ai:pending:poison-1:b") == 0  # the team can submit again
+        assert await r.exists("ai:pending:poison-1:b") == 0  # the canvas can be sent again
 
         [(_id, dead)] = await r.xrange(rcfg.dead_stream)
         contract("ai-stream.schema.json#/$defs/deadEntry", dead)
-        assert dead["room"] == "poison-1" and dead["team"] == "b" and dead["seq"] == "2"
+        assert dead["room"] == "poison-1" and dead["team"] == "b" and dead["seq"] == "1"
         assert dead["reason"] == "delivered 3 times without XACK"
         assert '"snapshot dead-lettered"' in log_buf.getvalue()
 
-        # and the next submission of another room is still answered
+        # and the next snapshot of another room is still answered
         await r.delete("ai:pending:room-1:a")
         await r.delete("room:room-1:strokes:a")
-        await submit(r, "room-1")
+        await snapshot(r, "room-1")
         resp = await r.xreadgroup(rcfg.group, rcfg.pod, {rcfg.stream: ">"}, count=1)
         (_s, [(nid, nfields)]), = resp
         assert await w.handle(nid, nfields) == "guessed"
@@ -152,7 +153,7 @@ def test_the_consume_loop_reclaims_by_itself(rcfg, metrics, logger):
         sub = r.pubsub()
         await sub.subscribe("room:room-1")
         await sub.get_message(timeout=1)
-        await submit(r, "room-1")
+        await snapshot(r, "room-1")
         await crashed_worker_reads(r, rcfg)
         stop = asyncio.Event()
         task = asyncio.create_task(w.run(stop))
@@ -186,7 +187,7 @@ def test_a_failed_entry_is_retried_by_the_same_worker(rcfg, metrics, logger):
                 return GOOD
 
         r, w = await setup(rcfg, FlakyOnce(), metrics, logger)
-        await submit(r, "room-1")
+        await snapshot(r, "room-1")
         resp = await r.xreadgroup(rcfg.group, rcfg.pod, {rcfg.stream: ">"}, count=1)
         (_s, [(eid, fields)]), = resp
         assert await w.handle(eid, fields) == "failed"

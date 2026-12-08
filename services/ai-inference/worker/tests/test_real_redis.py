@@ -50,9 +50,9 @@ def test_cat_in_top3_within_one_second(real_classifier, metrics, logger, cat, co
             await r.rpush(f"room:{ROOM}:strokes:a",
                           *[json.dumps({**s, "team": "a"}) for s in cat["strokes"]])
             t0 = time.perf_counter()
-            await r.set(f"ai:pending:{ROOM}:a", "1", nx=True, ex=5)
+            await r.set(f"ai:pending:{ROOM}:a", str(len(cat["strokes"])), nx=True, ex=5)
             await r.xadd("ai:snapshots", {"room": ROOM, "team": "a", "round": "1",
-                                          "seq": str(len(cat["strokes"]) + 1),
+                                          "seq": str(len(cat["strokes"])),
                                           "enqueuedAt": str(int(time.time() * 1000))})
             msg = None
             while msg is None and time.perf_counter() - t0 < 1.0:
@@ -89,7 +89,7 @@ def test_cat_in_top3_within_one_second(real_classifier, metrics, logger, cat, co
 
 def test_entry_of_a_dead_worker_is_answered_after_claim_idle(real_classifier, metrics, logger,
                                                              cat):
-    """P2-5b on a real Redis with the production timing: a pod reads a submission and dies;
+    """P2-5b on a real Redis with the production timing: a pod reads a snapshot and dies;
     the surviving worker takes it over after claim_idle_ms (3 s) and publishes the guess."""
 
     async def go():
@@ -114,13 +114,13 @@ def test_entry_of_a_dead_worker_is_answered_after_claim_idle(real_classifier, me
             await r.hset(f"room:{ROOM}:state", "round", "1")
             await r.rpush(f"room:{ROOM}:strokes:a",
                           *[json.dumps({**s, "team": "a"}) for s in cat["strokes"]])
-            # The submission is delivered to a pod that dies before XACK. The survivor is
+            # The snapshot is delivered to a pod that dies before XACK. The survivor is
             # blocked in XREADGROUP meanwhile, so add the entry and read it for the dead pod
             # in one round trip.
             pipe = r.pipeline(transaction=True)
-            pipe.set(f"ai:pending:{ROOM}:a", "1", nx=True, ex=5)
+            pipe.set(f"ai:pending:{ROOM}:a", str(len(cat["strokes"])), nx=True, ex=5)
             pipe.xadd("ai:snapshots", {"room": ROOM, "team": "a", "round": "1",
-                                       "seq": str(len(cat["strokes"]) + 1),
+                                       "seq": str(len(cat["strokes"])),
                                        "enqueuedAt": str(int(time.time() * 1000))})
             pipe.xreadgroup("ai-workers", "p25b-dead", {"ai:snapshots": ">"}, count=1)
             t0 = time.perf_counter()
@@ -133,7 +133,7 @@ def test_entry_of_a_dead_worker_is_answered_after_claim_idle(real_classifier, me
             took = time.perf_counter() - t0
             assert msg is not None, f"no ai_guess within {limit:.2f} s"
             envelope = json.loads(msg["data"])
-            print(f"\nai_guess {took:.2f} s after the dead pod read the submission "
+            print(f"\nai_guess {took:.2f} s after the dead pod read the snapshot "
                   f"(claim_idle_ms={cfg.claim_idle_ms}): {envelope['msg']['guesses'][0]}")
             assert envelope["origin"] == "ai-inference/p25b-survivor"
             assert took >= cfg.claim_idle_ms / 1000  # not stolen from a live worker
