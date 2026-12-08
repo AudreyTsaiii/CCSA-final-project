@@ -11,8 +11,11 @@
 #                           outbox, checked for lost / missing / duplicate strokes (the probe is not)
 #   drill_rooms_drawing     how many drill rooms are in a drawing, unpaused round now
 #   wait_drawing            fail the demo unless every drill room is drawing within 60 s (no empty run)
-#   game_upgrade [args...]  helm upgrade as `make deploy` does (values-<env>.yaml) plus the args;
-#                           never --reuse-values (it would miss new chart defaults)
+#   game_upgrade [args...]  helm upgrade as `make deploy` does (values-<env>.yaml) plus the args, keeping
+#                           the values the release was deployed with (--reset-then-reuse-values: new chart
+#                           defaults, then the release's own --set values, e.g. a non-default image
+#                           repository; plain --reuse-values would miss new chart defaults); back to a
+#                           clean release: make deploy
 #   game_on_exit <command>  restore step run on exit (also on failure), before the framework's cleanup
 # In stub mode (the chart still runs drawguess/stub for the game-server) the drill and the Redis
 # counters mean nothing: their checks are recorded as skipped metrics, never as a PASS.
@@ -106,8 +109,11 @@ game_probe_start() {
   npm_install "$REPO_ROOT/tools/probe" >/dev/null
   local host=localhost
   [[ $DEMO_ENV == prod ]] && host=prod.localhost
+  PROBE_PREFIX="demo$DEMO_N-probe-$(date +%s)"
+  local room_size=6
+  PROBE_ROOMS=$((($1 + room_size - 1) / room_size)) # rooms <prefix>-0.. (probe.js roomOf)
   node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients "$1" --duration "$2" \
-    --room "demo$DEMO_N-probe-$(date +%s)" > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" &
+    --room "$PROBE_PREFIX" --room-size "$room_size" > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" &
   DEMO_PROBE_PID=$!
   DEMO_BG_PIDS+=("$DEMO_PROBE_PID")
 }
@@ -124,6 +130,12 @@ drill_rounds_now() {
   [[ $GAME_MODE == game ]] || return 0
   for ((i = 0; i < DRILL_ROOMS; i++)); do echo "$DRILL_PREFIX-$i $(redis_cli HGET "room:$DRILL_PREFIX-$i:state" round)"; done
 }
+# probe_rounds_now: the same marks for the probe's rooms (game_probe_start).
+probe_rounds_now() {
+  local i
+  [[ $GAME_MODE == game ]] || return 0
+  for ((i = 0; i < ${PROBE_ROOMS:-0}; i++)); do echo "$PROBE_PREFIX-$i $(redis_cli HGET "room:$PROBE_PREFIX-$i:state" round)"; done
+}
 _rounds_over() {
   local room r cur ph
   while read -r room r; do
@@ -131,9 +143,11 @@ _rounds_over() {
     [[ ${cur:-0} -gt ${r:-0} || $ph != drawing ]] || return 1
   done <<< "$1"
 }
+# shellcheck disable=SC2034 # ROUNDS_OVER is read by demo-4.sh
 wait_rounds_over() {
   [[ $GAME_MODE == game ]] || return 0
-  wait_for 75 _rounds_over "$1" || warn "drill rounds still running 75 s later"
+  ROUNDS_OVER=true
+  wait_for 75 _rounds_over "$1" || { ROUNDS_OVER=false; warn "rounds still running 75 s later"; }
   sleep 3 # round_end delivered, views taken
 }
 drill_rooms_drawing() {
@@ -149,6 +163,16 @@ wait_drawing() {
   wait_for 60 _all_drawing || die "not every drill room reached a running round in 60 s: $(tail -3 "$DEMO_TMP/drill.log" | tr '\n' ' ')"
 }
 _all_drawing() { [[ $(drill_rooms_drawing) -ge $DRILL_ROOMS ]]; } # a function: wait_for re-runs it on every poll
+# probe_rooms_drawing: the same count for the probe's rooms (game_probe_start).
+probe_rooms_drawing() {
+  local i n=0 s
+  for ((i = 0; i < ${PROBE_ROOMS:-0}; i++)); do
+    s=$(redis_cli HMGET "room:$PROBE_PREFIX-$i:state" phase paused | paste -sd' ')
+    [[ $s == "drawing "* && $s != *" 1" ]] && n=$((n + 1))
+  done
+  echo "$n"
+}
+_probe_all_drawing() { [[ $(probe_rooms_drawing) -ge ${PROBE_ROOMS:-0} ]]; }
 # drill_record: the drill's numbers and checks (stroke integrity, client rules); "skipped" in stub mode.
 drill_record() {
   if [[ $GAME_MODE != game ]]; then demo_metric drill skipped; return; fi
@@ -197,7 +221,9 @@ probe_server_is_game() {
 }
 
 game_upgrade() {
-  hc upgrade drawguess "$GAME_CHART" -n "$DEMO_NS" -f "$GAME_CHART/values-$DEMO_ENV.yaml" "$@"
+  # the values reused are the latest revision's, even a failed one (e.g. demo 8's bad release)
+  [[ $(hc status drawguess -n "$DEMO_NS" 2>/dev/null) == *"STATUS: deployed"* ]] || warn "the release's latest revision is not deployed: its values are reused (make deploy for a clean one)"
+  hc upgrade drawguess "$GAME_CHART" -n "$DEMO_NS" --reset-then-reuse-values -f "$GAME_CHART/values-$DEMO_ENV.yaml" "$@"
 }
 
 # game_sampler_start / game_sampler_stop / game_sampler_short <deployment>: every 0.5 s, how far
