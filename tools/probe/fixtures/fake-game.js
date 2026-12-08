@@ -92,10 +92,14 @@ export async function startFakeGame({ pingMs = 500, proto = 2, roundMs = 0, betw
         if (hostOf(room) !== me.id) return error(ws, 'not_host');
         const c = connected(room).map(([, q]) => q);
         if (!c.every((q) => q.ready) || !c.some((q) => q.team === 'a') || !c.some((q) => q.team === 'b')) return error(ws, 'not_ready');
+        // As the game-server (store.ts, lobby `start`): nobody ready any more, the players
+        // message first, then round_start (a client acting on that players message is still
+        // in the lobby as far as it knows).
         for (const q of c) q.ready = false;
         room.matchRound = 0;
+        broadcastPlayers(room);
         startRound(room);
-        return broadcastPlayers(room);
+        return undefined;
       }
       if (msg.type === 'stroke') {
         if (room.phase !== 'drawing' || !p.team) return error(ws, 'not_drawing');
