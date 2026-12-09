@@ -102,8 +102,8 @@ drill_stop() {
   cp "$DEMO_TMP/drill.json" "$REPO_ROOT/results/demos/drill-last.json" 2>/dev/null || true
 }
 
-# game_probe_start <clients> <max s>: probe_start (demo-lib.sh) in rooms of this run (probe_room),
-# with a known room size, so PROBE_PREFIX / PROBE_ROOMS name the probe's rooms for
+# game_probe_start <clients> <max s>: starts the probe like probe_start (demo-lib.sh), in rooms of
+# this run (probe_room), with a known room size, so PROBE_PREFIX / PROBE_ROOMS name the probe's rooms for
 # probe_rounds_now and probe_rooms_drawing.
 game_probe_start() {
   require_tool node
@@ -228,7 +228,9 @@ probe_server_is_game() {
 }
 
 game_upgrade() {
-  # the values reused are the latest revision's, even a failed one (e.g. demo 8's bad release)
+  # the values reused are the latest revision's, whatever it is (e.g. demo 8's bad release, if its
+  # rollback failed: recorded as deployed, since it is upgraded without --wait); the check below
+  # catches only a revision Helm marked failed
   [[ $(hc status drawguess -n "$DEMO_NS" 2>/dev/null) == *"STATUS: deployed"* ]] || warn "the release's latest revision is not deployed: its values are reused (make deploy for a clean one)"
   hc upgrade drawguess "$GAME_CHART" -n "$DEMO_NS" --reset-then-reuse-values -f "$GAME_CHART/values-$DEMO_ENV.yaml" "$@"
 }

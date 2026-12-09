@@ -116,7 +116,7 @@ demo_metric probe_outages_after_rollback "$after"
 # old revision's replica count over the HPA's, stopping the pods the HPA had added; a rollback to
 # a revision made before ADR-011 still does. A drop is named in the check's detail.
 demo_check "no probe player saw an outage while the bad release was out" "$([[ $during == 0 ]] && echo true || echo false)" "$during outages in ${stall} s"
-demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages$([[ $rb_from != "$rb_to" ]] && echo "; game-server replicas $rb_from -> $rb_to across the rollback (an HPA scale-in, or a revision from before ADR-011)")"
+demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages$([[ $rb_from =~ ^[0-9]+$ && $rb_to =~ ^[0-9]+$ ]] && ((rb_to < rb_from)) && echo "; game-server replicas $rb_from -> $rb_to across the rollback (an HPA scale-in, or a revision from before ADR-011)")"
 probe_server_is_game
 drill_record
 if [[ $GAME_MODE == game ]]; then
