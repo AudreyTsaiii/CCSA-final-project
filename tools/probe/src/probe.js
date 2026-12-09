@@ -39,7 +39,9 @@ export function roomOf(index, clients, prefix, roomSize) {
 // Rounds as one player sees them (demo 4, D6: every round_start has a round_end). Kept across
 // the player's reconnects. A round ends with round_end, or, for a player who was away when it
 // ended, with the state it gets back (a later round, or the same round no longer drawing):
-// counted apart as endedFromState. The round still drawing when the probe stops is not missing.
+// counted apart as endedFromState. Only the round that was running when the player went away
+// (`current`) can end unseen like that; an older round without its round_end was missed while
+// connected and stays unended. The round still drawing when the probe stops is not missing.
 export function newRounds() {
   return { started: new Set(), ended: new Set(), endedFromState: 0, current: null };
 }
@@ -48,11 +50,10 @@ export function trackRounds(r, msg) {
   else if (msg.type === 'round_end') { r.ended.add(msg.round); r.current = null; }
   else if (msg.type === 'match_end') r.current = null;
   else if (msg.type === 'state' && Number.isInteger(msg.round)) {
-    for (const n of r.started) {
-      if (!r.ended.has(n) && (n < msg.round || (n === msg.round && msg.phase !== 'drawing'))) {
-        r.ended.add(n);
-        r.endedFromState += 1;
-      }
+    const n = r.current;
+    if (n !== null && r.started.has(n) && !r.ended.has(n) && (n < msg.round || (n === msg.round && msg.phase !== 'drawing'))) {
+      r.ended.add(n);
+      r.endedFromState += 1;
     }
     r.current = msg.phase === 'drawing' ? msg.round : null;
   }

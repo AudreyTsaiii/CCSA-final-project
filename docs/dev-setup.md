@@ -38,6 +38,8 @@ Do everything **inside the WSL Ubuntu shell**, not PowerShell or Git Bash.
 5. Clone **into the WSL filesystem** (`~/CCSA-final-project`), never under `/mnt/c/...`: that path is slow and breaks file modes (`preflight` fails on it). Edit with VS Code's *WSL* extension (`code .` from the Ubuntu shell).
 6. Continue with the Linux steps above (`make tools`, `nvm install`, …).
 
+WSL2's wall clock can be stepped back now and then (seen: ~1.44 s every ~30 s, `dmesg`: "Time jumped backwards"). Demo times are taken on the wall clock, so a demo run during which the clock was stepped is marked unofficial at its end (`clockDriftMs` in the result). Numbers from a WSL2 machine are rehearsals anyway: official ones come from the measurement machine.
+
 A Windows browser reaches the cluster at `http://localhost:8080` (WSL forwards localhost). Phones on the LAN cannot reach a WSL2 cluster without extra Windows networking setup, so the live demo runs on the Linux machine.
 
 > These WSL2 steps follow the official WSL/Docker documentation but have not been run on this project yet. On first setup, run `make preflight` and report anything it flags.

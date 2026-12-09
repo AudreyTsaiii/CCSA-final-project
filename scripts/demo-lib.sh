@@ -9,7 +9,9 @@
 #          sampler_start/sampler_stop, prom_start/prom_query.
 #
 # Official vs rehearsal (R4): a run is official only if `scripts/preflight.sh --measure`
-# passes. DEMO_UNOFFICIAL=1 runs anyway and marks the result unofficial (never use it for
+# passes, it runs from a clean commit (no uncommitted tracked file, no -dirty image tag), and
+# the wall clock was not stepped during it (clockDriftMs within 0.5 s).
+# DEMO_UNOFFICIAL=1 runs anyway and marks the result unofficial (never use it for
 # docs/goals.md). Results: results/demos/demo-<n>/<UTC time>-{official,unofficial}.json.
 # Env: ENV=dev|prod (default dev), DEMO_UNOFFICIAL=1, DEMO_NODE=<node> (demos 7, 10).
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -61,6 +63,7 @@ rebalance() {
 demo_begin() {
   DEMO_N=$1 DEMO_TITLE=$2
   DEMO_T0=$(now)
+  DEMO_CLOCKS0=$(_clocks)
   DEMO_STAMP=$(date -u +%Y%m%dT%H%M%SZ)
   : > "$DEMO_TMP/metrics.tsv"
   : > "$DEMO_TMP/checks.tsv"
@@ -82,8 +85,31 @@ demo_begin() {
     DEMO_OFFICIAL=false
     warn "UNOFFICIAL run (DEMO_UNOFFICIAL=1): $DEMO_PREFLIGHT"
   fi
+  # A result counts only if it can be reproduced from the commit it records (fivefive55,
+  # PR #3): no uncommitted change to tracked files, no app image with a -dirty tag running.
+  DEMO_DIRTY=$(demo_dirty)
+  if [[ -n $DEMO_DIRTY ]]; then
+    if [[ ${DEMO_UNOFFICIAL:-0} != 1 ]]; then
+      die "not a clean commit ($DEMO_DIRTY): commit, make build deploy, or rehearse with DEMO_UNOFFICIAL=1"
+    fi
+    DEMO_OFFICIAL=false
+    warn "UNOFFICIAL run: $DEMO_DIRTY"
+  fi
   DEMO_LOAD_START=$(cut -d' ' -f1 /proc/loadavg)
   demo_image
+}
+# _clocks: the wall clock and the monotonic clock, read together ("<wall s> <monotonic s>").
+_clocks() { python3 -c 'import time; print(time.time(), time.monotonic())'; }
+# demo_dirty: why this run is not from a clean commit ("" when it is).
+demo_dirty() {
+  local files images why=()
+  files=$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no | wc -l)
+  images=$(kc -n "$DEMO_NS" get deploy -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null |
+    grep -c -- '-dirty' || true)
+  ((files == 0)) || why+=("$files uncommitted tracked file(s)")
+  ((images == 0)) || why+=("$images app image(s) with a -dirty tag")
+  local IFS=';'
+  echo "${why[*]}"
 }
 # The game-server image under test (empty until deployed: demo 1 calls it again after deploying).
 demo_image() {
@@ -103,6 +129,17 @@ demo_check() {
 demo_end() {
   local load_end out
   load_end=$(cut -d' ' -f1 /proc/loadavg)
+  # The demo's times come from the wall clock (now / elapsed, and the Kubernetes timestamps).
+  # If it was stepped during the run (seen: WSL 2 steps it back ~1.44 s every ~30 s, fivefive55,
+  # PR #4), they are off by the step, so such a run is not official. NTP's gradual slewing stays
+  # far below 0.5 s over a demo (at most 0.18 s in 6 minutes at its 500 ppm limit).
+  DEMO_CLOCK_DRIFT_MS=$(python3 -c "
+w0, m0 = map(float, '$DEMO_CLOCKS0'.split()); w1, m1 = map(float, '$(_clocks)'.split())
+print(round(((w1 - w0) - (m1 - m0)) * 1000))")
+  if ((${DEMO_CLOCK_DRIFT_MS#-} > 500)); then
+    DEMO_OFFICIAL=false
+    warn "UNOFFICIAL run: the wall clock moved ${DEMO_CLOCK_DRIFT_MS} ms against the monotonic one during the demo (stepped)"
+  fi
   mkdir -p "$REPO_ROOT/results/demos/demo-$DEMO_N"
   out="$REPO_ROOT/results/demos/demo-$DEMO_N/$DEMO_STAMP-$([[ $DEMO_OFFICIAL == true ]] && echo official || echo unofficial).json"
   python3 - "$DEMO_TMP" "$out" <<EOF
@@ -116,7 +153,8 @@ def num(v):
     except ValueError: return v
 result = {
     "demo": $DEMO_N, "title": "$DEMO_TITLE", "startedAt": "$DEMO_STAMP",
-    "official": "$DEMO_OFFICIAL" == "true", "preflight": "$DEMO_PREFLIGHT",
+    "official": "$DEMO_OFFICIAL" == "true", "preflight": "$DEMO_PREFLIGHT", "dirty": "$DEMO_DIRTY",
+    "clockDriftMs": $DEMO_CLOCK_DRIFT_MS,
     "namespace": "$DEMO_NS", "commit": "$(git_sha)", "image": "$DEMO_IMAGE",
     "hostLoad": {"start": float("$DEMO_LOAD_START"), "end": float("$load_end")},
     "durationS": round(float("$(elapsed "$DEMO_T0")"), 1),
@@ -158,11 +196,12 @@ import json, sys
 s = json.load(open(sys.argv[1]))
 e = s.get("errors", {})
 refused = sum(e.get(k, 0) for k in ("unsupported_protocol", "room_full", "bad_message"))
-r = s.get("rounds", {})
+r = s.get("rounds") or {}
+n = lambda k: "?" if r.get(k) is None else r[k]  # an old probe without round counts: "?", not 0
 print(s.get("server", "?"), s.get("playingClients", 0), s.get("matchStarts", 0), ",".join(f"{k}:{v}" for k, v in e.items()) or "-", refused,
-      r.get("started", 0), r.get("ended", 0), r.get("endedFromState", 0), r.get("unended", 0))
+      n("started"), n("ended"), n("endedFromState"), n("unended"))
 EOF
-  ) || g="? 0 0 - 0 0 0 0 0"
+  ) || g="? 0 0 - ? ? ? ? ?" # unreadable probe output: refused "?" fails the check below
   read -r server playing matches errors refused r_started r_ended r_state r_unended <<< "$g"
   demo_metric probe_server "$server"
   demo_metric probe_playing_clients "$playing"
@@ -176,8 +215,10 @@ EOF
 }
 # probe_stop: end the probe, record its numbers and the reconnect check (G2: < 5 s).
 probe_stop() {
-  kill -TERM "$DEMO_PROBE_PID" 2>/dev/null
-  wait "$DEMO_PROBE_PID" 2>/dev/null
+  # `|| true`: under set -e, a probe that already exited (kill) or exited non-zero (wait) would
+  # end the demo here, before its numbers are recorded
+  kill -TERM "$DEMO_PROBE_PID" 2>/dev/null || true
+  wait "$DEMO_PROBE_PID" 2>/dev/null || true
   cp "$DEMO_TMP/probe.json" "$REPO_ROOT/results/demos/probe-last.json" 2>/dev/null || true
   local s
   s=$(python3 -c "
@@ -212,7 +253,7 @@ sampler_start() {
   DEMO_SAMPLER_PID=$!
   DEMO_BG_PIDS+=("$DEMO_SAMPLER_PID")
 }
-sampler_stop() { touch "$DEMO_TMP/sampler.stop"; wait "$DEMO_SAMPLER_PID" 2>/dev/null; }
+sampler_stop() { touch "$DEMO_TMP/sampler.stop"; wait "$DEMO_SAMPLER_PID" 2>/dev/null || true; }
 sampler_min() { awk -v n="$1" '$1 == n { print $2 }' "$DEMO_TMP/sampler.txt"; } # sampler_min <deployment>
 
 # --- Prometheus -------------------------------------------------------------------------

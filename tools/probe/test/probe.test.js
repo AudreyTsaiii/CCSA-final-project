@@ -114,6 +114,20 @@ test('rounds: round_end or the state after a reconnect ends a round; the running
   assert.equal(q.endedFromState, 1);
 });
 
+test('rounds: the state after a reconnect ends only the round running at the disconnect', () => {
+  const r = newRounds();
+  const feed = (m) => trackRounds(r, m);
+  feed({ type: 'round_start', round: 1 });
+  feed({ type: 'round_start', round: 2 }); // connected, but round 1's round_end never came (D6)
+  // away while round 2 ended; back during round 4
+  feed({ type: 'state', round: 4, phase: 'drawing' });
+  assert.equal(r.endedFromState, 1, 'only round 2, the one running when the player went away');
+  assert.deepEqual(unendedRounds(r), [1], 'round 1 was missed while connected: not ended by a later state');
+  // a second reconnect within the same round settles nothing
+  feed({ type: 'state', round: 4, phase: 'drawing' });
+  assert.equal(r.endedFromState, 1);
+});
+
 test('proto 2 game server with whole matches: every round seen starting is seen ending', async (t) => {
   const game = await startFakeGame({ roundMs: 400, betweenMs: 100, matchRounds: 3 });
   t.after(() => game.close());
