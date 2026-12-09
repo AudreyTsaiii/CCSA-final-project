@@ -184,12 +184,14 @@ import json, sys
 d = json.load(open(sys.argv[1])); c = d["checks"]; o = d["offline"]
 strokes = c["duplicates"] + c["missing"] + c["lost"]
 rest = {k: v for k, v in c.items() if k not in ("duplicates", "missing", "lost") and v}
+late = ",".join(f"{l['round']}:{l['ms']}/{l.get('wallMs', '?')}" for l in d["details"]["late"]) or "-"
 print(d["players"], d["roundsEnded"], d["strokesConfirmed"], d["outages"], d["reconnectToStateMs"]["max"] or 0,
       o.get("offlineDrawn", 0), o.get("offlineConfirmed", 0), o.get("droppedWhileAway", 0), o.get("resentKnown", 0),
-      c["duplicates"], c["missing"], c["lost"], strokes, ",".join(f"{k}:{v}" for k, v in rest.items()) or "-")
+      c["duplicates"], c["missing"], c["lost"], strokes, late, d.get("roundWallShortMaxMs", "?"),
+      ",".join(f"{k}:{v}" for k, v in rest.items()) or "-")
 EOF
   ) || { demo_check "drill report readable" false "see $DEMO_TMP/drill.json"; return; }
-  read -r DRILL_PLAYERS DRILL_ROUNDS_ENDED DRILL_STROKES DRILL_OUTAGES DRILL_RECONNECT_MAX d_off d_offok d_dropped d_resent d_dup d_miss d_lost d_strokes d_rest <<< "$r"
+  read -r DRILL_PLAYERS DRILL_ROUNDS_ENDED DRILL_STROKES DRILL_OUTAGES DRILL_RECONNECT_MAX d_off d_offok d_dropped d_resent d_dup d_miss d_lost d_strokes d_late d_wall_short d_rest <<< "$r"
   demo_metric drill_players "$DRILL_PLAYERS"
   demo_metric drill_rounds_ended "$DRILL_ROUNDS_ENDED"
   demo_metric drill_strokes_confirmed "$DRILL_STROKES"
@@ -203,9 +205,13 @@ EOF
   # meanwhile are dropped by design (drill_dropped_while_away), not lost.
   demo_check "0 lost strokes (drill: duplicate / missing / lost)" "$([[ $d_strokes == 0 && $DRILL_STROKES -gt 0 ]] && echo true || echo false)" "$d_dup / $d_miss / $d_lost of $DRILL_STROKES confirmed; $d_dropped dropped with their ended round"
   demo_check "drill client checks (round ends, recovery, errors, close codes)" "$([[ $d_rest == - ]] && echo true || echo false)" "$d_rest"
-  # Rounds that ended late (> 35 + 3 s) and whether the AI breaker paused the timers meanwhile
-  # (a heartbeat gap pauses every room at once), from the game-server pods still running.
-  demo_metric drill_late_rounds "$(python3 -c "import json; print(','.join(f\"{l['round']}:{l['ms']}\" for l in json.load(open('$DEMO_TMP/drill.json'))['details']['late']) or '-')" 2>/dev/null || echo ?)"
+  # Rounds that ended late (> 35 + 3 s on both clocks: room/round:monotonic ms/wall ms), how much
+  # shorter a round was on the wall clock than on the monotonic one at most (the wall clock's steps
+  # back within a round; WSL 2 can step it back ~1.4 s every ~30 s), and
+  # whether the AI breaker paused the timers meanwhile (a heartbeat gap pauses every room at once),
+  # from the game-server pods still running.
+  demo_metric drill_late_rounds "$d_late"
+  demo_metric drill_round_wall_short_max_ms "$d_wall_short" ms
   demo_metric ai_breaker_opened "$(kc -n "$DEMO_NS" logs -l "$GAME_SELECTOR" --since-time="${AI_STEADY:-$(date -u -d "@${DEMO_T0%.*}" +%Y-%m-%dT%H:%M:%SZ)}" --tail=-1 2>/dev/null | grep -c 'AI circuit open' || true)"
 }
 
@@ -225,6 +231,23 @@ game_upgrade() {
   # the values reused are the latest revision's, even a failed one (e.g. demo 8's bad release)
   [[ $(hc status drawguess -n "$DEMO_NS" 2>/dev/null) == *"STATUS: deployed"* ]] || warn "the release's latest revision is not deployed: its values are reused (make deploy for a clean one)"
   hc upgrade drawguess "$GAME_CHART" -n "$DEMO_NS" --reset-then-reuse-values -f "$GAME_CHART/values-$DEMO_ENV.yaml" "$@"
+}
+
+# gs_replicas: the game-server's wanted replica count now (the HPA's, when it is enabled).
+gs_replicas() { local r; r=$(kc -n "$DEMO_NS" get deploy "$GAME_DEPLOY" -o jsonpath='{.spec.replicas}') || return 1; echo "${r:-?}"; }
+# hpa_at_rest: the game-server HPA (if any) is at its minimum, wants no other count, and last
+# scaled $1 s ago or more (default 60). New pods use more CPU while they start, so right after a
+# scale the HPA often scales again (used by demo 8).
+hpa_at_rest() {
+  local h cur min want last t
+  h=$(kc -n "$DEMO_NS" get hpa "$GAME_DEPLOY" --ignore-not-found -o jsonpath='{.status.currentReplicas}|{.spec.minReplicas}|{.status.desiredReplicas}|{.status.lastScaleTime}') || return 1
+  [[ -n $h ]] || return 0 # no HPA
+  IFS='|' read -r cur min want last <<< "$h"
+  min=${min:-1} # autoscaling/v2 default
+  [[ -n $cur && $cur == "$min" && $want == "$min" ]] || return 1
+  [[ -n $last ]] || return 0
+  t=$(date -d "$last" +%s 2>/dev/null) || return 1
+  (( $(date +%s) - t >= ${1:-60} ))
 }
 
 # game_sampler_start / game_sampler_stop / game_sampler_short <deployment>: every 0.5 s, how far

@@ -25,6 +25,11 @@ stall=${DEMO_STALL_S:-30}
 docker image inspect "drawguess/stub:$tag" >/dev/null 2>&1 || die "drawguess/stub:$tag is not in local Docker (make build)"
 k3d image import -c "$CLUSTER_NAME" "drawguess/stub:$tag" >/dev/null 2>&1 || die "k3d image import of drawguess/stub:$tag failed"
 
+# Start with the HPA at rest: `helm rollback` puts back the good revision's replica count, so
+# pods the HPA adds while the bad release is out are stopped by the rollback (chart issue, see
+# docs/roadmap.md P3-4). Resting 60 s removes the scaling left over from a previous demo only; a
+# scale-out caused by this demo's own load can still happen.
+wait_for 240 hpa_at_rest 60 || warn "the game-server HPA did not rest at its minimum for 60 s within 240 s"
 ai_ensure
 game_probe_start 30 300
 drill_start 4 4 300 --cut-every 10 --cut-ms 1000
@@ -40,6 +45,7 @@ good_hashes=" $(gs_pods | cut -d'|' -f6 | sort -u | paste -sd' ') "
 bad_pods() { gs_pods | awk -F'|' -v good="$good_hashes" 'index(good, " " $6 " ") == 0'; }
 
 info "helm upgrade: game-server -> drawguess/stub:$tag with FAIL_READY=1 (no --wait: it would never finish)"
+demo_metric gs_replicas_at_bad_release "$(gs_replicas)"
 t_bad=$(now_ms)
 game_upgrade --set image.tag="$tag" --set gameServer.image.repository=drawguess/stub --set-string gameServer.env.FAIL_READY=1 > "$DEMO_TMP/upgrade.log" 2>&1 ||
   die "helm upgrade of the bad release failed: $(tail -1 "$DEMO_TMP/upgrade.log")"
@@ -76,12 +82,16 @@ good_ready=$(gs_pods | awk -F'|' -v good="$good_hashes" 'index(good, " " $6 " ")
 
 info "helm rollback to revision $rev"
 marks=$(drill_rounds_now)
+rb_from=$(gs_replicas) || rb_from='?'
+demo_metric gs_replicas_before_rollback "$rb_from"
 t_rb=$(now_ms)
 t0=$(now)
 hc rollback drawguess "$rev" -n "$DEMO_NS" > "$DEMO_TMP/rollback.log" 2>&1 || warn "helm rollback: $(tail -1 "$DEMO_TMP/rollback.log")"
 healthy() { kc -n "$DEMO_NS" rollout status deploy/"$GAME_DEPLOY" --timeout=1s >/dev/null 2>&1 && [[ -z $(bad_pods) ]] && deployments_ready; }
 if wait_for 90 healthy; then healthy_s=$(elapsed "$t0"); recovered=true; else healthy_s=90; recovered=false; fi
 [[ $recovered == true ]] && game_off_exit "$rollback_cmd" # else: roll back once more on exit
+rb_to=$(gs_replicas) || rb_to='?'
+demo_metric gs_replicas_after_rollback "$rb_to"
 sleep 8 # players reconnect after any pod the rollback stopped (preStop 5 s, then `reconnect`)
 wait_rounds_over "$marks"
 probe_stop
@@ -106,7 +116,7 @@ demo_metric probe_outages_after_rollback "$after"
 # replica count over the HPA's: if the HPA scaled out meanwhile, the extra game-server pods are
 # stopped and their players reconnect (chart issue, see docs/roadmap.md P3-4).
 demo_check "no probe player saw an outage while the bad release was out" "$([[ $during == 0 ]] && echo true || echo false)" "$during outages in ${stall} s"
-demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages (pods the rollback stopped: HPA count overwritten)"
+demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages$([[ $rb_from != "$rb_to" ]] && echo "; game-server replicas $rb_from -> $rb_to: the rollback put back the old revision's count over the HPA's")"
 probe_server_is_game
 drill_record
 if [[ $GAME_MODE == game ]]; then

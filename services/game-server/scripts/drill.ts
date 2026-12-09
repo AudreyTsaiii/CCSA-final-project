@@ -23,7 +23,9 @@
 //   - ends: every player that saw a round_start learnt how the round ended (its round_end, or a
 //     later state), unless the round was still running, or was the player's current one while it
 //     was disconnected, when the drill stopped; a round that took
-//     longer than its duration + 3 s is late;
+//     longer than its duration + 3 s is late, on both clocks: the monotonic one and the wall clock
+//     the server's deadlines use (a VM whose wall clock is stepped back now and then, as WSL 2 can
+//     be, makes a round look longer on the monotonic clock only);
 //   - outages: every connection lost (cut, closed with a code, a reconnect message first, silent)
 //     and the time to the next state; one not recovered (begun more than 6 s before the end) fails;
 //   - errors: any error code but not_drawing (strokes in flight when a round ends) fails, and so
@@ -77,7 +79,8 @@ type Outage = { player: string; room: string; at: number; how: string; code?: nu
 type Pending = { msg: Msg; sentAt: number | null; offline: boolean }; // sentAt: last (re)send
 
 const outages: Outage[] = [];
-const rounds = new Map<string, { started: number; durationMs: number; ended: boolean; endedAfterMs?: number }>(); // room/round, first player's view
+// room/round, first player's view; *Wall: the same on the wall clock
+const rounds = new Map<string, { started: number; startedWall: number; durationMs: number; ended: boolean; endedAfterMs?: number; endedAfterWallMs?: number }>();
 const views = new Map<string, Map<string, { team: string; cids: Set<string>; from: string }>>(); // room/round -> player -> canvas
 const confirmed = new Map<string, Map<string, Set<string>>>(); // room/round -> team -> cids confirmed to their drawer
 const dups: { player: string; room: string; round: number; cid: string; how: string }[] = [];
@@ -204,7 +207,7 @@ class Player {
         this.phase = 'drawing';
         this.seen.clear();
         this.started.add(this.round);
-        add(rounds, `${this.room}/${this.round}`, () => ({ started: mono(), durationMs: m.durationMs as number, ended: false }));
+        add(rounds, `${this.room}/${this.round}`, () => ({ started: mono(), startedWall: Date.now(), durationMs: m.durationMs as number, ended: false }));
         return;
       }
       case 'round_end': {
@@ -214,6 +217,7 @@ class Player {
         if (info && !info.ended) {
           info.ended = true;
           info.endedAfterMs = Math.round(mono() - info.started);
+          info.endedAfterWallMs = Date.now() - info.startedWall;
         }
         this.told.add(r);
         this.view(r, 'round_end');
@@ -413,15 +417,19 @@ for (const [key, byPlayer] of views) {
   }
 }
 const now = mono();
+const nowWall = Date.now();
 const stillRunning = (key: string) => {
   const r = rounds.get(key);
-  return r !== undefined && !r.ended && now - r.started <= r.durationMs + LATE_MS;
+  return r !== undefined && !r.ended && Math.min(now - r.started, nowWall - r.startedWall) <= r.durationMs + LATE_MS; // both clocks, as for late
 };
 const unended: string[] = [];
-const late: { round: string; ms: number }[] = [];
+const late: { round: string; ms: number; wallMs: number }[] = [];
+let wallShortMax = 0; // how much shorter a round was on the wall clock than on the monotonic one (clock steps)
 for (const [key, r] of rounds) {
   if (!r.ended && !stillRunning(key)) unended.push(key);
-  if (r.ended && r.endedAfterMs! > r.durationMs + LATE_MS) late.push({ round: key, ms: r.endedAfterMs! });
+  if (!r.ended) continue;
+  wallShortMax = Math.max(wallShortMax, r.endedAfterMs! - r.endedAfterWallMs!);
+  if (Math.min(r.endedAfterMs!, r.endedAfterWallMs!) > r.durationMs + LATE_MS) late.push({ round: key, ms: r.endedAfterMs!, wallMs: r.endedAfterWallMs! });
 }
 const notTold: { player: string; round: number }[] = [];
 // a player still disconnected when the drill stopped has had no chance to learn how its current
@@ -454,6 +462,7 @@ const report = {
   seconds: Math.round(ranMs / 100) / 10,
   roundsSeen: rounds.size,
   roundsEnded: [...rounds.values()].filter((r) => r.ended).length,
+  roundWallShortMaxMs: wallShortMax, // > ~100 ms: the wall clock was stepped back during a round
   strokesConfirmed: [...confirmed.values()].reduce((n, m) => n + [...m.values()].reduce((k, s) => k + s.size, 0), 0),
   views: { checked: viewsChecked, players: viewsPerPlayer.size },
   offline: stats,
