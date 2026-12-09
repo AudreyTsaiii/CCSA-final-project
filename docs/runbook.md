@@ -57,7 +57,7 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 
 ## Bad release
 - **Check:** `helm history drawguess -n <ns>`; readiness failures in `kubectl describe pod`.
-- **Fix:** `helm rollback drawguess <previous-revision> -n <ns>`.
+- **Fix:** `helm rollback drawguess <previous-revision> -n <ns>`. The game-server keeps the HPA's replica count through the rollback (ADR-011). A rollback to a revision made before ADR-011 still sets its old count.
 - **Verify:** all pods Ready; error rate back to baseline.
 
 ## Open Grafana / Prometheus
@@ -82,6 +82,7 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 ## Deploy or update
 - `make build deploy ENV=dev` (or `ENV=prod`, served at `http://prod.localhost:8080`). The image tag is the git SHA, or `<sha>-dirty-<hash>` when `services/` has uncommitted changes; chart-only edits keep the tag.
 - `deploy` fails with "not built for this tree" when `services/` changed since the last build: run `make build` first.
+- The first deploy of the ADR-011 chart over an older release drops the game-server to 1 pod once. Helm removes the `replicas` the old revision had; the HPA restores 3 within ~15 s, and `make deploy` waits for that. Do it outside a demo, or recreate the cluster.
 - Never `kubectl edit/patch` an object Helm manages: `helm upgrade` leaves the drift in place when the chart did not change. Delete the object and `make deploy` again.
 
 ## Rebalance after a drain, a node coming back or an HPA scale-in

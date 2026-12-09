@@ -22,7 +22,7 @@ make build deploy ENV=prod    # namespace drawguess-prod, http://prod.localhost:
 | Rollout | `maxUnavailable: 0`, `maxSurge: 1`, `preStop` sleep 5 s, grace 30 s | 0 failures in a rolling update under load |
 | Spread | zone, `maxSkew: 1`, `DoNotSchedule`, `nodeTaintsPolicy: Honor`, `matchLabelKeys: [pod-template-hash]` | D1; without `matchLabelKeys` a rollout left 2 of 3 game-servers on one node |
 | Node failure | tolerate `not-ready` / `unreachable` for `app.nodeFailureTolerationSeconds` (15) | D9: replacements in ~60 s instead of ~340 s |
-| Autoscaling | game-server HPA 3–8 on CPU 60 %, scale-in window 60 s (dev) / 300 s (prod); replicas rendered from the live object | P2-6a; a fixed or missing `replicas` fights the HPA on `helm upgrade` |
+| Autoscaling | game-server HPA 3–8 on CPU 60 %, scale-in window 60 s (dev) / 300 s (prod); no `replicas` in its manifest: the HPA owns the count, so `helm upgrade` / `helm rollback` keep it | P2-6a, ADR-011; a fresh install starts it at 1 pod until the HPA's first pass (`make deploy` waits for `minReplicas` Ready) |
 | Disruption budgets | frontend 1, game-server 2, ai-inference 1; `unhealthyPodEvictionPolicy: AlwaysAllow`; rendering fails if a PDB would block every eviction | P2-7, ADR-009 |
 
 Ingress (Traefik): `drawguess` (`/` → frontend) and `drawguess-ws` (`/ws` → game-server). Both use the `drawguess-retry` middleware and the `drawguess-transport` ServersTransport (`dialTimeout: 1s`), so a dead pod costs a connection about one second instead of hanging (D15). `/ws` also has `drawguess-ws-ratelimit`. Traefik sees one source IP per k3d node (D14), so the limit is shared by everyone behind that node. Dev answers on any host; prod on `prod.localhost`.

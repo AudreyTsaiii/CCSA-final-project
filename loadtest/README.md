@@ -11,7 +11,7 @@ make demo-5                                   # the same load plus HPA and laten
 
 ## What a virtual player does (`drawguess.js`)
 
-- Rooms of 4, 5, 6, 4, 5, 6 … players (200 players → 40 rooms). Each player sends `join` with **proto 2** (I1, team mode) and keeps its `playerId` (a UUID) across reconnects.
+- Rooms of 4, 5, 6, 4, 5, 6 … players (200 players → 40 rooms, the last one a single player who never starts a match, hence `matches started 199`), named `load-<time>-<n>`: `scripts/loadtest.sh` gives each run its own `ROOM_PREFIX`, because the game-server keeps a match's seats for 30 s and the previous run's rooms could still be full. Each player sends `join` with **proto 2** (I1, team mode) and keeps its `playerId` (a UUID) across reconnects.
 - Lobby (`tools/probe/src/autopilot.js`, shared with the demo probe): every player presses ready; the room's host presses start once all connected players are ready, both teams have a player, and the room is full (or 5 s passed, for a short last room). After `match_end` they ready again. Against the stub (first message `hello`) there is no lobby.
 - While the round is drawing (and the player has a team), it draws in bursts: 2 s at 10 strokes per second (5–15 points each), then a 3 s pause. Players are out of phase, so the average is ~4 strokes per second per player (~800/s for 200). No strokes between rounds. `too_large` (the canvas is full while the timer is paused, e.g. no AI) → `clear`.
 - Every stroke carries a `cid`. Its echo (stub) or broadcast to the team (real game-server) gives the client-side **round trip**, `stroke_rtt`.

@@ -99,19 +99,9 @@ drill_stop() {
   cp "$DEMO_TMP/drill.json" "$REPO_ROOT/results/demos/drill-last.json" 2>/dev/null || true
 }
 
-# game_probe_start <clients> <max s>: probe_start (demo-lib.sh) in rooms of this run. The
-# game-server keeps a match's seats for its roster until the match ends or has had nobody for
-# 30 s, so the probe's fixed room names, played by the previous demo, can still be full.
-game_probe_start() {
-  require_tool node
-  npm_install "$REPO_ROOT/tools/probe" >/dev/null
-  local host=localhost
-  [[ $DEMO_ENV == prod ]] && host=prod.localhost
-  node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients "$1" --duration "$2" \
-    --room "demo$DEMO_N-probe-$(date +%s)" > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" &
-  DEMO_PROBE_PID=$!
-  DEMO_BG_PIDS+=("$DEMO_PROBE_PID")
-}
+# game_probe_start <clients> <max s>: probe_start (demo-lib.sh), which puts the probe in rooms
+# of this run (the game-server keeps a match's seats for 30 s, so fixed names could be full).
+game_probe_start() { probe_start "$@"; }
 # probe_outages_between <from ms> <to ms>: outages of the probe detected in [from, to) (epoch ms).
 probe_outages_between() {
   python3 -c "import json; d = json.load(open('$DEMO_TMP/probe.json')); print(sum(1 for o in d['detail'] if $1 <= o['detectedAt'] < $2))" 2>/dev/null || echo "?"

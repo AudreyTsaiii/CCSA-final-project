@@ -46,7 +46,7 @@ node_ready() { [[ $(kc get node "$node" -o jsonpath='{.status.conditions[?(@.typ
 node_ready True || die "$node is not Ready"
 
 info "stopping $node; pods on it: $(kc -n "$DEMO_NS" get pods --field-selector "spec.nodeName=$node" -o name | sed 's|pod/drawguess-||' | tr '\n' ' ')"
-prom_query 'vector(1)' >/dev/null # open the Prometheus port-forward before the node goes away
+prom_start || true # open the Prometheus port-forward (in this shell) before the node goes away
 probe_start 30 400
 sleep 5
 

@@ -110,6 +110,29 @@ for b in bad:
 sys.exit(1 if bad else 0)
 EOF
   ok "app images: defaults are the real images; stub knobs only on the stub; both get MODEL_PATH / REDIS_URL / PG* (I4)"
+  # ADR-011: a Deployment that an HPA scales has no `replicas` in its manifest, or every
+  # `helm upgrade` and `helm rollback` sets the count back over the HPA's.
+  for v in "$chart"/values-*.yaml; do
+    render -f "$v" > "$tmp_dir/hpa.yaml"
+    python3 - "$tmp_dir/hpa.yaml" <<'EOF' || die "chart: an HPA-managed Deployment renders replicas with $v (ADR-011)"
+import re, sys
+hpa, replicas = set(), {}
+for doc in open(sys.argv[1]).read().split("\n---\n"):
+    if re.search(r"^kind: HorizontalPodAutoscaler$", doc, re.M):
+        m = re.search(r"^  scaleTargetRef:\n(?:    .*\n)*?    name: (\S+)", doc, re.M)
+        if m:
+            hpa.add(m.group(1))
+    elif re.search(r"^kind: Deployment$", doc, re.M):
+        replicas[re.search(r"^  name: (\S+)$", doc, re.M).group(1)] = bool(re.search(r"^  replicas:", doc, re.M))
+bad = sorted(n for n in hpa if replicas.get(n, False))
+for n in bad:
+    print(f"FAIL {n}: an HPA scales it, but the chart renders replicas", file=sys.stderr)
+if not hpa:
+    print("FAIL no HPA rendered", file=sys.stderr)
+sys.exit(1 if bad or not hpa else 0)
+EOF
+  done
+  ok "HPA-managed Deployments render no replicas: helm upgrade / rollback keep the HPA's count (ADR-011)"
 else
   info "== helm chart: $chart/Chart.yaml not there yet (P2-1), skipped"
 fi
