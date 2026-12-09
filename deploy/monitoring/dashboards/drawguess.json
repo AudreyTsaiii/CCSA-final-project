@@ -208,7 +208,7 @@
       "id": 5,
       "type": "stat",
       "title": "AI queue pending",
-      "description": "AIQueueBacklog fires above 20 for 1 min.",
+      "description": "Snapshots waiting in ai:snapshots (lag + unacked), as the AI workers report it. \"no workers\": no worker runs, AI down (see AI circuit) or the idle profile at 0. A canvas queues a snapshot only when it has none waiting, and paused rooms queue none, so it stays near or below the number of active canvases. AIQueueBacklog fires above 20 for 1 min.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -227,7 +227,9 @@
             "uid": "${datasource}"
           },
           "expr": "max(drawguess_ai_queue_pending{namespace=\"$namespace\"})",
-          "legendFormat": ""
+          "legendFormat": "",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -244,7 +246,8 @@
                 "value": 20
               }
             ]
-          }
+          },
+          "noValue": "no workers"
         },
         "overrides": []
       },
@@ -255,7 +258,7 @@
           ]
         },
         "colorMode": "background",
-        "graphMode": "area"
+        "graphMode": "none"
       }
     },
     {
@@ -504,7 +507,7 @@
       "id": 12,
       "type": "timeseries",
       "title": "AI queue pending",
-      "description": "",
+      "description": "As the AI workers report it: the line stops while no worker runs (AI down, see AI circuit; or the idle profile at 0). The queue does not grow meanwhile: rooms pause while the AI circuit is open and queue no snapshots.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

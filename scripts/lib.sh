@@ -61,6 +61,18 @@ require_tool() {
 kc() { command kubectl --context "$KUBE_CONTEXT" "$@"; }
 hc() { command helm --kube-context "$KUBE_CONTEXT" "$@"; }
 
+# hpa_minimums_ready <namespace>: every HPA's Deployment has at least minReplicas Ready pods.
+# The chart leaves `replicas` to the HPA (ADR-011), so a fresh install starts such a
+# Deployment at 1 pod until the HPA's first pass raises it to its minimum.
+hpa_minimums_ready() {
+  local name min ready
+  while read -r name min; do
+    [[ -n $name ]] || continue
+    ready=$(kc -n "$1" get deploy "$name" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+    ((${ready:-0} >= ${min:-1})) || return 1
+  done < <(kc -n "$1" get hpa -o jsonpath='{range .items[*]}{.spec.scaleTargetRef.name} {.spec.minReplicas}{"\n"}{end}')
+}
+
 # Short git SHA used as the image tag (never `latest`, AGENTS.md rule 6).
 git_sha() { git -C "$REPO_ROOT" rev-parse --short HEAD; }
 

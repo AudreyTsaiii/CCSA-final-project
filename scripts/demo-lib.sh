@@ -5,8 +5,8 @@
 #   demo_metric <key> <value> [unit]  record a measured number
 #   demo_check <name> <true|false> "<detail>"
 #   demo_end                          print the summary, write the JSON, exit 0 iff all checks pass
-# Helpers: now, elapsed, wait_for, deployments_ready, rebalance, probe_start/probe_stop/probe_game,
-#          sampler_start/sampler_stop, prom_query.
+# Helpers: now, elapsed, wait_for, deployments_ready, rebalance, probe_room/probe_start/probe_stop/probe_game,
+#          sampler_start/sampler_stop, prom_start/prom_query.
 #
 # Official vs rehearsal (R4): a run is official only if `scripts/preflight.sh --measure`
 # passes. DEMO_UNOFFICIAL=1 runs anyway and marks the result unofficial (never use it for
@@ -42,10 +42,11 @@ wait_for() {
   done
 }
 
-# True when every Deployment in the namespace has readyReplicas == spec.replicas.
+# True when every Deployment in the namespace has readyReplicas == spec.replicas, and every
+# HPA-managed one at least its minReplicas (ADR-011: a fresh install starts it at 1 pod).
 deployments_ready() {
   kc -n "$DEMO_NS" get deploy -o jsonpath='{range .items[*]}{.status.readyReplicas} {.spec.replicas}{"\n"}{end}' |
-    awk '$1 != $2 { bad = 1 } END { exit bad }'
+    awk '$1 != $2 { bad = 1 } END { exit bad }' && hpa_minimums_ready "$DEMO_NS"
 }
 
 # Spread pods over the zones again (Kubernetes never moves pods back by itself).
@@ -132,6 +133,10 @@ EOF
 }
 
 # --- player probe (tools/probe) ---------------------------------------------------------
+# probe_room: the probe's room prefix for this run (rooms demo<n>-probe-<time>-<i>). The
+# game-server keeps a match's seats for its roster until the match ends or has had nobody for
+# 30 s, so fixed room names played by the previous demo could still be full (room_full).
+probe_room() { echo "demo$DEMO_N-probe-$(date +%s)"; }
 # probe_start <clients> <max seconds>: simulated players through the Ingress, in background.
 probe_start() {
   require_tool node
@@ -139,7 +144,7 @@ probe_start() {
   local host=localhost
   [[ $DEMO_ENV == prod ]] && host=prod.localhost
   node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients "$1" --duration "$2" \
-    > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" &
+    --room "$(probe_room)" > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" &
   DEMO_PROBE_PID=$!
   DEMO_BG_PIDS+=("$DEMO_PROBE_PID")
 }
@@ -211,15 +216,29 @@ sampler_stop() { touch "$DEMO_TMP/sampler.stop"; wait "$DEMO_SAMPLER_PID" 2>/dev
 sampler_min() { awk -v n="$1" '$1 == n { print $2 }' "$DEMO_TMP/sampler.txt"; } # sampler_min <deployment>
 
 # --- Prometheus -------------------------------------------------------------------------
-# prom_query '<PromQL>': first value of an instant query, or "none"; "unavailable" without monitoring.
-prom_query() {
-  if [[ -z ${DEMO_PROM_PID:-} ]]; then
-    kc -n monitoring get svc kps-prometheus >/dev/null 2>&1 || { echo unavailable; return; }
-    kc -n monitoring port-forward --address 127.0.0.1 svc/kps-prometheus 19090:9090 >/dev/null 2>&1 &
-    DEMO_PROM_PID=$!
-    DEMO_BG_PIDS+=("$DEMO_PROM_PID")
-    wait_for 20 curl -fs http://127.0.0.1:19090/-/ready >/dev/null || { echo unavailable; return; }
+# prom_start: port-forward Prometheus for prom_query; 1 without monitoring. Run it in the
+# demo's own shell, not inside $(...), so the EXIT trap gets the pid. kubectl itself is the
+# background job: `kc ... &` would record the pid of a subshell, and killing that left
+# kubectl running after the demo (seen: a forward still up 3 days later). It listens on a
+# free port that kubectl picks, so a leftover forward or a parallel run cannot collide.
+prom_start() {
+  [[ -n ${DEMO_PROM_URL:-} ]] && return 0
+  kc -n monitoring get svc kps-prometheus >/dev/null 2>&1 || return 1
+  if [[ $BASHPID != "$$" ]]; then
+    warn "prom_start in a subshell: its port-forward would outlive the demo; call prom_start first"
+    return 1
   fi
-  curl -s --get http://127.0.0.1:19090/api/v1/query --data-urlencode "query=$1" |
+  command kubectl --context "$KUBE_CONTEXT" -n monitoring port-forward --address 127.0.0.1 \
+    svc/kps-prometheus :9090 > "$DEMO_TMP/prom-pf.log" 2>&1 &
+  DEMO_BG_PIDS+=("$!")
+  wait_for 20 grep -q '^Forwarding from 127' "$DEMO_TMP/prom-pf.log" || return 1
+  DEMO_PROM_URL=http://127.0.0.1:$(sed -nE 's/^Forwarding from 127\.0\.0\.1:([0-9]+) .*/\1/p' "$DEMO_TMP/prom-pf.log" | head -1)
+  wait_for 20 curl -fs "$DEMO_PROM_URL/-/ready" >/dev/null || { DEMO_PROM_URL=; return 1; }
+}
+# prom_query '<PromQL>': first value of an instant query, or "none"; "unavailable" without
+# monitoring. Inside $(...) it needs prom_start (or a prom_query) in the demo's shell first.
+prom_query() {
+  prom_start || { echo unavailable; return; }
+  curl -s --get "$DEMO_PROM_URL/api/v1/query" --data-urlencode "query=$1" |
     python3 -c "import sys, json; r = json.load(sys.stdin)['data']['result']; print(r[0]['value'][1] if r else 'none')"
 }

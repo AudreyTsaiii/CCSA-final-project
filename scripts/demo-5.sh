@@ -22,7 +22,7 @@ if ! at_min; then
   info "waiting for game-server to be back at $hpa_min replicas before starting (up to 7 min)"
   wait_for 420 at_min || die "HPA is not at its minimum; a previous load is still being scaled in"
 fi
-prom_query 'vector(1)' >/dev/null
+prom_start || true # the port-forward, in this shell: later queries run inside $(...)
 
 # Sample the HPA every 5 s while the load runs.
 ( peak=0 first=""

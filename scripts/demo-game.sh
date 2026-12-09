@@ -102,15 +102,15 @@ drill_stop() {
   cp "$DEMO_TMP/drill.json" "$REPO_ROOT/results/demos/drill-last.json" 2>/dev/null || true
 }
 
-# game_probe_start <clients> <max s>: probe_start (demo-lib.sh) in rooms of this run. The
-# game-server keeps a match's seats for its roster until the match ends or has had nobody for
-# 30 s, so the probe's fixed room names, played by the previous demo, can still be full.
+# game_probe_start <clients> <max s>: probe_start (demo-lib.sh) in rooms of this run (probe_room),
+# with a known room size, so PROBE_PREFIX / PROBE_ROOMS name the probe's rooms for
+# probe_rounds_now and probe_rooms_drawing.
 game_probe_start() {
   require_tool node
   npm_install "$REPO_ROOT/tools/probe" >/dev/null
   local host=localhost
   [[ $DEMO_ENV == prod ]] && host=prod.localhost
-  PROBE_PREFIX="demo$DEMO_N-probe-$(date +%s)"
+  PROBE_PREFIX=$(probe_room)
   local room_size=6
   PROBE_ROOMS=$((($1 + room_size - 1) / room_size)) # rooms <prefix>-0.. (probe.js roomOf)
   node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients "$1" --duration "$2" \

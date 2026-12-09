@@ -85,7 +85,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$host:8080/" 
 demo_check "frontend through the Ingress" "$([[ $code == 200 ]] && echo true || echo false)" "GET http://$host:8080/ -> $code"
 npm_install "$REPO_ROOT/tools/probe" >/dev/null
 node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients 10 --duration 10 \
-  > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" || true
+  --room "$(probe_room)" > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" || true
 outages=$(python3 -c "import json; print(json.load(open('$DEMO_TMP/probe.json'))['outages'])" 2>/dev/null || echo "?")
 demo_check "10 players join over /ws and stay connected for 10 s" "$([[ $outages == 0 ]] && echo true || echo false)" "$outages outages"
 probe_game "$DEMO_TMP/probe.json"

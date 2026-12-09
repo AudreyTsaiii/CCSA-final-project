@@ -39,7 +39,7 @@ info "k6: $players players (ramp ${ramp}s, hold ${hold}s) -> ws://$host:8080/ws"
 rc=0
 /usr/bin/time -f '%P %M' -o "$out.time" \
   k6 run --quiet -e "BASE_URL=ws://$host:8080/ws" -e "PLAYERS=$players" -e "RAMP_S=$ramp" -e "HOLD_S=$hold" \
-  -e "SUMMARY_FILE=$out.json" "$REPO_ROOT/loadtest/drawguess.js" > "$out.txt" 2> "$out.log" || rc=$?
+  -e "ROOM_PREFIX=load-$(date +%s)" -e "SUMMARY_FILE=$out.json" "$REPO_ROOT/loadtest/drawguess.js" > "$out.txt" 2> "$out.log" || rc=$?
 
 if [[ -n $restore_limit ]]; then
   # shellcheck disable=SC2086 # two --set arguments

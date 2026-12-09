@@ -30,7 +30,7 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - Never use `docker system prune` or other global cleanup on the shared host (AGENTS.md rule 12).
 
 ## AI unavailable (`AIUnavailable` alert / banner shown to players)
-- **Check:** `kubectl -n <ns> get pods -l app=ai-inference`; `kubectl -n <ns> logs -l app=ai-inference --tail=100`; Grafana panel "AI circuit".
+- **Check:** `kubectl -n <ns> get pods -l app.kubernetes.io/component=ai-inference`; `kubectl -n <ns> logs -l app.kubernetes.io/component=ai-inference --tail=100`; Grafana panel "AI circuit". "AI queue pending" shows "no workers" while no worker runs: the workers report it (D18).
 - **Fix:** if pods are crash-looping after a release → `helm rollback`; if OOMKilled → raise memory limit in values; if KEDA shows 0 replicas in `play` profile → check the ScaledObject and Redis connectivity.
 - **Verify:** `drawguess_ai_circuit_open` returns to 0; players see guesses again.
 
@@ -49,13 +49,15 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - **Fix:** if it started with a release, see "Bad release"; if OOMKilled, raise the memory limit in values; if a dependency is missing, check Redis/PostgreSQL.
 - **Verify:** no restarts for 5 minutes; the alert resolves. (kube-prometheus-stack's own `KubePodCrashLooping` fires only after 15 minutes; ours fires after 2 restarts within 5 minutes.)
 
-## Test an alert with the stub
-- The chart runs the real images since IC2; for these tests run that component on the stub (`--set <component>.image.repository=drawguess/stub`, which also sets `FAKE_METRICS=1`). The stub fakes each alert's input: `scripts/stub-fake.sh game-server 'circuit=1'` (AIUnavailable), `scripts/stub-fake.sh ai-inference 'queue=30'` (AIQueueBacklog), `scripts/stub-fake.sh game-server 'fanoutMs=200'` plus WebSocket traffic (HighFanoutLatency), a Deployment of the stub with `CRASH_AFTER_MS=3000` (PodCrashLooping). Reset with `circuit=0`, `queue=0`, `fanoutMs=auto`.
+## Test an alert
+- **AIUnavailable with the real images:** `kubectl -n <ns> scale deploy/drawguess-ai-inference --replicas=0`. The alert fires after about 45 s; players keep drawing while the round timers pause. Then scale back to the chart's count (`--replicas=2`, or `make deploy`); it resolves about 15 s later. With KEDA installed, pause its ScaledObject first, or KEDA scales the workers back.
+- The other alerts cannot be caused on demand with the real images. AIQueueBacklog needs more than 20 active canvases and slow workers. HighFanoutLatency needs an overloaded game-server. PodCrashLooping needs a crashing container. Test them with the stub instead.
+- **With the stub:** the chart runs the real images since IC2, so run the component under test on the stub (`--set <component>.image.repository=drawguess/stub`, which also sets `FAKE_METRICS=1`). The stub fakes each alert's input: `scripts/stub-fake.sh game-server 'circuit=1'` (AIUnavailable), `scripts/stub-fake.sh ai-inference 'queue=30'` (AIQueueBacklog), `scripts/stub-fake.sh game-server 'fanoutMs=200'` plus WebSocket traffic (HighFanoutLatency), a Deployment of the stub with `CRASH_AFTER_MS=3000` (PodCrashLooping). Reset with `circuit=0`, `queue=0`, `fanoutMs=auto`.
 - Rule logic is unit-tested offline by `make lint` (promtool, `deploy/monitoring/rules-tests/`).
 
 ## Bad release
 - **Check:** `helm history drawguess -n <ns>`; readiness failures in `kubectl describe pod`.
-- **Fix:** `helm rollback drawguess <previous-revision> -n <ns>`.
+- **Fix:** `helm rollback drawguess <previous-revision> -n <ns>`. The game-server keeps the HPA's replica count through the rollback (ADR-011). A rollback to a revision made before ADR-011 still sets its old count.
 - **Verify:** all pods Ready; error rate back to baseline.
 
 ## Open Grafana / Prometheus
@@ -80,6 +82,7 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 ## Deploy or update
 - `make build deploy ENV=dev` (or `ENV=prod`, served at `http://prod.localhost:8080`). The image tag is the git SHA, or `<sha>-dirty-<hash>` when `services/` has uncommitted changes; chart-only edits keep the tag.
 - `deploy` fails with "not built for this tree" when `services/` changed since the last build: run `make build` first.
+- The first deploy of the ADR-011 chart over an older release drops the game-server to 1 pod once. Helm removes the `replicas` the old revision had; the HPA restores 3 within ~15 s, and `make deploy` waits for that. Do it outside a demo, or recreate the cluster.
 - Never `kubectl edit/patch` an object Helm manages: `helm upgrade` leaves the drift in place when the chart did not change. Delete the object and `make deploy` again.
 
 ## Rebalance after a drain, a node coming back or an HPA scale-in

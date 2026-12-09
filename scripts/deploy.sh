@@ -34,6 +34,10 @@ ok "images present: ${refs[*]}"
 
 hc upgrade --install drawguess "$chart" -n "$ns" --create-namespace \
   -f "$values" --set image.tag="$tag" --wait --timeout 5m
+# ADR-011: the HPA owns the replica count. Helm's --wait ends once the pods it knows of are
+# Ready, which on a fresh install is 1 per HPA-managed Deployment; wait for the HPA's minimum.
+for _ in $(seq 120); do hpa_minimums_ready "$ns" && break; sleep 0.5; done
+hpa_minimums_ready "$ns" || die "the HPA did not bring its Deployments to minReplicas Ready within 60 s"
 kc -n "$ns" get pods -o wide
 
 host=$(hc get values drawguess -n "$ns" --all -o json | sed -nE 's/.*"host":"([^"]*)".*/\1/p' | head -1)

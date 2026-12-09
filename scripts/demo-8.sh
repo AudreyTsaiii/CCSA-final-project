@@ -25,10 +25,10 @@ stall=${DEMO_STALL_S:-30}
 docker image inspect "drawguess/stub:$tag" >/dev/null 2>&1 || die "drawguess/stub:$tag is not in local Docker (make build)"
 k3d image import -c "$CLUSTER_NAME" "drawguess/stub:$tag" >/dev/null 2>&1 || die "k3d image import of drawguess/stub:$tag failed"
 
-# Start with the HPA at rest: `helm rollback` puts back the good revision's replica count, so
-# pods the HPA adds while the bad release is out are stopped by the rollback (chart issue, see
-# docs/roadmap.md P3-4). Resting 60 s removes the scaling left over from a previous demo only; a
-# scale-out caused by this demo's own load can still happen.
+# Start with the HPA at rest: a scale-in left over from a previous demo stops game-server pods
+# (and their players reconnect) in the middle of this one; seen once with the wait removed.
+# Resting 60 s removes only that; the demo's own load can still scale out, which a rollback keeps
+# since ADR-011 (no `replicas` in the chart with an HPA).
 wait_for 240 hpa_at_rest 60 || warn "the game-server HPA did not rest at its minimum for 60 s within 240 s"
 ai_ensure
 game_probe_start 30 300
@@ -112,11 +112,11 @@ during=$(probe_outages_between "$t_bad" "$t_rb")
 after=$(probe_outages_between "$t_rb" 99999999999999)
 demo_metric probe_outages_during_bad_release "$during"
 demo_metric probe_outages_after_rollback "$after"
-# "No user-visible errors" covers the rollback too. `helm rollback` re-applies the old revision's
-# replica count over the HPA's: if the HPA scaled out meanwhile, the extra game-server pods are
-# stopped and their players reconnect (chart issue, see docs/roadmap.md P3-4).
+# "No user-visible errors" covers the rollback too. Before ADR-011 `helm rollback` re-applied the
+# old revision's replica count over the HPA's, stopping the pods the HPA had added; a rollback to
+# a revision made before ADR-011 still does. A drop is named in the check's detail.
 demo_check "no probe player saw an outage while the bad release was out" "$([[ $during == 0 ]] && echo true || echo false)" "$during outages in ${stall} s"
-demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages$([[ $rb_from != "$rb_to" ]] && echo "; game-server replicas $rb_from -> $rb_to: the rollback put back the old revision's count over the HPA's")"
+demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages$([[ $rb_from != "$rb_to" ]] && echo "; game-server replicas $rb_from -> $rb_to across the rollback (an HPA scale-in, or a revision from before ADR-011)")"
 probe_server_is_game
 drill_record
 if [[ $GAME_MODE == game ]]; then

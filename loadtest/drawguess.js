@@ -9,7 +9,9 @@
 // Ingress rate limit (D2/D14) are counted separately from other failures.
 //
 // Run through `make loadtest PLAYERS=200` (scripts/loadtest.sh). Env:
-//   BASE_URL (ws://localhost:8080/ws), PLAYERS (200), RAMP_S (30), HOLD_S (120), SUMMARY_FILE.
+//   BASE_URL (ws://localhost:8080/ws), PLAYERS (200), RAMP_S (30), HOLD_S (120), SUMMARY_FILE,
+//   ROOM_PREFIX (load; scripts/loadtest.sh gives each run its own, load-<time>: the game-server
+//   keeps a match's seats for 30 s, so the previous run's rooms could still be full).
 import ws from 'k6/ws';
 import { Counter, Trend } from 'k6/metrics';
 import { sleep } from 'k6';
@@ -19,6 +21,7 @@ const BASE_URL = __ENV.BASE_URL || 'ws://localhost:8080/ws';
 const PLAYERS = Number(__ENV.PLAYERS || 200);
 const RAMP_S = Number(__ENV.RAMP_S || 30);
 const HOLD_S = Number(__ENV.HOLD_S || 120);
+const ROOM_PREFIX = __ENV.ROOM_PREFIX || 'load';
 const DRAW_MS = 2000;
 const PAUSE_MS = 3000;
 const STROKE_EVERY_MS = 100;
@@ -71,7 +74,7 @@ function roomOf(vu) {
   let first = 1;
   for (let r = 0; ; r++) {
     const size = sizes[r % 3];
-    if (vu < first + size) return { room: `load-${r}`, size: Math.min(size, PLAYERS - first + 1) };
+    if (vu < first + size) return { room: `${ROOM_PREFIX}-${r}`, size: Math.min(size, PLAYERS - first + 1) };
     first += size;
   }
 }
