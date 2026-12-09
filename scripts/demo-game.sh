@@ -233,6 +233,24 @@ game_upgrade() {
   hc upgrade drawguess "$GAME_CHART" -n "$DEMO_NS" --reset-then-reuse-values -f "$GAME_CHART/values-$DEMO_ENV.yaml" "$@"
 }
 
+# require_hpa_owns_replicas: stop when the demo's own `helm upgrade` (or demo 8's rollback) would
+# change an HPA's count (D18): a stored revision still sets `replicas` for a Deployment its HPA scales
+# (chart 0.1.0: an upgrade from it deletes the field with players on, down to 1 replica, and a
+# rollback to it sets it again), or the revision the upgrade starts from has a fixed `replicas` for
+# a Deployment the upgrade's own rendering (the chart with the release's values, as game_upgrade)
+# gives an HPA. Used by demos 4, 8.
+require_hpa_owns_replicas() {
+  local revs rendered pinned targets=()
+  revs=$(helm_pinned_revisions drawguess "$DEMO_NS") || die "could not read the release Secrets of drawguess in $DEMO_NS"
+  [[ -z $revs ]] || die "revision(s) $revs of drawguess store replicas for Deployments their HPA scales (D18): run make deploy once (it removes them from the stored manifests), then this demo"
+  rendered=$(hc get values drawguess -n "$DEMO_NS" -o yaml |
+    hc template drawguess "$GAME_CHART" -n "$DEMO_NS" -f - -f "$GAME_CHART/values-$DEMO_ENV.yaml") ||
+    die "could not render the chart with the release's values"
+  mapfile -t targets < <(manifest_hpa_targets <<< "$rendered")
+  pinned=$(hpa_pinned_deploys drawguess "$DEMO_NS" "${targets[@]}") || die "could not read the release history of drawguess in $DEMO_NS"
+  [[ -z $pinned ]] || die "the demo's upgrade would turn the HPA on for $(paste -sd' ' <<< "$pinned") (fixed replicas now, D18): run make deploy first, then this demo"
+}
+
 # gs_replicas: the game-server's wanted replica count now (the HPA's, when it is enabled).
 gs_replicas() { local r; r=$(kc -n "$DEMO_NS" get deploy "$GAME_DEPLOY" -o jsonpath='{.spec.replicas}') || return 1; echo "${r:-?}"; }
 # hpa_at_rest: the game-server HPA (if any) is at its minimum, wants no other count, and last

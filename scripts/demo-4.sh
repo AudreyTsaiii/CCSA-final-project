@@ -13,6 +13,7 @@ source "$(dirname "$0")/demo-game.sh"
 demo_begin 4 "Update during play: helm upgrade to a new image tag"
 wait_for 120 deployments_ready || die "not every Deployment is fully ready after 120 s; fix that first (or: make deploy)"
 game_mode
+require_hpa_owns_replicas
 gs_repo_before=$(kc -n "$DEMO_NS" get deploy "$GAME_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
 gs_repo_before=${gs_repo_before%:*}
 old=$(game_tag)
