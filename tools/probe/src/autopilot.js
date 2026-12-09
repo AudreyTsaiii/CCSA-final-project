@@ -5,7 +5,11 @@
 //   - answer every ping (the server closes a socket it has not heard from for 10 s);
 //   - in the lobby: press ready; the host presses start once every connected player is ready,
 //     both teams have a player, and the room has its expected players (or START_GRACE_MS
-//     passed since the lobby opened, so a short room still plays);
+//     passed since the lobby opened, so a short room still plays). A `players` message that
+//     takes this player's ready away (the server resets everyone's when the match starts, just
+//     before round_start, and when someone switches team) holds the next ready for RESEND_MS:
+//     at a start the round_start follows at once and a ready would only earn match_in_progress;
+//     after a team switch the next message (a ping within 2 s) sends it;
 //   - draw only while the round is drawing and the player has a team (a player who joins
 //     during a match watches until the next one); after `too_large` (the canvas is full while
 //     the timer is paused) clear the team's canvas;
@@ -34,6 +38,7 @@ export function createPlayer({ playerId, nextCid, roomSize = ROOM_SIZE, now = Da
     players: [],
     lobbySince: now,
     lastReadyAt: -Infinity,
+    readyHoldUntil: -Infinity,
     lastStartAt: -Infinity,
     lastClearAt: -Infinity,
     clears: 0,
@@ -46,7 +51,7 @@ export function createPlayer({ playerId, nextCid, roomSize = ROOM_SIZE, now = Da
     const out = [];
     if (s.phase !== 'waiting') return out;
     const me = s.players.find((p) => p.playerId === playerId);
-    if (me && !me.ready && t - s.lastReadyAt >= RESEND_MS) {
+    if (me && !me.ready && t >= s.readyHoldUntil && t - s.lastReadyAt >= RESEND_MS) {
       s.lastReadyAt = t;
       out.push({ type: 'ready', ready: true });
     }
@@ -63,10 +68,12 @@ export function createPlayer({ playerId, nextCid, roomSize = ROOM_SIZE, now = Da
     return out;
   }
 
-  function setPlayers(players) {
+  function setPlayers(players, t) {
+    const before = s.players.find((p) => p.playerId === playerId);
     s.players = players;
     const me = players.find((p) => p.playerId === playerId);
     if (me) s.team = me.team;
+    if (s.phase === 'waiting' && before && before.ready && me && !me.ready) s.readyHoldUntil = t + RESEND_MS;
   }
 
   return {
@@ -95,7 +102,7 @@ export function createPlayer({ playerId, nextCid, roomSize = ROOM_SIZE, now = Da
           break;
         case 'players':
           s.hostId = msg.hostId;
-          setPlayers(msg.players || []);
+          setPlayers(msg.players || [], t);
           break;
         case 'round_start':
           if (msg.matchRound === 1) s.matchStarts += 1;
@@ -110,6 +117,7 @@ export function createPlayer({ playerId, nextCid, roomSize = ROOM_SIZE, now = Da
           // just before, still listing the last ready state).
           s.phase = 'waiting';
           s.lobbySince = t;
+          s.readyHoldUntil = -Infinity; // a real lobby: ready again right away
           s.players = s.players.map((p) => ({ ...p, ready: false }));
           break;
         case 'error':

@@ -101,3 +101,22 @@ test('too_large while drawing: clear the canvas (once per second), with a fresh 
   assert.deepEqual(pl.onMessage({ type: 'error', code: 'too_large', message: 'm' }, 200), []);
   assert.deepEqual(pl.state.errors, { too_large: 2 });
 });
+
+test('match start: the players reset that comes just before round_start sends no ready', () => {
+  // The game-server resets everyone's ready and publishes players, then round_start (store.ts).
+  const pl = player({ roomSize: 2 });
+  pl.onMessage(state('waiting', 'a', [p(ME, 'a', true), p(OTHER, 'b', true)], OTHER), 0);
+  assert.deepEqual(pl.onMessage({ type: 'players', players: [p(ME, 'a', false), p(OTHER, 'b', false)], hostId: OTHER }, 100), []);
+  pl.onMessage({ type: 'round_start', round: 1, matchRound: 1, matchRounds: 5, word: 'cat', durationMs: 35000, aiDelayMs: 5000 }, 101);
+  assert.equal(pl.canDraw(), true);
+  assert.deepEqual(pl.onMessage({ type: 'ping', t: 1 }, 100 + RESEND_MS), [{ type: 'pong', t: 1 }], 'no ready during the match');
+});
+
+test('a team switch resets ready: ready again once the hold is over', () => {
+  const pl = player({ roomSize: 3 });
+  pl.onMessage(state('waiting', 'a', [p(ME, 'a', true), p(OTHER, 'b', true)], OTHER), 0);
+  // Someone switched team: everyone's ready is false, and no round_start follows.
+  assert.deepEqual(pl.onMessage({ type: 'players', players: [p(ME, 'a', false), p(OTHER, 'a', false)], hostId: OTHER }, 100), []);
+  assert.deepEqual(pl.onMessage({ type: 'ping', t: 1 }, 100 + RESEND_MS - 1), [{ type: 'pong', t: 1 }]);
+  assert.deepEqual(pl.onMessage({ type: 'ping', t: 2 }, 100 + RESEND_MS), [{ type: 'pong', t: 2 }, { type: 'ready', ready: true }]);
+});

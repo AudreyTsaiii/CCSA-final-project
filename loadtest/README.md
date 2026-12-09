@@ -18,7 +18,7 @@ make demo-5                                   # the same load plus HPA and laten
 - `ping` gets a `pong` (the game-server closes a socket it has not heard from for 10 s). `reconnect` closes the socket, and the next k6 iteration reconnects after 0–500 ms.
 - The script uses the legacy `k6/ws` module because it exposes the handshake status, so 429s (rate limit) are counted apart from other connect failures.
 
-Thresholds (k6 exits non-zero when one fails): 0 connect failures, 0 HTTP 429, `stroke_rtt` p99 < 150 ms, and no `unsupported_protocol` / `room_full` / `bad_message` from the server (`server_errors`, tagged by code; the summary also counts `matches_started`). G4's official latency is the **server-side** fan-out p99 from Prometheus, which demo 5 checks; `stroke_rtt` adds network and queueing.
+Thresholds (k6 exits non-zero when one fails): 0 connect failures, 0 HTTP 429, `stroke_rtt` p99 < 150 ms, and no `unsupported_protocol` / `room_full` / `bad_message` from the server (`server_errors`, tagged by code; the other codes have thresholds that always pass, only so the summary lists every code that happened, e.g. `server errors 2 (not_drawing 2)`; demo 5 records them as `k6_server_errors_by_code`). The summary also counts `matches_started`. G4's official latency is the **server-side** fan-out p99 from Prometheus, which demo 5 checks; `stroke_rtt` adds network and queueing.
 
 ## Results
 

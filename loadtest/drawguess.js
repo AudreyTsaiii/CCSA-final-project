@@ -31,6 +31,8 @@ const strokesAcked = new Counter('strokes_acked');
 const strokeRtt = new Trend('stroke_rtt', true);
 const matchStarts = new Counter('matches_started');
 const serverErrors = new Counter('server_errors'); // tagged with the error code
+// contracts/ws-protocol.schema.json error codes besides the three that fail the run.
+const OTHER_ERROR_CODES = ['not_joined', 'too_large', 'rate_limited', 'not_drawing', 'not_host', 'not_ready', 'team_full', 'match_in_progress'];
 
 export const options = {
   scenarios: {
@@ -55,6 +57,9 @@ export const options = {
     'server_errors{code:unsupported_protocol}': ['count==0'],
     'server_errors{code:room_full}': ['count==0'],
     'server_errors{code:bad_message}': ['count==0'],
+    // The other codes may happen in a race now and then (a stroke in flight when the round
+    // ends: not_drawing); these always pass and are here so the summary lists each code.
+    ...Object.fromEntries(OTHER_ERROR_CODES.map((c) => [`server_errors{code:${c}}`, ['count>=0']])),
   },
   summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)', 'max'],
 };
@@ -131,13 +136,22 @@ export default function () {
   }
 }
 
+// " (code n, ...)" for the codes that happened, from the per-code submetrics above.
+function byCode(data) {
+  const seen = Object.keys(data.metrics)
+    .map((k) => [k.match(/^server_errors\{code:([a-z_]+)\}$/), data.metrics[k].values.count])
+    .filter(([match, n]) => match && n > 0)
+    .map(([match, n]) => `${match[1]} ${n}`);
+  return seen.length ? ` (${seen.join(', ')})` : '';
+}
+
 export function handleSummary(data) {
   const m = (name, stat) => (data.metrics[name] && data.metrics[name].values[stat]) || 0;
   const lines = [
     `players ${PLAYERS} (ramp ${RAMP_S}s, hold ${HOLD_S}s) against ${BASE_URL}`,
     `ws sessions ${m('ws_sessions', 'count')}, connect failures ${m('ws_connect_failed', 'count')}, HTTP 429 ${m('http_429', 'count')}, reconnects ${m('ws_reconnects', 'count')}`,
     `strokes sent ${m('strokes_sent', 'count')}, acknowledged ${m('strokes_acked', 'count')} (${m('strokes_sent', 'rate').toFixed(0)}/s)`,
-    `matches started ${m('matches_started', 'count')} (one per room and player), server errors ${m('server_errors', 'count')}`,
+    `matches started ${m('matches_started', 'count')} (one per room and player), server errors ${m('server_errors', 'count')}${byCode(data)}`,
     `stroke round trip ms: p50 ${m('stroke_rtt', 'p(50)').toFixed(1)}, p95 ${m('stroke_rtt', 'p(95)').toFixed(1)}, p99 ${m('stroke_rtt', 'p(99)').toFixed(1)}, max ${m('stroke_rtt', 'max').toFixed(1)}`,
   ];
   const out = { stdout: `${lines.join('\n')}\n` };

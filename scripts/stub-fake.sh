@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Set the stub's fake metrics on EVERY pod of a component (each pod keeps its own values,
 # and a Service would hit only one of them). For KEDA (I5) and alert (P3-2) tests while
-# the component still runs the stub image with FAKE_METRICS=1.
+# the component runs the stub image (the chart defaults are the real images since IC2: deploy
+# with --set <component>.image.repository=drawguess/stub; stubEnv then adds FAKE_METRICS=1).
 #   scripts/stub-fake.sh game-server 'rooms=40'          (activeCanvases follows: 80)
 #   scripts/stub-fake.sh game-server 'canvases=10'
 #   scripts/stub-fake.sh game-server 'circuit=1'

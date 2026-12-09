@@ -11,7 +11,7 @@ make build deploy ENV=prod    # namespace drawguess-prod, http://prod.localhost:
 
 ## App services (P2-2)
 
-`frontend`, `game-server`, `ai-inference`: one Deployment + ClusterIP Service each (`drawguess-<component>`, port 80 → 8080), all on `drawguess/stub` until their owner switches `<component>.image.repository` to `drawguess/<component>`.
+`frontend`, `game-server`, `ai-inference`: one Deployment + ClusterIP Service each (`drawguess-<component>`, port 80 → 8080), each on its real image `drawguess/<component>` (since IC2, 2026-12-08; `make lint` checks the defaults). `--set <component>.image.repository=drawguess/stub` runs the placeholder instead, with its `stubEnv` knobs (`FAKE_METRICS`, ...).
 
 | Setting | Value | Why |
 |---|---|---|

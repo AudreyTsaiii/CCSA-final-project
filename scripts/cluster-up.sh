@@ -4,6 +4,7 @@
 #   2. ensure the Docker Hub pull-through cache registry is running (R2)
 #   3. create the cluster (loopback-only ports unless EXPOSE=1, R5)
 #   4. wait until nodes and the bundled k3s add-ons are ready
+#   5. CoreDNS on 2 nodes with the 15 s node-failure toleration (scripts/coredns-ha.sh, D16)
 # Env: EXPOSE=1                       bind ingress 8080/8443 on 0.0.0.0 (live demo with phones)
 #      DOCKERHUB_USERNAME / DOCKERHUB_TOKEN   optional: authenticated pulls for the cache
 source "$(dirname "$0")/lib.sh"
@@ -66,6 +67,7 @@ for _ in $(seq 60); do
 done
 kc -n kube-system wait --for=condition=Available deploy --all --timeout=300s >/dev/null
 
+"$REPO_ROOT/scripts/coredns-ha.sh"
 ok "cluster $CLUSTER_NAME ready (context $KUBE_CONTEXT)"
 kc get nodes -L topology.kubernetes.io/zone
 if [[ $EXPOSE == 1 ]]; then

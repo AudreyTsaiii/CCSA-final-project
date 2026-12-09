@@ -108,6 +108,7 @@ All room keys get a TTL (e.g. 2 h) refreshed on activity so abandoned rooms disa
 | PodDisruptionBudget | game-server (`minAvailable: 2`), ai-inference (`minAvailable: 1`), frontend (`minAvailable: 1`) | `unhealthyPodEvictionPolicy: AlwaysAllow`; the chart fails to render a PDB that would block every eviction (ADR-009) |
 | ServiceMonitor | game-server, ai-inference | scraped by Prometheus |
 | PrometheusRule | alerts | see `goals.md` G5 |
+| CoreDNS (k3s add-on, not in the chart) | cluster DNS for every Service name | 2 replicas, one per node; node-failure toleration 15 s; set by `scripts/coredns-ha.sh` (ADR-010, D16) |
 
 ## 8. Metrics (Prometheus names)
 

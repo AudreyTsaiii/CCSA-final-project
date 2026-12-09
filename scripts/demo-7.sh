@@ -12,6 +12,7 @@ node=${DEMO_NODE:-k3d-${CLUSTER_NAME}-agent-0}
 [[ $node == *-agent-* ]] || die "D13: drain agent nodes only; Redis/PostgreSQL live on the server node"
 kc get node "$node" >/dev/null || die "no node $node"
 deployments_ready || die "not every Deployment is fully ready; fix that first (or: make deploy)"
+"$REPO_ROOT/scripts/coredns-ha.sh" || die "CoreDNS would not survive the drain (D16)"
 
 # The budgets to respect, straight from the cluster.
 declare -A pdb_min=()

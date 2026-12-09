@@ -7,7 +7,7 @@ How to pick work (people and agents): take the first unchecked task **in your la
 Cross-cutting items are tagged inside the tasks that own them:
 
 - **R1–R7** host-environment risks, see `docs/host-environment.md`.
-- **D1–D15** demo pitfalls: designs or defaults that would make a demo scenario fail or mismeasure.
+- **D1–D17** demo pitfalls: designs or defaults that would make a demo scenario fail or mismeasure.
 
 | # | Pitfall | Demo | Owner tasks |
 |---|---|---|---|
@@ -26,6 +26,8 @@ Cross-cutting items are tagged inside the tasks that own them:
 | D13 | `local-path` volumes are tied to one node: draining or losing the node that holds Redis/PostgreSQL leaves them `Pending` and stops the game | 7, 10 | P2-1, P3-4 |
 | D14 | Behind k3d's load balancer Traefik sees one source IP per k3d node, not per player: a per-IP rate limit is really a shared limit of about nodes × average | 5 | P2-2, P1-2, P3-3 |
 | D15 | For ~45 s after a node dies its pods stay in the endpoints, and k3d's load balancer still routes some connections through the dead node: new connections hang, and some open WebSockets go silent without a close event | 10, 2 | P2-2, P1-2, P1-4 |
+| D16 | k3s runs one CoreDNS replica that stays on a dead node for the default 300 s: no pod can resolve a Service name meanwhile, so replacements never reach Redis/PostgreSQL and stay unready (open connections keep working) | 10, 7 | P0-2, P3-4 |
+| D17 | Zone spread drifts: topology spread applies only when a pod is scheduled, and an HPA scale-in deletes pods without looking at zones (seen: 2-1-0 game-servers). A node failure then takes out more than its share of players | 10, 2 | P3-4 |
 
 ---
 
@@ -38,6 +40,7 @@ Cross-cutting items are tagged inside the tasks that own them:
   - Human note: on a new host run `make preflight` first; if inotify FAILs, run `make host-sysctl` (sudo).
 
 - [x] **P0-2 Local cluster** · Owner: C
+  - D16 (2026-12-08): `cluster-up` runs `scripts/coredns-ha.sh` (CoreDNS 2 replicas, one per node by k3s' own spread, node-failure toleration 15 s like D9); `make deploy` and demos 7 / 10 run it too (idempotent), in case k3s re-applies its add-on manifest. ADR-010.
   - `scripts/cluster-up.sh` creates the cluster from `deploy/k3d/cluster.yaml`.
   - Host safeguards (`docs/host-environment.md`):
     - R6: API server on `127.0.0.1:6550`; TLS on 8443, never host 80/443/6443.
@@ -173,6 +176,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - R3: Compose serves the game on **8081** (so it can run next to k3d on 8080) and does not publish Redis/PostgreSQL, or publishes them only as `127.0.0.1:16379` / `127.0.0.1:15432`.
   - Acceptance: `docker compose up` gives a fully playable game at `http://localhost:8081`; `docker run --rm <image> id -u` is not 0 for every image.
   - B (2026-12-08): `services/frontend/Dockerfile` (Vite build → nginx, `nginx.conf`) and `services/ai-inference/Dockerfile` (uv venv + `model.onnx` from the `model-v1` release, sha256-checked). Checked without Docker: `npm run build`, and the worker's `uv sync --locked --no-dev --no-editable` run from the venv alone (model loaded, `/healthz` 200, `/readyz` 503 without Redis). **Not yet built as images** (no Docker access on B's host); the chart still uses the stub image for both (C switches it).
+  - C (2026-12-08, after PR #3): `MODEL_URL` points at this repo's `model-v1` release (same sha256). `make build` at 22fa618 built all four images, each running as uid 1000 (ai-inference 304 MB, game-server 179 MB, frontend 68.5 MB, stub 172 MB); the chart's defaults are now the three real images (IC2 below). Compose (`docker-compose.yml`) is still to do, so the task stays open.
 
 **IC1 — integration checkpoint:** Compose runs the real game-server, AI worker and frontend; a full round can be played. Not blocking: lanes keep using fakes for parts that are not real yet.
 
@@ -280,6 +284,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - The demo-7 script itself (`scripts/demo-7.sh`) is part of P3-4.
 
 **IC2 — integration checkpoint:** the real images run in k3d; all pods Ready; a round is playable through the Ingress.
+- Reached 2026-12-08 (C, images at 22fa618, `make deploy ENV=dev` on the running cluster): every pod Ready within 9.5 s of the upgrade; no `FAKE_*` variable on the real images. The probe through the Ingress (6 players, one room, 95 s): one match started, 3 rounds started per player, every finished round ended (`unended` 0), 504 / 504 strokes acked, no error, no outage. The two real workers read 138 snapshots, 69 each, 10.8 ms per inference on average, none dead-lettered, lag 0. On start-up the game-server's AI breaker opened for 0.3 s (the stub workers were gone, the new ones not yet beating), as P2-5a intends.
 
 ## Phase 3 — Operations & evidence
 
@@ -303,7 +308,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Fixed on the way: node-exporter's `hwmon` and `thermal_zone` collectors took ~25 s per scrape on the lab host, so every scrape timed out and `TargetDown` fired. Both are disabled; scrapes now take 0.05 s.
   - Human notes:
     - Order: `make monitoring` before `make deploy`; otherwise run `make deploy` again so the ServiceMonitors are created.
-    - When switching a component to its real image, remove `FAKE_METRICS` from its values `env`.
+    - The stub's `FAKE_METRICS` is in `stubEnv`, so it applies only while a component runs the stub (the defaults are the real images since IC2); alert tests that need `/fake` run that component on the stub (`--set <component>.image.repository=drawguess/stub`).
 
 - [x] **P3-2 Alerts** · Owner: C (rule thresholds with B) · Needs: P3-1
   - PrometheusRules from `goals.md` G5.
@@ -363,6 +368,11 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - Found by demo 8: `helm rollback` re-applies the old revision's `replicas` over the HPA's count. In an earlier rehearsal the HPA had scaled the game-server to 6 meanwhile, so the rollback stopped 2 healthy pods and 15 probe players reconnected (within 475 ms, after `reconnect`); demo 8 fails then ("no probe player saw an outage after the rollback"). For C to decide in the chart: omitting `replicas` is not the fix (its template notes the Deployment would drop to 1).
     - Found on the way: with the fake AI behind a port-forward, its heartbeat stopped between two demos long enough to open the game-server's AI breaker; two runs then reported 4 rounds that ended more than 3 s late (all rooms at once: paused timers). The demos now wait 3 s after the heartbeat is back and record `ai_breaker_opened` and `drill_late_rounds`. A worker in the cluster (ai-inference real image) removes this. Also: a port-forward started as `kc ... &` leaves kubectl running after the demo (the recorded pid is the function's subshell, not kubectl), so the next run finds the port taken; the demos start `command kubectl` directly (C's `prom_query` has the same pattern).
     - Official runs (≥ 3, `make preflight-measure` passing) are still to do, from a commit, on the measurement machine (P3-5).
+  - Progress (C, 2026-12-08): demos **1, 5, 7, 10 with the real images** (IC2, images at 76c3e26, the real AI workers; rehearsals: a VirtualBox VM and load average 3–5 on the host, so `preflight-measure` failed).
+    - **Demo 1** (`DEMO_RESET=1`): 9/9; `make deploy` 17.0 s; Ready order frontend (2 s) > PostgreSQL / Redis (8 s) > ai-inference (12 s) > game-server (17 s); the 10 probe players all played.
+    - **Demo 5** (200 players): 6/6 both runs; 617–619 strokes/s; HPA 3 → 8 (first scale-out 36–61 s); server fan-out p99 29.1 / 35.9 ms, client round trip p99 47 / 49 ms; back to 3 replicas 102.3 / 93.2 s after the load. The first run had 42 server errors, all `match_in_progress`: at a match start the game-server resets everyone's ready and publishes `players` just before `round_start`, and the autopilot answered that `players` with a `ready`. Fixed (the autopilot holds its ready for 1 s after a `players` takes it away; `match_end` releases it; 2 unit tests, and the probe's fake game now sends `players` before `round_start` like the game-server). Second run: 0 `match_in_progress`, 21 `not_drawing` (strokes in flight when a round ends, out of ~100 000). k6 now lists every error code (`k6_server_errors_by_code`).
+    - **Demo 7**: 8/8; drain 7.8 s, no PDB refusal; 8 players moved, reconnect ≤ 471 ms.
+    - **Demo 10**: the first run failed 4/6: the stopped node held the only CoreDNS replica, so the replacement pods could not resolve `drawguess-redis`, stayed unready, and the Deployments were not back after 288 s (D16; the stub's `/readyz` checks nothing, so stub rehearsals never saw it). Fixed by ADR-010 (`scripts/coredns-ha.sh`). Demo 10 now stops, by default, an agent with a game-server and a CoreDNS replica (`coredns_on_stopped_node`). The next run recovered in 64.8 s but failed "reconnect < 5 s" (12.3 s): the game-servers stood 2-1-0 after an HPA scale-in, so the stopped node held 2 of 3 (D17). Demo 10 now rebalances first when the spread is uneven (`rebalanced_before`). Last run: 6/6; CoreDNS and 1 of 3 game-servers on the stopped node; NotReady 44.1 s, all Deployments full again at **62.3 s**; 15 players affected, reconnect ≤ 3.9 s after detection (gap ≤ 7.9 s); the AI circuit never opened.
   - Human note: G2's "reconnect < 5 s" is measured from detecting the failure. On a silently dead path the player sees up to ~5 s more (the heartbeat timeout). Present both numbers; a 4 s silence timeout would shorten it at the risk of false reconnects.
 
 **IC3 — integration checkpoint:** all 10 demos pass on a fresh cluster on the measurement machine; recording numbers starts.

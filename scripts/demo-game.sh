@@ -17,8 +17,9 @@
 #                           repository; plain --reuse-values would miss new chart defaults); back to a
 #                           clean release: make deploy
 #   game_on_exit <command>  restore step run on exit (also on failure), before the framework's cleanup
-# In stub mode (the chart still runs drawguess/stub for the game-server) the drill and the Redis
-# counters mean nothing: their checks are recorded as skipped metrics, never as a PASS.
+# In stub mode (the game-server runs drawguess/stub, e.g. deployed with
+# --set gameServer.image.repository=drawguess/stub) the drill and the Redis counters mean
+# nothing: their checks are recorded as skipped metrics, never as a PASS.
 GAME_CHART="$REPO_ROOT/deploy/helm/drawguess"
 GAME_DEPLOY=drawguess-game-server
 # shellcheck disable=SC2034 # used by the demo scripts
