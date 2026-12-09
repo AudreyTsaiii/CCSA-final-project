@@ -14,7 +14,6 @@ source "$(dirname "$0")/demo-game.sh"
 demo_begin 8 "Bad release + helm rollback"
 wait_for 120 deployments_ready || die "not every Deployment is fully ready after 120 s; fix that first (or: make deploy)"
 game_mode
-require_hpa_owns_replicas
 [[ $GAME_MODE == game ]] || warn "the game-server is the stub already: the bad release differs only by FAIL_READY"
 tag=$(game_tag)
 kc -n "$DEMO_NS" rollout status deploy/"$GAME_DEPLOY" --timeout=120s >/dev/null || die "the game-server rollout is not complete (a bad release left over?)"
@@ -26,11 +25,10 @@ stall=${DEMO_STALL_S:-30}
 docker image inspect "drawguess/stub:$tag" >/dev/null 2>&1 || die "drawguess/stub:$tag is not in local Docker (make build)"
 k3d image import -c "$CLUSTER_NAME" "drawguess/stub:$tag" >/dev/null 2>&1 || die "k3d image import of drawguess/stub:$tag failed"
 
-# Start with the HPA at rest at its minimum: a scale-in left over from a previous demo stops
-# game-server pods and their players reconnect (seen without this wait: started at 6, 3 at the
-# bad release, 15 probe outages "while the bad release was out", all `server-reconnect`;
-# presumably that scale-in, its time was not recorded). The
-# rollback itself keeps the HPA's count (D18).
+# Start with the HPA at rest: `helm rollback` puts back the good revision's replica count, so
+# pods the HPA adds while the bad release is out are stopped by the rollback (chart issue, see
+# docs/roadmap.md P3-4). Resting 60 s removes the scaling left over from a previous demo only; a
+# scale-out caused by this demo's own load can still happen.
 wait_for 240 hpa_at_rest 60 || warn "the game-server HPA did not rest at its minimum for 60 s within 240 s"
 ai_ensure
 game_probe_start 30 300
@@ -114,11 +112,11 @@ during=$(probe_outages_between "$t_bad" "$t_rb")
 after=$(probe_outages_between "$t_rb" 99999999999999)
 demo_metric probe_outages_during_bad_release "$during"
 demo_metric probe_outages_after_rollback "$after"
-# "No user-visible errors" covers the rollback too. Fewer game-server replicas after the rollback
-# than before mean pods were stopped: an HPA scale-in, or a rollback to a revision that sets
-# `replicas` (D18; require_hpa_owns_replicas refuses to start on such a revision).
+# "No user-visible errors" covers the rollback too. `helm rollback` re-applies the old revision's
+# replica count over the HPA's: if the HPA scaled out meanwhile, the extra game-server pods are
+# stopped and their players reconnect (chart issue, see docs/roadmap.md P3-4).
 demo_check "no probe player saw an outage while the bad release was out" "$([[ $during == 0 ]] && echo true || echo false)" "$during outages in ${stall} s"
-demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages$([[ $rb_from =~ ^[0-9]+$ && $rb_to =~ ^[0-9]+$ && $rb_to -lt $rb_from ]] && echo "; game-server replicas $rb_from -> $rb_to across the rollback (an HPA scale-in, or D18)")"
+demo_check "no probe player saw an outage after the rollback" "$([[ $after == 0 ]] && echo true || echo false)" "$after outages$([[ $rb_from != "$rb_to" ]] && echo "; game-server replicas $rb_from -> $rb_to: the rollback put back the old revision's count over the HPA's")"
 probe_server_is_game
 drill_record
 if [[ $GAME_MODE == game ]]; then

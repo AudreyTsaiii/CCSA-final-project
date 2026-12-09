@@ -9,20 +9,11 @@
 {{- $name := printf "%s-%s" (include "drawguess.fullname" $ctx) $component -}}
 {{- $tag := required "image.tag is required: `make deploy` sets it to the git SHA used by `make build`" $ctx.Values.image.tag -}}
 {{- $hpa := and $c.autoscaling $c.autoscaling.enabled -}}
-{{- /* With an HPA, no `replicas`: the HPA alone owns the count. Any number in the manifest is
-       applied again over the HPA's: a fixed one on every `helm upgrade` (e.g. 8 -> 3 mid load
-       test), and even the live count read at render time on `helm rollback`, which re-applies
-       the stored manifest (6 -> 3 in demo 8, stopping the extra pods and their players).
-       A new install creates the Deployment with 1 replica; the HPA's first sync raises it to
-       minReplicas, without metrics (k3d: 3 before `helm --wait` returned; `make deploy` also waits
-       for it). Upgrades and rollbacks between revisions without the field leave the count alone
-       (k3d: 5 stays 5 on upgrade, 6 stays 6 on rollback). A stored revision of chart 0.1.0 still
-       has the field next to its HPA: an upgrade from it deletes it (down to 1 until the HPA's next
-       sync, k3d: 5 -> 1 for ~10 s) and a rollback to it sets it again, so `make deploy` first
-       removes it from every such stored revision (scripts/lib.sh helm_unpin_replicas), and demos
-       4 and 8 refuse to start while one is left (D18). Turning the HPA on for a release that had
-       it off still drops to 1 until the new HPA's first sync (`make deploy` stops unless
-       D18_ALLOW_DROP=1). */ -}}
+{{- /* With an HPA, render the replica count that is live right now (or minReplicas on first
+       install). A fixed number would reset the HPA's count on every `helm upgrade` (e.g. 8 -> 3
+       mid load test); omitting the field is worse: Helm then deletes it from the live object
+       and the Deployment drops to 1 replica (seen on k3d). */ -}}
+{{- $existing := lookup "apps/v1" "Deployment" $ctx.Release.Namespace $name -}}
 {{- if $c.enabled }}
 apiVersion: v1
 kind: Service
@@ -50,6 +41,10 @@ metadata:
 spec:
   {{- if not $hpa }}
   replicas: {{ $c.replicas }}
+  {{- else if and $existing $existing.spec $existing.spec.replicas }}
+  replicas: {{ $existing.spec.replicas }}
+  {{- else }}
+  replicas: {{ $c.autoscaling.minReplicas }}
   {{- end }}
   revisionHistoryLimit: 5
   strategy:
