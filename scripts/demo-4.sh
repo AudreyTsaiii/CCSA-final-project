@@ -13,6 +13,8 @@ source "$(dirname "$0")/demo-game.sh"
 demo_begin 4 "Update during play: helm upgrade to a new image tag"
 wait_for 120 deployments_ready || die "not every Deployment is fully ready after 120 s; fix that first (or: make deploy)"
 game_mode
+gs_repo_before=$(kc -n "$DEMO_NS" get deploy "$GAME_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
+gs_repo_before=${gs_repo_before%:*}
 old=$(game_tag)
 [[ -n $old ]] || die "no version label on $GAME_DEPLOY"
 new="${old%%-u*}-u$(date +%s)"
@@ -36,6 +38,8 @@ ai_ensure
 game_probe_start 30 400
 drill_start 4 4 400
 wait_drawing
+# the probe's rooms too, so every probe player has a round running through the upgrade
+if [[ $GAME_MODE == game ]]; then wait_for 60 _probe_all_drawing || warn "not every probe room is in a running round"; fi
 sleep 5 # everyone joined: a room the probe left last time may count once on its first join
 count() { local c; c=$(redis_cli GET stats:rounds_interrupted); echo "${c:-0}"; }
 if [[ $GAME_MODE == game ]]; then
@@ -51,7 +55,10 @@ t0=$(now)
 if game_upgrade --set image.tag="$new" --wait --timeout 5m > "$DEMO_TMP/upgrade.log" 2>&1; then upgraded=true; else upgraded=false; fi
 for d in $(kc -n "$DEMO_NS" get deploy -o name); do kc -n "$DEMO_NS" rollout status "$d" --timeout=180s >/dev/null || upgraded=false; done
 upgrade_s=$(elapsed "$t0")
-wait_rounds_over "$(drill_rounds_now)" # the rounds running after the rollout have ended (checked)
+gs_repo_after=$(kc -n "$DEMO_NS" get deploy "$GAME_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
+gs_repo_after=${gs_repo_after%:*}
+# the rounds running after the rollout have ended, the probe's rooms too (checked)
+wait_rounds_over "$(drill_rounds_now && probe_rounds_now)"
 probe_stop
 drill_stop
 game_sampler_stop
@@ -63,6 +70,8 @@ stale=$(kc -n "$DEMO_NS" get pods -l app.kubernetes.io/instance=drawguess --fiel
   -o jsonpath='{range .items[*]}{.metadata.ownerReferences[0].kind}|{.metadata.labels.app\.kubernetes\.io/version}|{.metadata.deletionTimestamp}{"\n"}{end}' |
   awk -F'|' -v t="$new" '$1 == "ReplicaSet" && $2 != t && $3 == ""' | wc -l) # (terminating pods excluded)
 demo_check "every running pod is the new version" "$([[ $stale == 0 ]] && echo true || echo false)" "$stale pods not on $new"
+# same code, new tag: the upgrade must not swap the game-server image (e.g. to the stub)
+demo_check "game-server image repository unchanged" "$([[ $gs_repo_after == "$gs_repo_before" ]] && echo true || echo false)" "$gs_repo_before -> $gs_repo_after"
 for d in $(kc -n "$DEMO_NS" get deploy -o jsonpath='{.items[*].metadata.name}'); do
   gap=$(game_sampler_short "$d")
   demo_metric "max_short_${d#drawguess-}" "${gap:-?}"
@@ -80,8 +89,26 @@ if [[ $GAME_MODE == game ]]; then
   demo_metric prom_rounds_interrupted_increase "$(cat "$DEMO_TMP/prom.txt")"
   demo_check "rounds_interrupted unchanged" "$([[ $after == "$base" ]] && echo true || echo false)" "Redis stats:rounds_interrupted $base -> $after"
   drill_record
+  demo_check "rounds running after the rollout ended within 75 s" "${ROUNDS_OVER:-false}" "drill and probe rooms"
   demo_check "rounds were running during the rollout" "$([[ ${drawing:-0} -gt 0 && ${DRILL_ROUNDS_ENDED:-0} -gt 0 ]] && echo true || echo false)" \
     "${drawing:-0} drill rooms drawing at the upgrade, ${DRILL_ROUNDS_ENDED:-0} rounds ended"
+  # D6 from the players' side: every round a probe player saw start also ended for it (round_end,
+  # or the state after a reconnect). The round still drawing at the probe's stop is not counted, so
+  # the probe's rooms were waited for above; the rounds ended, summed over the players, must be at
+  # least one per player (one per player when every probe room was drawing at the upgrade).
+  pr=$(python3 - "$DEMO_TMP/probe.json" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+r = s.get("rounds") or {}
+n = lambda k, dflt=0: dflt if r.get(k) is None else int(r[k])
+d = ",".join(f"c{x['client']}:r{x['round']}" for x in (r.get("unendedDetail") or [])[:5]) or "-"
+print(int(s.get("clients") or 0), n("started"), n("ended"), n("endedFromState"), n("unended", -1), d)
+EOF
+  ) || pr="0 0 0 0 -1 -"
+  read -r pr_clients pr_started pr_ended pr_state pr_unended pr_detail <<< "$pr"
+  demo_check "every round a probe player saw start also ended" \
+    "$([[ $pr_unended == 0 && $pr_clients -gt 0 && $pr_ended -ge $pr_clients ]] && echo true || echo false)" \
+    "$pr_unended unended, $pr_ended ended of $pr_started seen starting by $pr_clients players ($pr_state ended by the state after a reconnect; first unended: $pr_detail)"
 else
   demo_metric rounds_interrupted skipped
   drill_record

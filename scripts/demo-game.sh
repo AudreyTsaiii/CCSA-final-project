@@ -11,8 +11,11 @@
 #                           outbox, checked for lost / missing / duplicate strokes (the probe is not)
 #   drill_rooms_drawing     how many drill rooms are in a drawing, unpaused round now
 #   wait_drawing            fail the demo unless every drill room is drawing within 60 s (no empty run)
-#   game_upgrade [args...]  helm upgrade as `make deploy` does (values-<env>.yaml) plus the args;
-#                           never --reuse-values (it would miss new chart defaults)
+#   game_upgrade [args...]  helm upgrade as `make deploy` does (values-<env>.yaml) plus the args, keeping
+#                           the values the release was deployed with (--reset-then-reuse-values: new chart
+#                           defaults, then the release's own --set values, e.g. a non-default image
+#                           repository; plain --reuse-values would miss new chart defaults); back to a
+#                           clean release: make deploy
 #   game_on_exit <command>  restore step run on exit (also on failure), before the framework's cleanup
 # In stub mode (the game-server runs drawguess/stub, e.g. deployed with
 # --set gameServer.image.repository=drawguess/stub) the drill and the Redis counters mean
@@ -99,9 +102,22 @@ drill_stop() {
   cp "$DEMO_TMP/drill.json" "$REPO_ROOT/results/demos/drill-last.json" 2>/dev/null || true
 }
 
-# game_probe_start <clients> <max s>: probe_start (demo-lib.sh), which puts the probe in rooms
-# of this run (the game-server keeps a match's seats for 30 s, so fixed names could be full).
-game_probe_start() { probe_start "$@"; }
+# game_probe_start <clients> <max s>: starts the probe like probe_start (demo-lib.sh), in rooms of
+# this run (probe_room), with a known room size, so PROBE_PREFIX / PROBE_ROOMS name the probe's rooms for
+# probe_rounds_now and probe_rooms_drawing.
+game_probe_start() {
+  require_tool node
+  npm_install "$REPO_ROOT/tools/probe" >/dev/null
+  local host=localhost
+  [[ $DEMO_ENV == prod ]] && host=prod.localhost
+  PROBE_PREFIX=$(probe_room)
+  local room_size=6
+  PROBE_ROOMS=$((($1 + room_size - 1) / room_size)) # rooms <prefix>-0.. (probe.js roomOf)
+  node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients "$1" --duration "$2" \
+    --room "$PROBE_PREFIX" --room-size "$room_size" > "$DEMO_TMP/probe.json" 2> "$DEMO_TMP/probe.log" &
+  DEMO_PROBE_PID=$!
+  DEMO_BG_PIDS+=("$DEMO_PROBE_PID")
+}
 # probe_outages_between <from ms> <to ms>: outages of the probe detected in [from, to) (epoch ms).
 probe_outages_between() {
   python3 -c "import json; d = json.load(open('$DEMO_TMP/probe.json')); print(sum(1 for o in d['detail'] if $1 <= o['detectedAt'] < $2))" 2>/dev/null || echo "?"
@@ -115,6 +131,12 @@ drill_rounds_now() {
   [[ $GAME_MODE == game ]] || return 0
   for ((i = 0; i < DRILL_ROOMS; i++)); do echo "$DRILL_PREFIX-$i $(redis_cli HGET "room:$DRILL_PREFIX-$i:state" round)"; done
 }
+# probe_rounds_now: the same marks for the probe's rooms (game_probe_start).
+probe_rounds_now() {
+  local i
+  [[ $GAME_MODE == game ]] || return 0
+  for ((i = 0; i < ${PROBE_ROOMS:-0}; i++)); do echo "$PROBE_PREFIX-$i $(redis_cli HGET "room:$PROBE_PREFIX-$i:state" round)"; done
+}
 _rounds_over() {
   local room r cur ph
   while read -r room r; do
@@ -122,9 +144,11 @@ _rounds_over() {
     [[ ${cur:-0} -gt ${r:-0} || $ph != drawing ]] || return 1
   done <<< "$1"
 }
+# shellcheck disable=SC2034 # ROUNDS_OVER is read by demo-4.sh
 wait_rounds_over() {
   [[ $GAME_MODE == game ]] || return 0
-  wait_for 75 _rounds_over "$1" || warn "drill rounds still running 75 s later"
+  ROUNDS_OVER=true
+  wait_for 75 _rounds_over "$1" || { ROUNDS_OVER=false; warn "rounds still running 75 s later"; }
   sleep 3 # round_end delivered, views taken
 }
 drill_rooms_drawing() {
@@ -140,6 +164,16 @@ wait_drawing() {
   wait_for 60 _all_drawing || die "not every drill room reached a running round in 60 s: $(tail -3 "$DEMO_TMP/drill.log" | tr '\n' ' ')"
 }
 _all_drawing() { [[ $(drill_rooms_drawing) -ge $DRILL_ROOMS ]]; } # a function: wait_for re-runs it on every poll
+# probe_rooms_drawing: the same count for the probe's rooms (game_probe_start).
+probe_rooms_drawing() {
+  local i n=0 s
+  for ((i = 0; i < ${PROBE_ROOMS:-0}; i++)); do
+    s=$(redis_cli HMGET "room:$PROBE_PREFIX-$i:state" phase paused | paste -sd' ')
+    [[ $s == "drawing "* && $s != *" 1" ]] && n=$((n + 1))
+  done
+  echo "$n"
+}
+_probe_all_drawing() { [[ $(probe_rooms_drawing) -ge ${PROBE_ROOMS:-0} ]]; }
 # drill_record: the drill's numbers and checks (stroke integrity, client rules); "skipped" in stub mode.
 drill_record() {
   if [[ $GAME_MODE != game ]]; then demo_metric drill skipped; return; fi
@@ -150,12 +184,14 @@ import json, sys
 d = json.load(open(sys.argv[1])); c = d["checks"]; o = d["offline"]
 strokes = c["duplicates"] + c["missing"] + c["lost"]
 rest = {k: v for k, v in c.items() if k not in ("duplicates", "missing", "lost") and v}
+late = ",".join(f"{l['round']}:{l['ms']}/{l.get('wallMs', '?')}" for l in d["details"]["late"]) or "-"
 print(d["players"], d["roundsEnded"], d["strokesConfirmed"], d["outages"], d["reconnectToStateMs"]["max"] or 0,
       o.get("offlineDrawn", 0), o.get("offlineConfirmed", 0), o.get("droppedWhileAway", 0), o.get("resentKnown", 0),
-      c["duplicates"], c["missing"], c["lost"], strokes, ",".join(f"{k}:{v}" for k, v in rest.items()) or "-")
+      c["duplicates"], c["missing"], c["lost"], strokes, late, d.get("roundWallShortMaxMs", "?"),
+      ",".join(f"{k}:{v}" for k, v in rest.items()) or "-")
 EOF
   ) || { demo_check "drill report readable" false "see $DEMO_TMP/drill.json"; return; }
-  read -r DRILL_PLAYERS DRILL_ROUNDS_ENDED DRILL_STROKES DRILL_OUTAGES DRILL_RECONNECT_MAX d_off d_offok d_dropped d_resent d_dup d_miss d_lost d_strokes d_rest <<< "$r"
+  read -r DRILL_PLAYERS DRILL_ROUNDS_ENDED DRILL_STROKES DRILL_OUTAGES DRILL_RECONNECT_MAX d_off d_offok d_dropped d_resent d_dup d_miss d_lost d_strokes d_late d_wall_short d_rest <<< "$r"
   demo_metric drill_players "$DRILL_PLAYERS"
   demo_metric drill_rounds_ended "$DRILL_ROUNDS_ENDED"
   demo_metric drill_strokes_confirmed "$DRILL_STROKES"
@@ -169,9 +205,13 @@ EOF
   # meanwhile are dropped by design (drill_dropped_while_away), not lost.
   demo_check "0 lost strokes (drill: duplicate / missing / lost)" "$([[ $d_strokes == 0 && $DRILL_STROKES -gt 0 ]] && echo true || echo false)" "$d_dup / $d_miss / $d_lost of $DRILL_STROKES confirmed; $d_dropped dropped with their ended round"
   demo_check "drill client checks (round ends, recovery, errors, close codes)" "$([[ $d_rest == - ]] && echo true || echo false)" "$d_rest"
-  # Rounds that ended late (> 35 + 3 s) and whether the AI breaker paused the timers meanwhile
-  # (a heartbeat gap pauses every room at once), from the game-server pods still running.
-  demo_metric drill_late_rounds "$(python3 -c "import json; print(','.join(f\"{l['round']}:{l['ms']}\" for l in json.load(open('$DEMO_TMP/drill.json'))['details']['late']) or '-')" 2>/dev/null || echo ?)"
+  # Rounds that ended late (> 35 + 3 s on both clocks: room/round:monotonic ms/wall ms), how much
+  # shorter a round was on the wall clock than on the monotonic one at most (the wall clock's steps
+  # back within a round; WSL 2 can step it back ~1.4 s every ~30 s), and
+  # whether the AI breaker paused the timers meanwhile (a heartbeat gap pauses every room at once),
+  # from the game-server pods still running.
+  demo_metric drill_late_rounds "$d_late"
+  demo_metric drill_round_wall_short_max_ms "$d_wall_short" ms
   demo_metric ai_breaker_opened "$(kc -n "$DEMO_NS" logs -l "$GAME_SELECTOR" --since-time="${AI_STEADY:-$(date -u -d "@${DEMO_T0%.*}" +%Y-%m-%dT%H:%M:%SZ)}" --tail=-1 2>/dev/null | grep -c 'AI circuit open' || true)"
 }
 
@@ -188,7 +228,28 @@ probe_server_is_game() {
 }
 
 game_upgrade() {
-  hc upgrade drawguess "$GAME_CHART" -n "$DEMO_NS" -f "$GAME_CHART/values-$DEMO_ENV.yaml" "$@"
+  # the values reused are the latest revision's, whatever it is (e.g. demo 8's bad release, if its
+  # rollback failed: recorded as deployed, since it is upgraded without --wait); the check below
+  # catches only a revision Helm marked failed
+  [[ $(hc status drawguess -n "$DEMO_NS" 2>/dev/null) == *"STATUS: deployed"* ]] || warn "the release's latest revision is not deployed: its values are reused (make deploy for a clean one)"
+  hc upgrade drawguess "$GAME_CHART" -n "$DEMO_NS" --reset-then-reuse-values -f "$GAME_CHART/values-$DEMO_ENV.yaml" "$@"
+}
+
+# gs_replicas: the game-server's wanted replica count now (the HPA's, when it is enabled).
+gs_replicas() { local r; r=$(kc -n "$DEMO_NS" get deploy "$GAME_DEPLOY" -o jsonpath='{.spec.replicas}') || return 1; echo "${r:-?}"; }
+# hpa_at_rest: the game-server HPA (if any) is at its minimum, wants no other count, and last
+# scaled $1 s ago or more (default 60). New pods use more CPU while they start, so right after a
+# scale the HPA often scales again (used by demo 8).
+hpa_at_rest() {
+  local h cur min want last t
+  h=$(kc -n "$DEMO_NS" get hpa "$GAME_DEPLOY" --ignore-not-found -o jsonpath='{.status.currentReplicas}|{.spec.minReplicas}|{.status.desiredReplicas}|{.status.lastScaleTime}') || return 1
+  [[ -n $h ]] || return 0 # no HPA
+  IFS='|' read -r cur min want last <<< "$h"
+  min=${min:-1} # autoscaling/v2 default
+  [[ -n $cur && $cur == "$min" && $want == "$min" ]] || return 1
+  [[ -n $last ]] || return 0
+  t=$(date -d "$last" +%s 2>/dev/null) || return 1
+  (( $(date +%s) - t >= ${1:-60} ))
 }
 
 # game_sampler_start / game_sampler_stop / game_sampler_short <deployment>: every 0.5 s, how far
