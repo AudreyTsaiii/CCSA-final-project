@@ -7,7 +7,7 @@ How to pick work (people and agents): take the first unchecked task **in your la
 Cross-cutting items are tagged inside the tasks that own them:
 
 - **R1–R7** host-environment risks, see `docs/host-environment.md`.
-- **D1–D17** demo pitfalls: designs or defaults that would make a demo scenario fail or mismeasure.
+- **D1–D18** demo pitfalls: designs or defaults that would make a demo scenario fail or mismeasure.
 
 | # | Pitfall | Demo | Owner tasks |
 |---|---|---|---|
@@ -28,6 +28,7 @@ Cross-cutting items are tagged inside the tasks that own them:
 | D15 | For ~45 s after a node dies its pods stay in the endpoints, and k3d's load balancer still routes some connections through the dead node: new connections hang, and some open WebSockets go silent without a close event | 10, 2 | P2-2, P1-2, P1-4 |
 | D16 | k3s runs one CoreDNS replica that stays on a dead node for the default 300 s: no pod can resolve a Service name meanwhile, so replacements never reach Redis/PostgreSQL and stay unready (open connections keep working) | 10, 7 | P0-2, P3-4 |
 | D17 | Zone spread drifts: topology spread applies only when a pod is scheduled, and an HPA scale-in deletes pods without looking at zones (seen: 2-1-0 game-servers). A node failure then takes out more than its share of players | 10, 2 | P3-4 |
+| D18 | The AI workers report the queue length, so during an AI outage `drawguess_ai_queue_pending` disappears: a stat panel reducing a range query with `lastNotNull` keeps showing the last value from before (a green 0), and `AIQueueBacklog` cannot fire (`AIUnavailable` covers that case) | 3, 9 | P3-1, P3-2 |
 
 ---
 
@@ -322,6 +323,11 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
     - **AIUnavailable** fired 36.9 / 39.6 / 39.5 / 40.0 / 40.2 s after the circuit opened (median 39.6 s) and reached Alertmanager every time. It resolved ~19.5 s after the circuit closed. The real system adds up to 5 s of circuit-breaker delay: about 45 s, under demo 9's 60 s.
     - AIQueueBacklog fired after 69.9 s, HighFanoutLatency after 129.8 s, PodCrashLooping after 39.4 s; all reached Alertmanager.
     - With no fake inputs, only `Watchdog` fires.
+  - Verified with the real images (C, 2026-12-09, images at 76c3e26; unofficial: a VirtualBox VM was running; 30 probe players for traffic):
+    - All 5 targets are up (3 game-server, 2 ai-inference pods). All **17/17** dashboard queries return data through Grafana's query API. The 4 rules load with health `ok`, and their inputs evaluate on the real metrics.
+    - **AIUnavailable**: ai-inference scaled to 0 with `kubectl scale` (no KEDA installed). The alert was firing and in Alertmanager **44.8 / 45.2 / 48.6 s** after the command (median 45.2 s; target < 60 s). Scaled back, it resolved after 14.6 s. Breakdown in `deploy/monitoring/README.md`. The probe players kept playing through all 3 outages: 0 errors, 0 outages, 0 interrupted rounds.
+    - D18 found: the workers report `drawguess_ai_queue_pending`, so the metric disappears about 15–20 s into an AI outage. Through Grafana, the "AI queue pending" stat (a range query reduced with `lastNotNull`) still showed the last value from before the outage, a green 0, at three points inside the outages. It is now an instant query and shows "no workers"; both queue panels explain this in their descriptions. AIQueueBacklog cannot fire during an outage; AIUnavailable covers that case. Because each canvas queues at most one snapshot (coalescing), AIQueueBacklog also needs more than 20 active canvases and workers too slow to keep up. Inference takes ~10 ms, so in practice it has been shown firing only with the stub.
+  - Human note (demos 3 and 9, B): during the AI outage, point at the "AI circuit" panel. "AI queue pending" says "no workers" then.
   - Human note: PodCrashLooping stays firing until the last restart leaves its 5-minute window, even after the pod is deleted (observed ~5 min).
 
 - [x] **P3-3 Load test** · Owner: C · Needs: P0.5-2 (mock), later P2-2 with the real game-server
