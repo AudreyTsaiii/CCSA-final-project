@@ -39,6 +39,9 @@ k3d cluster get "$CLUSTER_NAME" >/dev/null 2>&1 || die "cluster $CLUSTER_NAME is
 kc get crd scaledobjects.keda.sh >/dev/null 2>&1 || die "KEDA is not installed: make keda, then make deploy ENV=$ENV_NAME"
 kc -n "$NS" get scaledobject "$SO" >/dev/null 2>&1 || die "no ScaledObject $SO in $NS: make deploy ENV=$ENV_NAME (after make keda)"
 
+require_tool node # Node 24 (nvm use 24): checked now, not after 5 minutes
+npm_install "$REPO_ROOT/tools/probe" >/dev/null
+
 redis() { kc -n "$NS" exec -i drawguess-redis-0 -c redis -- redis-cli --no-auth-warning "$@"; }
 lag() { redis XINFO GROUPS ai:snapshots | awk 'p { print; exit } $0 == "lag" { p = 1 }'; }
 canvases() {
@@ -99,7 +102,11 @@ else check "idle profile: workers at 0 with no match and an empty queue" false "
 # --- 3. lag trigger: 50 snapshots, no worker running ------------------------------------------
 # R7: at 0 workers the AI image is unused on every node; on a nearly full disk image GC deletes it.
 info "copying the AI image into the nodes again (R7)"
-k3d image import -c "$CLUSTER_NAME" "$(kc -n "$NS" get deploy "$AI" -o jsonpath='{.spec.template.spec.containers[0].image}')" >/dev/null
+ai_image=$(kc -n "$NS" get deploy "$AI" -o jsonpath='{.spec.template.spec.containers[0].image}')
+k3d image import -c "$CLUSTER_NAME" "$ai_image" >/dev/null
+for n in $(docker ps --format '{{.Names}}' | grep -E "^k3d-$CLUSTER_NAME-(server|agent)-[0-9]+$"); do
+  docker exec "$n" crictl inspecti "docker.io/$ai_image" >/dev/null 2>&1 || warn "$ai_image missing on $n right after the import (R7 image GC)"
+done
 phase lag-up
 now_ms=$(date +%s%3N)
 for i in $(seq 0 49); do echo "XADD ai:snapshots * room keda-check-$i team a round 1 seq 1 enqueuedAt $now_ms"; done |
@@ -107,13 +114,18 @@ for i in $(seq 0 49); do echo "XADD ai:snapshots * room keda-check-$i team a rou
 t3=$(date +%s.%N)
 info "queued 50 snapshots; lag $(lag)"
 _some_ready() { IFS='|' read -r w r <<< "$(replicas)"; [[ ${r:-0} -ge 1 ]]; }
-_scaled() { IFS='|' read -r w r <<< "$(replicas)"; [[ ${w:-0} -ge 2 ]]; }
-if wait_until 90 _scaled; then up_s=$(t "$t3"); up=true; else up_s=90; up=false; fi
-if wait_until 120 _some_ready; then first_ready_s=$(t "$t3"); else first_ready_s=none; fi
-check "50 queued snapshots scale the workers up from 0" "$up" "replicas >= 2 after ${up_s} s, first worker Ready after ${first_ready_s} s, max replicas $(max_in lag-up 3)"
+# A scale-up from 0 = a worker Ready that drains the queue. How far past 1 it goes is a race: the
+# 50 test snapshots name rooms with no strokes, so the first worker answers them in about a second,
+# often before KEDA's HPA (which would want ceil(50 / 5) = 10, capped at 6) acts. Recorded only.
 _drained() { [[ $(lag) == 0 ]]; }
-wait_until 120 _drained || warn "the lag is still $(lag) after 120 s"
-info "queue drained $(t "$t3") s after queueing"
+if wait_until 60 _some_ready; then first_ready_s=$(t "$t3"); ready=true; else first_ready_s=none; ready=false; fi
+if wait_until 60 _drained; then drained_s=$(t "$t3"); else drained_s=none; fi
+sleep 3 # the last samples of this phase
+reason=""
+if [[ $ready == false ]]; then
+  reason="; $(kc -n "$NS" get pods -l app.kubernetes.io/component=ai-inference -o jsonpath='{range .items[*]}{.metadata.name} {.spec.nodeName} {.status.containerStatuses[0].state.waiting.reason}{"; "}{end}')"
+fi
+check "50 queued snapshots scale the workers up from 0" "$([[ $ready == true && $drained_s != none ]] && echo true || echo false)" "first worker Ready after ${first_ready_s} s, queue drained after ${drained_s} s, max replicas $(max_in lag-up 3)$reason"
 phase lag-down
 t3b=$(date +%s.%N)
 if wait_until 240 at_zero; then check "back to 0 after the queue drained" true "$(t "$t3b") s (cooldownPeriod 60 s + scale-down window)"
@@ -126,8 +138,6 @@ PLAYERS=$((CANVASES * 3))
 phase play-back
 upgrade play
 wait_until 120 at_replicas 2 || warn "not back at 2 workers: $(replicas)"
-require_tool node
-npm_install "$REPO_ROOT/tools/probe" >/dev/null
 host=localhost
 [[ $ENV_NAME == prod ]] && host=prod.localhost
 phase canvases-up
