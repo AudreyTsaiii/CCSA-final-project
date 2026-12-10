@@ -29,10 +29,13 @@ spec:
     name: {{ $name }}
   minReplicaCount: {{ $min }}
   maxReplicaCount: {{ $k.maxReplicas }}
-  # D4: only used at minReplicaCount 0 (idle): how fast KEDA wakes the workers, and how long it
-  # waits before going back to 0. Above 0 the HPA reads the triggers itself (~15 s).
+  # D4: at minReplicaCount 0 (idle) how fast KEDA wakes the workers, and how long it waits before
+  # going back to 0. Above 0 the HPA reads the triggers itself (~15 s); pollingInterval then only
+  # refreshes the status, and cooldownPeriod is left out (KEDA warns it is "not relevant").
   pollingInterval: {{ $k.pollingIntervalSeconds }}
+  {{- if eq $min 0 }}
   cooldownPeriod: {{ $k.cooldownPeriodSeconds }}
+  {{- end }}
   fallback:
     failureThreshold: 3
     replicas: {{ $k.fallbackReplicas }}
