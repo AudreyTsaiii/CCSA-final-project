@@ -111,14 +111,22 @@ sys.exit(1 if bad else 0)
 EOF
   ok "app images: defaults are the real images; stub knobs only on the stub; both get MODEL_PATH / REDIS_URL / PG* (I4)"
   # ADR-011: a Deployment that an HPA scales has no `replicas` in its manifest, or every
-  # `helm upgrade` and `helm rollback` sets the count back over the HPA's.
+  # `helm upgrade` and `helm rollback` sets the count back over the HPA's. KEDA's ScaledObject
+  # (P2-6b) scales through an HPA of its own: rendered with KEDA's API (as on a cluster after
+  # make keda) it must exist and its target too must render no replicas; without KEDA's API the
+  # chart falls back to a fixed count. Both KEDA profiles render.
+  keda_api=(--api-versions keda.sh/v1alpha1/ScaledObject)
   for v in "$chart"/values-*.yaml; do
-    render -f "$v" > "$tmp_dir/hpa.yaml"
+    render -f "$v" "${keda_api[@]}" > "$tmp_dir/hpa.yaml"
+    render -f "$v" "${keda_api[@]}" --set aiInference.keda.profile=idle > /dev/null || die "chart: the idle KEDA profile does not render with $v"
+    grep -q '^kind: ScaledObject$' "$tmp_dir/hpa.yaml" || die "chart: no ScaledObject for ai-inference with KEDA's API and $v (P2-6b)"
+    render -f "$v" > "$tmp_dir/nokeda.yaml"
+    if grep -q '^kind: ScaledObject$' "$tmp_dir/nokeda.yaml"; then die "chart: a ScaledObject rendered without KEDA's API with $v (make deploy would fail before make keda)"; fi
     python3 - "$tmp_dir/hpa.yaml" <<'EOF' || die "chart: an HPA-managed Deployment renders replicas with $v (ADR-011)"
 import re, sys
 hpa, replicas = set(), {}
 for doc in open(sys.argv[1]).read().split("\n---\n"):
-    if re.search(r"^kind: HorizontalPodAutoscaler$", doc, re.M):
+    if re.search(r"^kind: (HorizontalPodAutoscaler|ScaledObject)$", doc, re.M):
         m = re.search(r"^  scaleTargetRef:\n(?:    .*\n)*?    name: (\S+)", doc, re.M)
         if m:
             hpa.add(m.group(1))
@@ -132,7 +140,7 @@ if not hpa:
 sys.exit(1 if bad or not hpa else 0)
 EOF
   done
-  ok "HPA-managed Deployments render no replicas: helm upgrade / rollback keep the HPA's count (ADR-011)"
+  ok "HPA- and KEDA-managed Deployments render no replicas: helm upgrade / rollback keep the autoscaler's count (ADR-011)"
 else
   info "== helm chart: $chart/Chart.yaml not there yet (P2-1), skipped"
 fi

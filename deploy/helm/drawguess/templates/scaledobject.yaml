@@ -1,0 +1,63 @@
+{{- /*
+  P2-6b, ADR-008: KEDA scales ai-inference on two triggers, combined by one formula:
+    max(canvases > 0 ? ceil(canvases / R) + 1 : 0, ceil(lag / L))
+  - canvases: activeCanvases from game-server's GET /internal/rooms (I5), the proactive trigger:
+    the live capacity plus one spare replica (N+1) as soon as matches start;
+  - lag: the redis-streams lag of ai:snapshots / ai-workers (lagCount, not pending entries: D8),
+    the reactive safety net.
+  The scalers run in namespace keda, so they use full service names (deploy/keda/README.md).
+  With a formula one failing trigger stops all scaling, so `fallback` holds a fixed count then.
+  ADR-011: the Deployment renders no `replicas` while this exists (templates/_app.tpl).
+*/ -}}
+{{- if include "drawguess.aiKeda" . }}
+{{- $k := .Values.aiInference.keda }}
+{{- $name := printf "%s-ai-inference" (include "drawguess.fullname" .) }}
+{{- $min := include "drawguess.aiKedaMin" . | int }}
+{{- if or (lt (int $k.maxReplicas) $min) (lt (int $k.maxReplicas) 1) }}
+{{- fail (printf "aiInference.keda.maxReplicas (%v) must be at least 1 and the profile's minimum (%v)" $k.maxReplicas $min) }}
+{{- end }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "drawguess.labels" (dict "ctx" $ "component" "ai-inference") | nindent 4 }}
+    drawguess/keda-profile: {{ $k.profile }}
+spec:
+  scaleTargetRef:
+    name: {{ $name }}
+  minReplicaCount: {{ $min }}
+  maxReplicaCount: {{ $k.maxReplicas }}
+  # D4: only used at minReplicaCount 0 (idle): how fast KEDA wakes the workers, and how long it
+  # waits before going back to 0. Above 0 the HPA reads the triggers itself (~15 s).
+  pollingInterval: {{ $k.pollingIntervalSeconds }}
+  cooldownPeriod: {{ $k.cooldownPeriodSeconds }}
+  fallback:
+    failureThreshold: 3
+    replicas: {{ $k.fallbackReplicas }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          # Longer than a match's lobby, where a room's canvases drop to 0: no flapping at
+          # every match end (the 5 s break between rounds keeps its canvases).
+          stabilizationWindowSeconds: {{ $k.scaleDownStabilizationSeconds }}
+    scalingModifiers:
+      target: "1"
+      formula: "max(canvases > 0 ? ceil(canvases / {{ $k.canvasesPerReplica }}) + 1 : 0, ceil(lag / {{ $k.lagPerReplica }}))"
+  triggers:
+    - type: metrics-api
+      name: canvases
+      metadata:
+        url: http://{{ include "drawguess.fullname" . }}-game-server.{{ .Release.Namespace }}.svc.cluster.local/internal/rooms
+        valueLocation: activeCanvases
+        targetValue: {{ $k.canvasesPerReplica | quote }}
+    - type: redis-streams
+      name: lag
+      metadata:
+        address: {{ include "drawguess.redis.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:6379
+        stream: ai:snapshots
+        consumerGroup: ai-workers
+        lagCount: {{ $k.lagPerReplica | quote }}
+{{- end }}

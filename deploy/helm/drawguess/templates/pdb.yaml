@@ -9,6 +9,7 @@
 {{- if and $c.enabled $c.pdb }}
 {{- $min := $c.replicas }}
 {{- if and $c.autoscaling $c.autoscaling.enabled }}{{ $min = $c.autoscaling.minReplicas }}{{ end }}
+{{- if and (eq $key "aiInference") (include "drawguess.aiKeda" $) }}{{ $min = include "drawguess.aiKedaMin" $ | int }}{{ end }}
 {{- if and (gt (int $min) 0) (ge (int $c.pdb.minAvailable) (int $min)) }}
 {{- fail (printf "D1: %s pdb.minAvailable=%v must be below its minimum replicas (%v), or kubectl drain can never evict a pod" $name $c.pdb.minAvailable $min) }}
 {{- end }}

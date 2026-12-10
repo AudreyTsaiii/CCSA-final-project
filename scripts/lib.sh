@@ -64,13 +64,16 @@ hc() { command helm --kube-context "$KUBE_CONTEXT" "$@"; }
 # hpa_minimums_ready <namespace>: every HPA's Deployment has at least minReplicas Ready pods.
 # The chart leaves `replicas` to the HPA (ADR-011), so a fresh install starts such a
 # Deployment at 1 pod until the HPA's first pass raises it to its minimum.
+# KEDA's HPA (P2-6b) has minReplicas >= 1 even when its ScaledObject allows 0 (the idle
+# profile): KEDA itself scales 0 <-> 1, so the ScaledObject's minReplicaCount is used instead.
 hpa_minimums_ready() {
-  local name min ready
-  while read -r name min; do
+  local name min so ready
+  while IFS='|' read -r name min so; do
     [[ -n $name ]] || continue
+    [[ -n $so ]] && min=$(kc -n "$1" get scaledobject "$so" -o jsonpath='{.spec.minReplicaCount}' 2>/dev/null)
     ready=$(kc -n "$1" get deploy "$name" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
     ((${ready:-0} >= ${min:-1})) || return 1
-  done < <(kc -n "$1" get hpa -o jsonpath='{range .items[*]}{.spec.scaleTargetRef.name} {.spec.minReplicas}{"\n"}{end}')
+  done < <(kc -n "$1" get hpa -o jsonpath='{range .items[*]}{.spec.scaleTargetRef.name}|{.spec.minReplicas}|{.metadata.labels.scaledobject\.keda\.sh/name}{"\n"}{end}')
 }
 
 # Short git SHA used as the image tag (never `latest`, AGENTS.md rule 6).

@@ -28,8 +28,6 @@ demo_metric ai_image "$ai_image"
 beat=$(redis_cli GET ai:last_ok)
 sleep 2.5
 if [[ -z $beat ]] || ! _beat_moved "$beat"; then die "no AI heartbeat moving in ai:last_ok: are the workers up?"; fi
-replicas_before=$(kc -n "$DEMO_NS" get deploy "$AI_DEPLOY" -o jsonpath='{.spec.replicas}')
-demo_metric ai_replicas_before "$replicas_before"
 
 # Bypass KEDA (P2-6b) when it manages the Deployment: pause it at 0 replicas, otherwise it would
 # scale the workers right back. Without a ScaledObject, a plain scale.
@@ -98,6 +96,9 @@ beat_of() { awk '$1 == "beat" { print $2 }' "$1"; }
 
 # --- the outage ---------------------------------------------------------------------------
 room_snapshot > "$DEMO_TMP/before.txt"
+# Read now, with the players in: KEDA may have scaled the workers up for their canvases.
+replicas_before=$(kc -n "$DEMO_NS" get deploy "$AI_DEPLOY" -o jsonpath='{.spec.replicas}')
+demo_metric ai_replicas_before "$replicas_before"
 info "AI down: scaling $AI_DEPLOY from $replicas_before to 0 for ${OUTAGE_S} s"
 game_on_exit "$RESTORE_AI" # restored even if the demo fails halfway
 t0=$(now)
@@ -159,7 +160,12 @@ t1=$(now)
 t1_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 ai_up
 game_off_exit "$RESTORE_AI"
-_ai_ready() { [[ $(kc -n "$DEMO_NS" get deploy "$AI_DEPLOY" -o jsonpath='{.status.readyReplicas}') == "$replicas_before" ]]; }
+# Ready again = every wanted worker Ready (with KEDA the wanted count is KEDA's, maybe not the old one).
+_ai_ready() {
+  local want ready
+  IFS='|' read -r want ready <<< "$(kc -n "$DEMO_NS" get deploy "$AI_DEPLOY" -o jsonpath='{.spec.replicas}|{.status.readyReplicas}')"
+  ((${ready:-0} >= 1 && ${ready:-0} >= ${want:-1}))
+}
 if wait_for 120 _ai_ready; then ready_s=$(elapsed "$t1"); else ready_s=120; fi
 _resumed() { room_snapshot > "$DEMO_TMP/poll.txt"; [[ $(any_paused "$DEMO_TMP/poll.txt") == 0 ]]; }
 if wait_for 60 _resumed; then resumed_s=$(elapsed "$t1"); resumed=true; else resumed_s=60; resumed=false; fi
@@ -185,6 +191,7 @@ print("none" if best is None else f"{best:.1f}")
 demo_metric ai_ready_after_scale_up_s "$ready_s" s
 demo_metric timers_resumed_after_scale_up_s "$resumed_s" s
 demo_metric first_guess_after_scale_up_s "$first_guess_s" s
+demo_metric ai_replicas_after "$(kc -n "$DEMO_NS" get deploy "$AI_DEPLOY" -o jsonpath='{.spec.replicas}')"
 demo_check "AI workers Ready again" "$(_ai_ready && echo true || echo false)" "${ready_s} s after the scale-up"
 demo_check "timers resumed (no room paused)" "$resumed" "${resumed_s} s after the scale-up"
 demo_check "the AI guesses again" "$([[ $first_guess_s != none ]] && echo true || echo false)" "first guess ${first_guess_s} s after the scale-up$([[ -s $DEMO_TMP/ai-logs.err ]] && echo "; kubectl logs: $(head -c 200 "$DEMO_TMP/ai-logs.err" | tr '\n' ' ')")"

@@ -45,3 +45,22 @@ readOnlyRootFilesystem: true
 capabilities:
   drop: [ALL]
 {{- end -}}
+
+{{/*
+  P2-6b: "true" when KEDA scales ai-inference: the component and aiInference.keda are enabled and
+  the cluster has KEDA's ScaledObject CRD (`make keda`). Without KEDA the chart falls back to a
+  fixed `aiInference.replicas`, as the ServiceMonitors fall back to nothing without monitoring.
+*/}}
+{{- define "drawguess.aiKeda" -}}
+{{- $c := .Values.aiInference -}}
+{{- if and $c.enabled $c.keda $c.keda.enabled (.Capabilities.APIVersions.Has "keda.sh/v1alpha1/ScaledObject") -}}true{{- end -}}
+{{- end -}}
+
+{{/* P2-6b: the KEDA profile's minimum replica count (play 2, idle 0); fails on an unknown profile. */}}
+{{- define "drawguess.aiKedaMin" -}}
+{{- $k := .Values.aiInference.keda -}}
+{{- if not (hasKey $k.minReplicas $k.profile) -}}
+{{- fail (printf "aiInference.keda.profile %q: must be one of %v" $k.profile (keys $k.minReplicas | sortAlpha)) -}}
+{{- end -}}
+{{- index $k.minReplicas $k.profile -}}
+{{- end -}}

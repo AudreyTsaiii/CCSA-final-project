@@ -23,3 +23,8 @@ gameServer:
   autoscaling:
     # Production-like smoothing: scale in only after 5 minutes of low load (dev uses 60 s).
     scaleDownStabilizationSeconds: 300
+
+aiInference:
+  keda:
+    # Production-like smoothing, like the game-server's HPA.
+    scaleDownStabilizationSeconds: 300

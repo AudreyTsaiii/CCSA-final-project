@@ -8,11 +8,12 @@
 {{- $component := .name -}}
 {{- $name := printf "%s-%s" (include "drawguess.fullname" $ctx) $component -}}
 {{- $tag := required "image.tag is required: `make deploy` sets it to the git SHA used by `make build`" $ctx.Values.image.tag -}}
-{{- $hpa := and $c.autoscaling $c.autoscaling.enabled -}}
+{{- $hpa := or (and $c.autoscaling $c.autoscaling.enabled) (and (eq .key "aiInference") (include "drawguess.aiKeda" $ctx)) -}}
 {{- /* ADR-011: with an HPA the chart renders no `replicas`; the HPA owns the count. Any value
        in the manifest is applied again by `helm upgrade` and, frozen in the stored revision, by
        `helm rollback` (seen: 6 -> 3 on rollback, stopping 3 healthy pods). A fresh install
-       starts at 1 pod until the HPA raises it to minReplicas (make deploy and the demos wait). */ -}}
+       starts at 1 pod until the HPA raises it to minReplicas (make deploy and the demos wait).
+       KEDA scales ai-inference through an HPA of its own (P2-6b), so the same applies to it. */ -}}
 {{- if $c.enabled }}
 apiVersion: v1
 kind: Service

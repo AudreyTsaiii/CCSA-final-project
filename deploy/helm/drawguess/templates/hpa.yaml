@@ -1,5 +1,5 @@
 {{- /* P2-6a: CPU-based HPA for every component with autoscaling.enabled (game-server).
-       ai-inference is scaled by KEDA instead (P2-6b, ADR-008). */ -}}
+       ai-inference is scaled by KEDA instead (templates/scaledobject.yaml, P2-6b, ADR-008). */ -}}
 {{- range $key, $name := dict "frontend" "frontend" "gameServer" "game-server" }}
 {{- $c := index $.Values $key }}
 {{- if and $c.enabled $c.autoscaling $c.autoscaling.enabled }}

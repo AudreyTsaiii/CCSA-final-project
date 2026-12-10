@@ -85,6 +85,14 @@ Operational procedures. Agents and team members: keep each entry accurate as fea
 - The first deploy of the ADR-011 chart over an older release drops the game-server to 1 pod once. Helm removes the `replicas` the old revision had; the HPA restores 3 within ~15 s, and `make deploy` waits for that. Do it outside a demo, or recreate the cluster.
 - Never `kubectl edit/patch` an object Helm manages: `helm upgrade` leaves the drift in place when the chart did not change. Delete the object and `make deploy` again.
 
+## AI workers: KEDA (P2-6b)
+- **Check:** `kubectl -n <ns> get scaledobject drawguess-ai-inference` (`READY` True, `ACTIVE` True with load, `FALLBACK` False) and `kubectl -n <ns> get hpa keda-hpa-drawguess-ai-inference` (the current values of both triggers).
+- **`FALLBACK` True:** a trigger fails, so KEDA holds `fallbackReplicas` (4) and does not scale on the other one (ADR-008). Usually `/internal/rooms` cannot be reached (game-server down) or Redis: `kubectl -n keda logs deploy/keda-operator --tail=50`.
+- **Profile:** `play` (default, never fewer than 2) or `idle` (0 when no match runs and the queue is empty; demo 6): `make deploy` uses `play`; for idle, `helm upgrade` with `--reuse-values --set aiInference.keda.profile=idle`.
+- **Stop the workers on purpose** (alert tests, demo 3): annotate the ScaledObject `autoscaling.keda.sh/paused-replicas=0` (`kubectl scale` does not stick); remove the annotation to resume.
+- **No ScaledObject after `make deploy`:** KEDA was installed after the chart. Run `make deploy` again: the chart renders the ScaledObject only when KEDA's CRD exists.
+- **Scale-down looks slow:** it waits `scaleDownStabilizationSeconds` (60 s dev, 300 s prod) after the load drops; in `idle`, going to 0 also waits `cooldownPeriodSeconds` (60 s).
+
 ## Rebalance after a drain, a node coming back or an HPA scale-in
 - Kubernetes does not move running pods back, and an HPA scale-in deletes pods without looking at zones (D17: seen 2-1-0 game-servers after a scale-in). Demo 10 rebalances first when the game-servers are uneven. Check: `kubectl -n <ns> get pods -o wide`. Fix: `kubectl -n <ns> rollout restart deploy`. Verify: each Deployment spread over its zones again.
 

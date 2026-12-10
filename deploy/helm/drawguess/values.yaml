@@ -96,9 +96,31 @@ aiInference:
   enabled: true
   image:
     repository: drawguess/ai-inference
+  # Used only without KEDA (aiInference.keda.enabled false, or KEDA not installed: make keda).
   replicas: 2
-  # KEDA (P2-6b) takes over the replica count; the PDB stays at 1 (0 replicas in the idle
-  # profile is fine: a PDB with no pods blocks nothing).
+  # P2-6b, ADR-008: KEDA's ScaledObject (templates/scaledobject.yaml), rendered only when the
+  # cluster has KEDA. Replicas = max(canvases > 0 ? ceil(canvases / R) + 1 : 0, ceil(lag / L)).
+  keda:
+    enabled: true
+    # play: always 2 workers (spread over zones); idle: 0 until a match starts or the queue
+    # fills (demo 6 measures that cold start). --set aiInference.keda.profile=idle
+    profile: play
+    minReplicas: {play: 2, idle: 0}
+    maxReplicas: 6
+    # R: canvases one replica serves at one snapshot per second each (ADR-008, measured in P2-6b).
+    canvasesPerReplica: 4
+    # L: stream lag per replica (the reactive safety net).
+    lagPerReplica: 5
+    # D4: both apply only in the idle profile (min 0).
+    pollingIntervalSeconds: 5
+    cooldownPeriodSeconds: 60
+    # Scale-down waits this long after the load drops (the HPA's window, any profile).
+    scaleDownStabilizationSeconds: 60
+    # Held when a trigger fails (e.g. /internal/rooms unreachable): with a formula KEDA cannot
+    # scale on the other trigger alone.
+    fallbackReplicas: 4
+  # The PDB stays at 1 (0 replicas in the idle profile is fine: a PDB with no pods blocks
+  # nothing; its D1 guard uses the profile's minimum).
   pdb:
     minAvailable: 1
   port: 8080

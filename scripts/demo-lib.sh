@@ -47,8 +47,9 @@ wait_for() {
 # True when every Deployment in the namespace has readyReplicas == spec.replicas, and every
 # HPA-managed one at least its minReplicas (ADR-011: a fresh install starts it at 1 pod).
 deployments_ready() {
-  kc -n "$DEMO_NS" get deploy -o jsonpath='{range .items[*]}{.status.readyReplicas} {.spec.replicas}{"\n"}{end}' |
-    awk '$1 != $2 { bad = 1 } END { exit bad }' && hpa_minimums_ready "$DEMO_NS"
+  # '|'-separated: readyReplicas is absent (not 0) at 0 replicas (ai-inference in KEDA's idle profile)
+  kc -n "$DEMO_NS" get deploy -o jsonpath='{range .items[*]}{.status.readyReplicas}|{.spec.replicas}{"\n"}{end}' |
+    awk -F'|' '$1 + 0 != $2 + 0 { bad = 1 } END { exit bad }' && hpa_minimums_ready "$DEMO_NS"
 }
 
 # Spread pods over the zones again (Kubernetes never moves pods back by itself).
