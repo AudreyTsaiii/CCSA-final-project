@@ -1,6 +1,6 @@
-# Host environment risks (R1–R7)
+# Host environment risks (R1–R8)
 
-The demo cluster is k3d on a single Linux host (ADR-006). On a **shared lab machine** that also runs other services, seven things can break the project or skew its numbers. Each risk has a check in `make preflight` and a mitigation owned by a roadmap task.
+The demo cluster is k3d on a single Linux host (ADR-006). On a **shared lab machine** that also runs other services, eight things can break the project or skew its numbers. Each risk has a check in `make preflight` and a mitigation owned by a roadmap task.
 
 Run `make preflight` before `make cluster-up`, and `make preflight-measure` before recording any number for `goals.md`.
 
@@ -13,6 +13,7 @@ Run `make preflight` before `make cluster-up`, and `make preflight-measure` befo
 | R5 | Shared host, public ingress port | Low–medium | Cluster removed by another user's cleanup; Grafana exposed | `preflight` WARN | P0-2, P3-1, AGENTS.md rule 12 |
 | R6 | Host-level Kubernetes | Low | Commands hit the host's cluster instead of ours | `lib.sh` guard, `preflight` | P0-1 (`lib.sh`), P0-2 |
 | R7 | Host disk filled by others | Happened (2026-12-01) | Every node under DiskPressure: all pods evicted, nothing schedules | `preflight` FAIL | P3-4 (absolute kubelet eviction thresholds in `deploy/k3d/cluster.yaml`) |
+| R8 | Host on cgroup v1 | Happened (2026-12-10, Ubuntu 20.04 host) | `make cluster-up` waits 5 min and rolls back: no node ever registers | `preflight` FAIL without the fix | P2-5b (`--kubelet-arg=fail-cgroupv1=false` in `deploy/k3d/cluster.yaml`) |
 
 ## R1 — inotify instance limit
 
@@ -83,3 +84,14 @@ Images from Docker Verified Publishers / sponsored open-source projects (e.g. `r
 - `deploy/k3d/cluster.yaml` sets absolute thresholds on every kubelet: evict below **10 GiB** free (`nodefs`/`imagefs`), keep the memory and inode defaults, and start image garbage collection only above 95 % used, so a nearly full shared disk does not delete images preloaded for the demo. Applies to clusters created after the change (`make cluster-down cluster-up`).
 - `preflight`: FAIL below 15 GB free (the threshold plus a margin), WARN below 30 GB (not enough for `make preload` on top), and FAIL while any node reports `DiskPressure`.
 - Free space is the host owners' call; this project never deletes data outside its own containers and volumes (rule 12).
+
+## R8 — host on cgroup v1
+
+**Mechanism.** Since Kubernetes 1.35 the kubelet refuses to start on a cgroup v1 host (`failCgroupV1` defaults to `true`). k3s runs the kubelet inside its own process, so on such a host the k3d server exits seconds after it starts, again and again. k3d still reports the server started; the agents then cannot fetch the CA from it (`failed to get CA certs ... connection reset by peer`), and after 300 s `make cluster-up` fails with `Node k3d-drawguess-agent-N failed to get ready` and rolls the cluster back. Ubuntu 20.04 boots with cgroup v1 (`docker info` shows `Cgroup Version: 1`; `stat -fc %T /sys/fs/cgroup` prints `tmpfs`, not `cgroup2fs`).
+
+**Observed.** 2026-12-10 on an Ubuntu 20.04 lab host (kernel 5.15): three `make cluster-up` attempts failed this way. The server's log (`docker logs k3d-drawguess-server-0` during the wait) shows `kubelet is configured to not run on a host using cgroup v1`.
+
+**Mitigation.**
+- `deploy/k3d/cluster.yaml` passes `--kubelet-arg=fail-cgroupv1=false` to every node; with it the same host created the cluster in 18 s, all four nodes Ready. On cgroup v2 hosts the flag changes nothing. cgroup v1 support is deprecated upstream and will be removed in a later Kubernetes; the lasting fix is a cgroup v2 host (boot with `systemd.unified_cgroup_hierarchy=1`), which is the host owners' call, not this project's.
+- `preflight` reads `docker info`'s cgroup version and FAILs on cgroup v1 when the flag is missing.
+

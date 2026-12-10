@@ -57,6 +57,13 @@ options:
         nodeFilters:
           - server:*
           - agent:*
+      # R8: hosts still on cgroup v1 (e.g. Ubuntu 20.04, `docker info` shows "Cgroup Version: 1").
+      # Since Kubernetes 1.35 the kubelet refuses to start there (failCgroupV1 defaults to true);
+      # in k3s that stops the whole server, so no agent ever registers. No effect on cgroup v2.
+      - arg: --kubelet-arg=fail-cgroupv1=false
+        nodeFilters:
+          - server:*
+          - agent:*
     nodeLabels:
       - label: topology.kubernetes.io/zone=zone-a
         nodeFilters:

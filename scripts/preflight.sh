@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host pre-flight checks. Risks R1–R7 are explained in docs/host-environment.md.
+# Host pre-flight checks. Risks R1–R8 are explained in docs/host-environment.md.
 #
 #   scripts/preflight.sh            # before cluster-up / development
 #   scripts/preflight.sh --measure  # before recording numbers: other heavy workloads become FAIL (R4)
@@ -158,6 +158,18 @@ if cluster_running; then
   else
     ok "no node under DiskPressure"
   fi
+fi
+
+info "== R8 cgroup version"
+cgv=$(docker info --format '{{.CgroupVersion}}' 2>/dev/null || true)
+if [[ $cgv == 1 ]]; then
+  if grep -q -- '--kubelet-arg=fail-cgroupv1=false' "$REPO_ROOT/deploy/k3d/cluster.yaml"; then
+    ok "cgroup v1 host: the kubelets are told to run anyway (deploy/k3d/cluster.yaml, R8)"
+  else
+    f "cgroup v1 host and deploy/k3d/cluster.yaml lacks --kubelet-arg=fail-cgroupv1=false: no node would register (R8)"
+  fi
+elif [[ -n $cgv ]]; then
+  ok "cgroup v$cgv"
 fi
 
 info "== R3 host services on default ports"
