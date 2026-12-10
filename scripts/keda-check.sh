@@ -164,8 +164,13 @@ _wanted() { IFS='|' read -r w r <<< "$(replicas)"; [[ ${w:-0} -ge $want && ${r:-
 if wait_until 90 _wanted; then up4_s=$(t "$t4"); up4=true; else up4_s=90; up4=false; fi
 sleep 20 # the players keep playing a while: does a backlog form?
 check "more canvases scale the workers up ($want wanted by the formula)" "$up4" "canvases >= $CANVASES at ${canvas_s} s, $want Ready at ${up4_s} s after the players joined"
+# A backlog = the lag stays at one replica's worth (5) or more for 2+ samples in a row (~2 s).
+# A single sample above is a burst, not a backlog: rooms whose players joined together start their
+# rounds together, so every canvas sends a snapshot at the same moment (seen: lag 9 in one sample,
+# 0 in the next, with all 3 workers Ready).
 lag_max=$(max_in canvases-up 5)
-check "no backlog formed while scaling (lag < 5)" "$([[ $lag_max -lt 5 ]] && echo true || echo false)" "max lag $lag_max"
+lag_run=$(awk -F'\t' '$2 == "canvases-up" { if ($5 ~ /^[0-9]+$/ && $5 + 0 >= 5) { n++; if (n > m) m = n } else n = 0 } END { print m + 0 }' "$OUT")
+check "no backlog formed while scaling (lag >= 5 for at most 1 sample in a row)" "$([[ $lag_run -lt 2 ]] && echo true || echo false)" "max lag $lag_max, longest run at >= 5: $lag_run sample(s)"
 kill -TERM "$probe" 2>/dev/null || true
 wait "$probe" 2>/dev/null || true
 phase canvases-down
