@@ -1,0 +1,228 @@
+{
+  "demo": 3,
+  "title": "AI outage: graceful degradation",
+  "startedAt": "20261210T114935Z",
+  "official": true,
+  "preflight": "pass",
+  "dirty": "",
+  "clockDriftMs": 0,
+  "namespace": "drawguess-dev",
+  "commit": "2ed4904",
+  "image": "drawguess/game-server:56a19cd",
+  "hostLoad": {
+    "start": 0.49,
+    "end": 2.22
+  },
+  "durationS": 96.1,
+  "metrics": {
+    "game_server_image": {
+      "value": "drawguess/game-server:56a19cd",
+      "unit": ""
+    },
+    "ai_image": {
+      "value": "drawguess/ai-inference:56a19cd",
+      "unit": ""
+    },
+    "ai_replicas_before": {
+      "value": 2,
+      "unit": ""
+    },
+    "ai_scaler": {
+      "value": "none",
+      "unit": ""
+    },
+    "ai_pods_gone_s": {
+      "value": 10.3,
+      "unit": "s"
+    },
+    "rooms_paused_s": {
+      "value": 10.3,
+      "unit": "s"
+    },
+    "rooms_paused_after_last_beat_ms": {
+      "value": 5560,
+      "unit": "ms"
+    },
+    "outage_s": {
+      "value": 30,
+      "unit": "s"
+    },
+    "strokes_during_outage": {
+      "value": 2100,
+      "unit": ""
+    },
+    "snapshots_queued_during_outage": {
+      "value": 0,
+      "unit": ""
+    },
+    "rooms_whose_round_moved_during_outage": {
+      "value": 0,
+      "unit": ""
+    },
+    "ai_ready_after_scale_up_s": {
+      "value": 3.9,
+      "unit": "s"
+    },
+    "timers_resumed_after_scale_up_s": {
+      "value": 4.0,
+      "unit": "s"
+    },
+    "first_guess_after_scale_up_s": {
+      "value": 2.9,
+      "unit": "s"
+    },
+    "probe_server": {
+      "value": "game",
+      "unit": ""
+    },
+    "probe_playing_clients": {
+      "value": 30,
+      "unit": ""
+    },
+    "probe_match_starts": {
+      "value": 30,
+      "unit": ""
+    },
+    "probe_errors": {
+      "value": "-",
+      "unit": ""
+    },
+    "probe_rounds_started": {
+      "value": 30,
+      "unit": ""
+    },
+    "probe_rounds_ended": {
+      "value": 30,
+      "unit": ""
+    },
+    "probe_rounds_ended_from_state": {
+      "value": 0,
+      "unit": ""
+    },
+    "probe_rounds_unended": {
+      "value": 0,
+      "unit": ""
+    },
+    "probe_clients": {
+      "value": 30,
+      "unit": ""
+    },
+    "probe_affected_clients": {
+      "value": 0,
+      "unit": ""
+    },
+    "probe_outages": {
+      "value": 0,
+      "unit": ""
+    },
+    "probe_outage_reasons": {
+      "value": "-",
+      "unit": ""
+    },
+    "reconnect_max_ms": {
+      "value": 0,
+      "unit": "ms"
+    },
+    "reconnect_p95_ms": {
+      "value": 0,
+      "unit": "ms"
+    },
+    "player_gap_max_ms": {
+      "value": 0,
+      "unit": "ms"
+    },
+    "drill_players": {
+      "value": 16,
+      "unit": ""
+    },
+    "drill_rounds_ended": {
+      "value": 4,
+      "unit": ""
+    },
+    "drill_strokes_confirmed": {
+      "value": 3432,
+      "unit": ""
+    },
+    "drill_rounds_longer_than_35s": {
+      "value": 4,
+      "unit": ""
+    }
+  },
+  "checks": [
+    {
+      "name": "every running room paused (AI busy, timer paused)",
+      "pass": true,
+      "detail": "10.3 s after the scale-down; 9 rooms paused"
+    },
+    {
+      "name": "rooms paused < 7 s after the last heartbeat",
+      "pass": true,
+      "detail": "5560 ms"
+    },
+    {
+      "name": "drawing went on while the AI was down",
+      "pass": true,
+      "detail": "2100 strokes in 30 s"
+    },
+    {
+      "name": "no snapshot queued while the AI was down",
+      "pass": true,
+      "detail": "0 added to ai:snapshots"
+    },
+    {
+      "name": "no round ended or started during the outage (timers frozen, no points lost)",
+      "pass": true,
+      "detail": "0 room(s) changed round"
+    },
+    {
+      "name": "AI workers Ready again",
+      "pass": true,
+      "detail": "3.9 s after the scale-up"
+    },
+    {
+      "name": "timers resumed (no room paused)",
+      "pass": true,
+      "detail": "4.0 s after the scale-up"
+    },
+    {
+      "name": "the AI guesses again",
+      "pass": true,
+      "detail": "first guess 2.9 s after the scale-up"
+    },
+    {
+      "name": "players accepted by the server (protocol, room size)",
+      "pass": true,
+      "detail": "server game, errors -"
+    },
+    {
+      "name": "every affected player reconnected",
+      "pass": true,
+      "detail": "0 unrecovered"
+    },
+    {
+      "name": "players reconnect < 5 s",
+      "pass": true,
+      "detail": "max 0 ms after detecting the failure"
+    },
+    {
+      "name": "no player disconnected by the AI outage",
+      "pass": true,
+      "detail": "0 probe outages"
+    },
+    {
+      "name": "every probe player was served by the game-server",
+      "pass": true,
+      "detail": "server game"
+    },
+    {
+      "name": "0 lost strokes (drill: duplicate / missing / lost)",
+      "pass": true,
+      "detail": "0 / 0 / 0 of 3432 confirmed"
+    },
+    {
+      "name": "drill client checks except late rounds (round ends, errors, close codes)",
+      "pass": true,
+      "detail": "-"
+    }
+  ]
+}
