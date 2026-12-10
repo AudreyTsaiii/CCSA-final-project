@@ -27,6 +27,7 @@ loadtest/results/*
 results/demos/**/*-unofficial.json
 results/demos/probe-last.json
 results/demos/drill-last.json
+results/demos/alerts-last.log
 
 # OS / editor
 .DS_Store

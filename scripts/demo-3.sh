@@ -9,16 +9,21 @@
 #   - no player is disconnected, no stroke is lost (drill), no unexpected error.
 # The drill's "late" rounds (longer than 35 + 3 s) are expected here: the timers were frozen.
 # Env: ENV, DEMO_UNOFFICIAL (demo-lib.sh); DEMO3_OUTAGE_S (default 30): how long the AI stays down.
+# Demo 9 (scripts/demo-9.sh) runs this scenario too: it sets AI_OUTAGE_DEMO / AI_OUTAGE_TITLE and
+# defines ai_outage_hook, called with: before (just before the scale-down), down (right after it,
+# $t0 = its time), hold (after the outage was held; may hold longer), up (right after the
+# scale-up, $t1), end (before demo_end).
 source "$(dirname "$0")/demo-lib.sh"
 source "$(dirname "$0")/demo-game.sh"
 # set -e ends the demo at the first failing command: say where, instead of stopping silently.
 trap 'warn "demo-3: a command failed at line $LINENO"' ERR
 
 OUTAGE_S=${DEMO3_OUTAGE_S:-30}
+declare -F ai_outage_hook >/dev/null || ai_outage_hook() { :; }
 AI_DEPLOY=drawguess-ai-inference
 AI_SELECTOR=app.kubernetes.io/instance=drawguess,app.kubernetes.io/component=ai-inference
 
-demo_begin 3 "AI outage: graceful degradation"
+demo_begin "${AI_OUTAGE_DEMO:-3}" "${AI_OUTAGE_TITLE:-AI outage: graceful degradation}"
 wait_for 120 deployments_ready || die "not every Deployment is fully ready after 120 s; fix that first (or: make deploy)"
 game_mode
 [[ $GAME_MODE == game ]] || die "demo 3 needs the real game-server (it pauses the rounds)"
@@ -101,8 +106,10 @@ replicas_before=$(kc -n "$DEMO_NS" get deploy "$AI_DEPLOY" -o jsonpath='{.spec.r
 demo_metric ai_replicas_before "$replicas_before"
 info "AI down: scaling $AI_DEPLOY from $replicas_before to 0 for ${OUTAGE_S} s"
 game_on_exit "$RESTORE_AI" # restored even if the demo fails halfway
+ai_outage_hook before
 t0=$(now)
 ai_down
+ai_outage_hook down
 last_beat=$(beat_of "$DEMO_TMP/before.txt")
 _all_paused() {
   room_snapshot > "$DEMO_TMP/poll.txt"
@@ -130,6 +137,8 @@ demo_check "rooms paused < 7 s after the last heartbeat" "$([[ $paused == true &
 
 hold_end=$(( $(date +%s) + OUTAGE_S ))
 while (( $(date +%s) < hold_end )); do sleep 1; done
+ai_outage_hook hold
+held_s=$(elapsed "$t0")
 room_snapshot > "$DEMO_TMP/held.txt"
 strokes_during=$(( $(strokes_sum "$DEMO_TMP/held.txt") - $(strokes_sum "$DEMO_TMP/paused.txt") ))
 snapshots_during=$(( $(added_of "$DEMO_TMP/held.txt") - $(added_of "$DEMO_TMP/paused.txt") ))
@@ -141,11 +150,11 @@ a, b = rounds(sys.argv[1]), rounds(sys.argv[2])
 print(sum(1 for r in a if a[r] != b.get(r)))
 EOF
 )
-demo_metric outage_s "$OUTAGE_S" s
+demo_metric outage_s "$held_s" s # from the scale-down to the end of the hold
 demo_metric strokes_during_outage "$strokes_during"
 demo_metric snapshots_queued_during_outage "$snapshots_during"
 demo_metric rooms_whose_round_moved_during_outage "$rounds_moved"
-demo_check "drawing went on while the AI was down" "$([[ $strokes_during -gt 0 ]] && echo true || echo false)" "$strokes_during strokes in ${OUTAGE_S} s"
+demo_check "drawing went on while the AI was down" "$([[ $strokes_during -gt 0 ]] && echo true || echo false)" "$strokes_during strokes while the rooms were paused"
 demo_check "no snapshot queued while the AI was down" "$([[ $snapshots_during == 0 ]] && echo true || echo false)" "$snapshots_during added to ai:snapshots"
 demo_check "no round ended or started during the outage (timers frozen, no points lost)" "$([[ $rounds_moved == 0 ]] && echo true || echo false)" "$rounds_moved room(s) changed round"
 
@@ -159,6 +168,7 @@ info "AI back: scaling $AI_DEPLOY to $replicas_before"
 t1=$(now)
 t1_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 ai_up
+ai_outage_hook up
 game_off_exit "$RESTORE_AI"
 # Ready again = every wanted worker Ready (with KEDA the wanted count is KEDA's, maybe not the old one).
 _ai_ready() {
@@ -229,4 +239,5 @@ EOF
 else
   demo_check "drill report written" false "see $DEMO_TMP/drill.log"
 fi
+ai_outage_hook end
 demo_end
