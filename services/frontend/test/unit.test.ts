@@ -7,7 +7,7 @@ import { BACKOFF, backoffDelay } from '../src/backoff.ts';
 import { Board } from '../src/board.ts';
 import { Countdown, formatClock } from '../src/countdown.ts';
 import { CidSource, Outbox } from '../src/outbox.ts';
-import { aiCountdown, lobby } from '../src/lobby.ts';
+import { aiCountdown, lobby, roundVerdict } from '../src/lobby.ts';
 import { MAX_POINTS, PROTO, isCorrect, parseServerMessage, type PlayerInfo, type StrokeRecord } from '../src/protocol.ts';
 import { CHUNK_MS, StrokeBuilder, normalize } from '../src/strokeBuilder.ts';
 
@@ -193,6 +193,13 @@ describe('lobby', () => {
     assert.equal(aiCountdown(0, 5000), 'the AI starts guessing in 5 s');
     assert.equal(aiCountdown(3200, 5000), 'the AI starts guessing in 2 s');
     assert.equal(aiCountdown(5000, 5000), 'the AI guesses every second');
+  });
+
+  test('the AI panel says the round is over, never "keep drawing"', () => {
+    assert.equal(roundVerdict('a', 'a'), 'Round over · your team scores!');
+    assert.equal(roundVerdict('a', 'b'), 'Round over · Team A got it first');
+    assert.equal(roundVerdict('b', null), 'Round over · Team B got it first');
+    assert.equal(roundVerdict(null, 'a'), 'Round over · nobody got it');
   });
 
   test('a guess is right when the top label is the word, case-insensitive', () => {

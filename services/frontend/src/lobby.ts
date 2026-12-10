@@ -54,3 +54,10 @@ export function aiCountdown(elapsedMs: number, aiDelayMs: number): string {
   if (elapsedMs >= aiDelayMs) return 'the AI guesses every second';
   return `the AI starts guessing in ${Math.ceil((aiDelayMs - elapsedMs) / 1000)} s`;
 }
+
+/** The AI panel's verdict once a round has ended (round_end). */
+export function roundVerdict(winner: Team | null, mine: Team | null): string {
+  if (winner === null) return 'Round over · nobody got it';
+  if (winner === mine) return 'Round over · your team scores!';
+  return `Round over · ${NAME[winner]} got it first`;
+}

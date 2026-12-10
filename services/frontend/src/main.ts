@@ -1,7 +1,7 @@
 import { GameClient, type Status } from './client.ts';
 import { Countdown, formatClock } from './countdown.ts';
 import { Painter } from './painter.ts';
-import { aiCountdown, lobby } from './lobby.ts';
+import { aiCountdown, lobby, roundVerdict } from './lobby.ts';
 import {
   CHAT_MAX, NAME_MAX, ROOM_PATTERN, isCorrect,
   type Guess, type Phase, type PlayerInfo, type ServerMsg, type StrokeFields, type Team, type TeamScores,
@@ -361,6 +361,8 @@ function onMessage(msg: ServerMsg): void {
       renderPlayers();
       break;
     case 'ai_guess': {
+      // A guess that arrives after the round ended must not bring "keep drawing" back.
+      if (g.phase !== 'drawing') break;
       g.guesses += 1;
       const right = isCorrect(msg.guesses, g.word);
       const verdict = right
@@ -382,7 +384,9 @@ function onMessage(msg: ServerMsg): void {
         title, big: msg.winner ? TEAM_NAME[msg.winner] : `${msg.teamScores.a} : ${msg.teamScores.b}`,
         color: msg.winner ? TEAM_COLOR[msg.winner] : undefined, note: `it was "${msg.word}"`,
       });
-      if (msg.winner === mine) renderGuesses('Correct — your team scores', null);
+      // Keep the last guesses on screen, but say the round is over (no more "keep drawing").
+      $('verdict').textContent = roundVerdict(msg.winner, mine);
+      $('guess-note').textContent = g.guesses > 0 ? 'round over · last guess' : 'round over';
       renderScore();
       break;
     }
