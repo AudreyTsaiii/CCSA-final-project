@@ -429,6 +429,7 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
 - [ ] **P3-5 Results & runbook** · Owner: all (each fills the rows of their demos)
   - Fill the results table in `goals.md`; complete `runbook.md`.
   - Acceptance: every row in the results table has a number and evidence.
+  - B's rows filled (2026-12-10): G2 "all AI pods down" (new row: the G2 target had none; demo 3), G4 "AI cold start" (demo 6), G5 "alert latency" (demo 9, AIUnavailable). Each from 3 official runs on the lab host, all checks passed in every run. Images a9321c3 for 8 of the 9 runs (demo 3's first at 56a19cd before KEDA, demo 9's first at 2ebc34a); the commits recorded after a9321c3 changed only docs and results, not the services or the chart.
 
 ## Stretch goals
 
