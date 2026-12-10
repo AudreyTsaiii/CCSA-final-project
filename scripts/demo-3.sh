@@ -149,6 +149,11 @@ demo_check "no snapshot queued while the AI was down" "$([[ $snapshots_during ==
 demo_check "no round ended or started during the outage (timers frozen, no points lost)" "$([[ $rounds_moved == 0 ]] && echo true || echo false)" "$rounds_moved room(s) changed round"
 
 # --- recovery -----------------------------------------------------------------------------
+# R7: with no AI pod left, the image is unused on every node, and on a host disk above 95 % the
+# kubelets' image GC deletes it; the workers would then never start again (ImagePullBackOff, a
+# local image cannot be pulled). Copy it back first, outside the timed recovery.
+info "copying $ai_image into the nodes again (R7: image GC on a nearly full disk)"
+k3d image import -c "$CLUSTER_NAME" "$ai_image" >/dev/null
 info "AI back: scaling $AI_DEPLOY to $replicas_before"
 t1=$(now)
 t1_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
