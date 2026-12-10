@@ -83,13 +83,27 @@ wait_until() { # wait_until <timeout s> <command...>
   until "$@"; do (($(date +%s) >= end)) && return 1; sleep 1; done
 }
 
+# R7: on a host disk above the kubelets' image GC threshold (95 %) a node deletes images no pod
+# uses, and a worker placed there stays in ImagePullBackOff. Copy the AI image to every node.
+ensure_image() {
+  local ai_image n
+  ai_image=$(kc -n "$NS" get deploy "$AI" -o jsonpath='{.spec.template.spec.containers[0].image}')
+  info "copying $ai_image into the nodes (R7)"
+  k3d image import -c "$CLUSTER_NAME" "$ai_image" >/dev/null
+  for n in $(docker ps --format '{{.Names}}' | grep -E "^k3d-$CLUSTER_NAME-(server|agent)-[0-9]+$"); do
+    docker exec "$n" crictl inspecti "docker.io/$ai_image" >/dev/null 2>&1 || warn "$ai_image missing on $n right after the import (R7 image GC)"
+  done
+}
+ai_pods() { kc -n "$NS" get pods -l app.kubernetes.io/component=ai-inference -o jsonpath='{range .items[*]}{.metadata.name} {.spec.nodeName} {.status.containerStatuses[0].state.waiting.reason}{"; "}{end}'; }
+
 # --- 1. healthy at the play minimum ------------------------------------------------------------
+ensure_image
 phase play-start
 st=$(so_status)
 info "ScaledObject: $st"
 check "ScaledObject Ready" "$([[ $st == *Ready=True* ]] && echo true || echo false)" "$st"
 if wait_until 120 at_replicas 2; then ok2=true; else ok2=false; fi
-check "play profile: 2 workers Ready" "$ok2" "replicas|ready $(replicas)"
+check "play profile: 2 workers Ready" "$ok2" "replicas|ready $(replicas)$([[ $ok2 == true ]] || echo "; pods: $(ai_pods)")"
 
 # --- 2. idle: down to 0 ------------------------------------------------------------------------
 phase idle-down
@@ -101,12 +115,7 @@ else check "idle profile: workers at 0 with no match and an empty queue" false "
 
 # --- 3. lag trigger: 50 snapshots, no worker running ------------------------------------------
 # R7: at 0 workers the AI image is unused on every node; on a nearly full disk image GC deletes it.
-info "copying the AI image into the nodes again (R7)"
-ai_image=$(kc -n "$NS" get deploy "$AI" -o jsonpath='{.spec.template.spec.containers[0].image}')
-k3d image import -c "$CLUSTER_NAME" "$ai_image" >/dev/null
-for n in $(docker ps --format '{{.Names}}' | grep -E "^k3d-$CLUSTER_NAME-(server|agent)-[0-9]+$"); do
-  docker exec "$n" crictl inspecti "docker.io/$ai_image" >/dev/null 2>&1 || warn "$ai_image missing on $n right after the import (R7 image GC)"
-done
+ensure_image
 phase lag-up
 now_ms=$(date +%s%3N)
 for i in $(seq 0 49); do echo "XADD ai:snapshots * room keda-check-$i team a round 1 seq 1 enqueuedAt $now_ms"; done |
@@ -123,7 +132,7 @@ if wait_until 60 _drained; then drained_s=$(t "$t3"); else drained_s=none; fi
 sleep 3 # the last samples of this phase
 reason=""
 if [[ $ready == false ]]; then
-  reason="; $(kc -n "$NS" get pods -l app.kubernetes.io/component=ai-inference -o jsonpath='{range .items[*]}{.metadata.name} {.spec.nodeName} {.status.containerStatuses[0].state.waiting.reason}{"; "}{end}')"
+  reason="; pods: $(ai_pods)"
 fi
 check "50 queued snapshots scale the workers up from 0" "$([[ $ready == true && $drained_s != none ]] && echo true || echo false)" "first worker Ready after ${first_ready_s} s, queue drained after ${drained_s} s, max replicas $(max_in lag-up 3)$reason"
 phase lag-down
