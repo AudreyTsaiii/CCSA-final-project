@@ -107,6 +107,12 @@ ai_outage_hook() {
       demo_metric alert_pending_s "$pending" s
       demo_metric alert_firing_s "$firing" s
       demo_metric alert_in_alertmanager_s "$am" s
+      # The workers keep beating while they stop (preStop sleep, then SIGTERM): the AI is really
+      # gone at the last heartbeat (demo 3's last_beat, epoch ms), a few seconds after the command.
+      if [[ $firing != none && ${last_beat:-} =~ ^[0-9]+$ ]]; then
+        demo_metric last_heartbeat_after_scale_down_s "$(python3 -c "print(round($last_beat / 1000 - $ALERT_T0, 1))")" s
+        demo_metric alert_firing_after_last_heartbeat_s "$(python3 -c "print(round($ALERT_T0 + $firing - $last_beat / 1000, 1))")" s
+      fi
       demo_metric circuit_closed_after_scale_up_s "$closed" s
       demo_metric alert_resolved_after_scale_up_s "$resolved" s
       demo_metric alertmanager_cleared_after_scale_up_s "$am_gone" s
