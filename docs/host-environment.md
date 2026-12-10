@@ -84,6 +84,7 @@ Images from Docker Verified Publishers / sponsored open-source projects (e.g. `r
 - `deploy/k3d/cluster.yaml` sets absolute thresholds on every kubelet: evict below **10 GiB** free (`nodefs`/`imagefs`), keep the memory and inode defaults, and start image garbage collection only above 95 % used, so a nearly full shared disk does not delete images preloaded for the demo. Applies to clusters created after the change (`make cluster-down cluster-up`).
 - `preflight`: FAIL below 15 GB free (the threshold plus a margin), WARN below 30 GB (not enough for `make preload` on top), and FAIL while any node reports `DiskPressure`.
 - Free space is the host owners' call; this project never deletes data outside its own containers and volumes (rule 12).
+- Open (2026-12-10): image garbage collection is still a percentage (`image-gc-high-threshold=95`). On a 938 GB disk at 97 % used every kubelet deletes the images no pod uses, so a pod moved to a node it never ran on cannot start (`ImagePullBackOff`: local `drawguess/*` images cannot be pulled). Seen during a `helm upgrade` of ai-inference; `k3d image import -c drawguess <image>` fixes it. Until the threshold is reconsidered, re-import before demos that move pods (7, 10) or keep the disk below 95 %.
 
 ## R8 — host on cgroup v1
 
