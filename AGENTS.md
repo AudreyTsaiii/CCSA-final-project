@@ -53,6 +53,7 @@ services/stub/            placeholder image (probes, metrics, WebSocket, failure
 deploy/k3d/               local multi-node cluster definition
 deploy/helm/drawguess/    the Helm chart for all app components + Redis + PostgreSQL
 deploy/monitoring/        values for kube-prometheus-stack, Grafana dashboards (JSON)
+deploy/keda/              values for KEDA (`make keda`), notes for the ai-inference ScaledObject
 loadtest/                 k6 scripts simulating players
 scripts/                  helper scripts used by the Makefile
 contracts/                interfaces between lanes: JSON Schemas, fixtures, metric names (P0.5-1); `make lint` validates them

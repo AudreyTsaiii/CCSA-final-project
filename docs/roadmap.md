@@ -274,6 +274,10 @@ Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `
   - Record the HPA / KEDA timing values next to the demo 5 / 6 numbers in `goals.md`.
   - ADR-011: KEDA drives ai-inference's count through its own HPA, so the chart must render no `replicas` for ai-inference while KEDA is on. Otherwise every `helm upgrade` / `helm rollback` resets it to the chart's 2. Extend `$hpa` in `templates/_app.tpl`. `make lint` checks only the HPAs the chart renders, so add the ScaledObject's target to that check (`scripts/lint.sh`).
   - Acceptance: `kubectl get scaledobject` healthy; more rooms scale AI pods up before a backlog forms; enqueuing 50 snapshots scales them up; they scale down after the load stops.
+  - `make keda` done (C, 2026-12-10): KEDA 2.21.1, all pods on the server node, images in `deploy/k3d/preload-images.txt`. Checked on k3d with a throwaway ScaledObject against `drawguess-dev`: the `activeCanvases` trigger (10 canvases / 4 → 3 replicas in 9.8 s from 0), the lag trigger (12 / 5 → 3 in 8.9 s from 0), back to 0 after `cooldownPeriod`, and the pause annotation. Human notes for B, details in `deploy/keda/README.md`:
+    - Scalers run in namespace `keda`, so use full service names (`drawguess-redis.<namespace>.svc.cluster.local:6379`, `http://drawguess-game-server.<namespace>.svc.cluster.local/internal/rooms`).
+    - D4: `pollingInterval` and `cooldownPeriod` apply only with `minReplicaCount: 0` (`idle`). In `play` (min 2) the HPA reads the triggers every ~15 s and scale-down follows its stabilization window (`advanced.horizontalPodAutoscalerConfig.behavior`). Demo 6 and the anti-flap bullet above need this.
+    - KEDA gives `ceil(value / target)` per trigger, so ADR-008's "+1" spare needs more than a target value.
 
 - [x] **P2-7 PodDisruptionBudgets** · Owner: C · Needs: P2-2
   - PDBs per `architecture.md` §7.

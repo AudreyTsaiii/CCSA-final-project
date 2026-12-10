@@ -1,0 +1,15 @@
+# KEDA on the k3d cluster (`make keda`, scripts/keda.sh; chart kedacore/keda, version pinned
+# there). Lane B's ScaledObject for ai-inference (P2-6b, ADR-008) needs it.
+
+# All KEDA pods run on the server node, next to Redis and PostgreSQL (D13). Demos 7 and 10
+# drain or stop agent nodes only, so the autoscaler of ai-inference is never on the node that
+# goes away. A KEDA pod on a stopped node would stay there for the default 300 s (like
+# CoreDNS, D16), and the HPA it drives would get no metrics meanwhile.
+nodeSelector:
+  node-role.kubernetes.io/control-plane: "true"
+
+image:
+  # The tags are the chart's appVersion, fixed by the pinned chart version. The chart's
+  # default `Always` pulls from ghcr.io on every pod start, which fails on an offline demo
+  # day (R2, `make preload`).
+  pullPolicy: IfNotPresent
