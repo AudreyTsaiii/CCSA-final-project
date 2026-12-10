@@ -11,6 +11,8 @@
 # Env: ENV, DEMO_UNOFFICIAL (demo-lib.sh); DEMO3_OUTAGE_S (default 30): how long the AI stays down.
 source "$(dirname "$0")/demo-lib.sh"
 source "$(dirname "$0")/demo-game.sh"
+# set -e ends the demo at the first failing command: say where, instead of stopping silently.
+trap 'warn "demo-3: a command failed at line $LINENO"' ERR
 
 OUTAGE_S=${DEMO3_OUTAGE_S:-30}
 AI_DEPLOY=drawguess-ai-inference
@@ -158,7 +160,7 @@ _resumed() { room_snapshot > "$DEMO_TMP/poll.txt"; [[ $(any_paused "$DEMO_TMP/po
 if wait_for 60 _resumed; then resumed_s=$(elapsed "$t1"); resumed=true; else resumed_s=60; resumed=false; fi
 sleep 5 # the AI starts guessing aiDelayMs into a round; give it a moment to answer
 # First guess after the scale-up for a room of this run, from the workers' logs.
-first_guess_s=$(kc -n "$DEMO_NS" logs -l "$AI_SELECTOR" --since-time="$t1_iso" --tail=-1 2>/dev/null |
+first_guess_s=$({ kc -n "$DEMO_NS" logs -l "$AI_SELECTOR" --since-time="$t1_iso" --tail=-1 2> "$DEMO_TMP/ai-logs.err" || true; } |
   python3 -c '
 import sys, json
 from datetime import datetime
@@ -180,7 +182,7 @@ demo_metric timers_resumed_after_scale_up_s "$resumed_s" s
 demo_metric first_guess_after_scale_up_s "$first_guess_s" s
 demo_check "AI workers Ready again" "$(_ai_ready && echo true || echo false)" "${ready_s} s after the scale-up"
 demo_check "timers resumed (no room paused)" "$resumed" "${resumed_s} s after the scale-up"
-demo_check "the AI guesses again" "$([[ $first_guess_s != none ]] && echo true || echo false)" "first guess ${first_guess_s} s after the scale-up"
+demo_check "the AI guesses again" "$([[ $first_guess_s != none ]] && echo true || echo false)" "first guess ${first_guess_s} s after the scale-up$([[ -s $DEMO_TMP/ai-logs.err ]] && echo "; kubectl logs: $(head -c 200 "$DEMO_TMP/ai-logs.err" | tr '\n' ' ')")"
 
 # --- players ------------------------------------------------------------------------------
 wait_rounds_over "$(drill_rounds_now)"
