@@ -2,6 +2,7 @@ import { GameClient, type Status } from './client.ts';
 import { Countdown, formatClock } from './countdown.ts';
 import { Painter } from './painter.ts';
 import { aiCountdown, lobby, roundVerdict } from './lobby.ts';
+import { VERSION_POLL_MS, fetchVersion } from './version.ts';
 import {
   CHAT_MAX, NAME_MAX, ROOM_PATTERN, isCorrect,
   type Guess, type Phase, type PlayerInfo, type ServerMsg, type StrokeFields, type Team, type TeamScores,
@@ -295,7 +296,25 @@ function lobbyOverlay(): void {
   overlay({ title: 'Lobby', big: 'Get ready', note: 'press Ready · the host starts the match when everyone is' });
 }
 
+// The release version (demo 4): shown once known; highlighted for a few seconds when it changes.
+let shownVersion: string | null = null;
+async function refreshVersion(): Promise<void> {
+  const v = await fetchVersion();
+  if (v === null || v === shownVersion) return;
+  const el = $('version');
+  el.textContent = `v ${v}`;
+  el.hidden = false;
+  if (shownVersion !== null) {
+    el.classList.add('changed');
+    setTimeout(() => el.classList.remove('changed'), 5000);
+  }
+  shownVersion = v;
+}
+void refreshVersion();
+setInterval(() => void refreshVersion(), VERSION_POLL_MS);
+
 function onStatus(s: Status): void {
+  if (s === 'connected') void refreshVersion(); // a reconnect may land on a newer release
   $('status').textContent = s;
   $('status-dot').classList.toggle('on', s === 'connected');
   if (s === 'replaced') overlay({ title: 'This game is open in another tab', big: 'Paused here', note: 'close this tab, or reload it to play here' });

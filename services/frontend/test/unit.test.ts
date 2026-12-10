@@ -10,6 +10,7 @@ import { CidSource, Outbox } from '../src/outbox.ts';
 import { aiCountdown, lobby, roundVerdict } from '../src/lobby.ts';
 import { MAX_POINTS, PROTO, isCorrect, parseServerMessage, type PlayerInfo, type StrokeRecord } from '../src/protocol.ts';
 import { CHUNK_MS, StrokeBuilder, normalize } from '../src/strokeBuilder.ts';
+import { fetchVersion, parseVersion } from '../src/version.ts';
 
 const schema = JSON.parse(readFileSync(new URL('../../../contracts/ws-protocol.schema.json', import.meta.url), 'utf8'));
 const ajv = new Ajv2020({ strict: true, allErrors: true });
@@ -205,5 +206,31 @@ describe('lobby', () => {
   test('a guess is right when the top label is the word, case-insensitive', () => {
     assert.equal(isCorrect([{ label: 'Cat', confidence: 0.6 }], 'cat'), true);
     assert.equal(isCorrect([{ label: 'dog', confidence: 0.6 }, { label: 'cat', confidence: 0.3 }], 'cat'), false);
+  });
+});
+
+describe('release version (demo 4)', () => {
+  test('parseVersion accepts image tags only', () => {
+    assert.equal(parseVersion({ version: 'a9321c3' }), 'a9321c3');
+    assert.equal(parseVersion({ version: ' a9321c3-u1765400000 ' }), 'a9321c3-u1765400000');
+    assert.equal(parseVersion({ version: 'a9321c3-dirty-0f3c2b1a' }), 'a9321c3-dirty-0f3c2b1a');
+    for (const bad of [null, 'a9321c3', {}, { version: '' }, { version: 7 }, { version: '<b>x</b>' }, { version: 'x'.repeat(65) }]) {
+      assert.equal(parseVersion(bad), null, JSON.stringify(bad));
+    }
+  });
+  test('fetchVersion reads /version.json without the cache, null when it is missing or broken', async () => {
+    const seen: { url: string; cache?: RequestCache }[] = [];
+    const ok = (async (url: string, init?: RequestInit) => {
+      seen.push({ url, cache: init?.cache });
+      return new Response(JSON.stringify({ version: 'a9321c3' }), { status: 200 });
+    }) as typeof fetch;
+    assert.equal(await fetchVersion(ok), 'a9321c3');
+    assert.deepEqual(seen, [{ url: '/version.json', cache: 'no-store' }]);
+    const missing = (async () => new Response('not found', { status: 404 })) as typeof fetch;
+    assert.equal(await fetchVersion(missing), null);
+    const html = (async () => new Response('<!doctype html>', { status: 200 })) as typeof fetch;
+    assert.equal(await fetchVersion(html), null);
+    const down = (async () => { throw new TypeError('network'); }) as typeof fetch;
+    assert.equal(await fetchVersion(down), null);
   });
 });

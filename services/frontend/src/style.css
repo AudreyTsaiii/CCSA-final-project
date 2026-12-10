@@ -53,6 +53,8 @@ input {
 .status { flex: 1; justify-content: flex-end; }
 .brand .mono { font-weight: 400; font-size: 13px; color: var(--muted); margin-left: 8px; }
 .status { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.version { margin-left: 8px; padding: 1px 6px; border-radius: 4px; transition: background-color 0.4s; }
+.version.changed { background: #ffe08a; color: #141416; }
 .scoreboard { display: flex; align-items: center; gap: 20px; }
 .team-score { display: flex; align-items: baseline; gap: 10px; font-size: 13px; }
 .team-score b { font-size: 30px; font-variant-numeric: tabular-nums; }

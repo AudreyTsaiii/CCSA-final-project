@@ -24,7 +24,7 @@ The chart provides these; a new variable is added here first (contract change), 
 | Variable | Who | Value in the chart |
 |---|---|---|
 | `PORT` | all | `8080` |
-| `VERSION` | all | image tag; shown in the UI for demo 4 |
+| `VERSION` | all | image tag; shown in the UI for demo 4 (the frontend serves it as `GET /version.json` `{"version": "<tag>"}`; the page polls it every 10 s and after each reconnect) |
 | `POD_NAME` | all | pod name (downward API), for logs and the Pub/Sub `origin` |
 | `COMPONENT` | all | `frontend`, `game-server`, `ai-inference` |
 | `LOG_LEVEL` | all | `info` (ConfigMap `drawguess-config`) |

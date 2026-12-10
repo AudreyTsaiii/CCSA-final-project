@@ -17,4 +17,6 @@ USER 1000:1000
 EXPOSE 8080
 # Skip the image's entrypoint scripts: they rewrite /etc/nginx, which is read-only here.
 ENTRYPOINT []
-CMD ["nginx", "-g", "daemon off;"]
+# /version.json for the UI (demo 4): VERSION is the image tag (contracts/services.md), kept to
+# tag characters so it is safe inside JSON; "unknown" when unset. /tmp is the writable emptyDir.
+CMD ["sh", "-c", "v=$(printf %s \"${VERSION:-unknown}\" | tr -cd 'A-Za-z0-9._-'); printf '{\"version\":\"%s\"}\\n' \"${v:-unknown}\" > /tmp/version.json && exec nginx -g 'daemon off;'"]

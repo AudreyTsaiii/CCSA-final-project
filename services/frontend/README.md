@@ -41,6 +41,8 @@ Mock admin knobs to try: `curl -XPOST 127.0.0.1:8090/admin/reconnect` (pod shutd
 
 `Dockerfile` builds the bundle with Vite and serves `dist/` with nginx 1.30 on port 8080 as uid 1000; `nginx.conf` keeps the pid and temp files in `/tmp`, so the read-only root filesystem works. `/healthz` and `/readyz` always answer 200, assets under `/assets/` are cached for a year (hashed names) and `index.html` is never cached, so a rollout is picked up on the next page load. Access logs are JSON lines on stdout (without `pod` / `version`: nginx cannot read them from the environment without a module). `/ws` is not proxied: the Ingress sends it to game-server.
 
+**Version in the UI (demo 4).** At start the container writes its `VERSION` (the image tag, kept to tag characters) to `/tmp/version.json`, served as `GET /version.json` (`{"version":"a9321c3"}`, not cached). The top bar shows it next to the connection status (`v a9321c3`), read at load, after every reconnect and every 10 s, and highlights it for 5 s when it changes: during a rolling update the new tag appears without a reload (every image shares one tag). Without `/version.json` (Vite dev server, mock) nothing is shown. It is the frontend pod's version; the game-server does not send its own (I1 has no such field).
+
 ```bash
 docker build -t drawguess/frontend:test services/frontend
 docker run --rm --read-only --tmpfs /tmp -u 1000:1000 -p 127.0.0.1:18080:8080 drawguess/frontend:test
