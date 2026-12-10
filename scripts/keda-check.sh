@@ -4,7 +4,8 @@
 #   2. idle profile: the workers go to 0 with no match running and an empty queue;
 #   3. lag trigger: 50 snapshots queued with no worker running scale them up, and back to 0
 #      once the queue is empty;
-#   4. canvases trigger (play profile): 30 probe players (5 rooms in matches = 10 canvases) scale
+#   4. canvases trigger (play profile): enough probe players for more than R canvases (rooms of 6 =
+#      2 canvases each; R + 2 canvases, e.g. 102 players for R = 32), so the formula wants 3 or more; they scale
 #      the workers up before a backlog forms (the lag stays below one replica's worth), and back
 #      to 2 after the players leave.
 # Every second it records replicas, Ready workers, the stream lag and activeCanvases in
@@ -118,7 +119,10 @@ t3b=$(date +%s.%N)
 if wait_until 240 at_zero; then check "back to 0 after the queue drained" true "$(t "$t3b") s (cooldownPeriod 60 s + scale-down window)"
 else check "back to 0 after the queue drained" false "still $(replicas) after 240 s"; fi
 
-# --- 4. canvases trigger: 30 players, play profile ---------------------------------------------
+# --- 4. canvases trigger: more than R canvases, play profile -----------------------------------
+R=$(hc get values drawguess -n "$NS" --all -o json | python3 -c 'import sys, json; print(json.load(sys.stdin)["aiInference"]["keda"]["canvasesPerReplica"])')
+CANVASES=$(( (R + 2 + 1) / 2 * 2 )) # R + 2, rounded up to whole rooms
+PLAYERS=$((CANVASES * 3))
 phase play-back
 upgrade play
 wait_until 120 at_replicas 2 || warn "not back at 2 workers: $(replicas)"
@@ -128,18 +132,19 @@ host=localhost
 [[ $ENV_NAME == prod ]] && host=prod.localhost
 phase canvases-up
 t4=$(date +%s.%N)
-node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients 30 --duration 150 \
+node "$REPO_ROOT/tools/probe/src/probe.js" --url "ws://$host:8080/ws" --clients "$PLAYERS" --duration 150 \
   --room "keda-check-$(date +%s)" --room-size 6 > "$TMP/probe.json" 2> "$TMP/probe.log" &
 probe=$!
 PIDS+=("$probe")
-_canvases_up() { [[ $(canvases) =~ ^[0-9]+$ ]] && (($(canvases) >= 10)); }
+info "R = $R: $PLAYERS players for $CANVASES canvases"
+_canvases_up() { [[ $(canvases) =~ ^[0-9]+$ ]] && (($(canvases) >= CANVASES)); }
 wait_until 60 _canvases_up || warn "activeCanvases only $(canvases) after 60 s"
 canvas_s=$(t "$t4")
-want=$(python3 -c "import math; c = $(canvases | sed 's/?/0/'); print(min(6, max(2, math.ceil(c / $(hc get values drawguess -n "$NS" --all -o json | python3 -c 'import sys, json; print(json.load(sys.stdin)["aiInference"]["keda"]["canvasesPerReplica"])')) + 1)))")
+want=$(python3 -c "import math; c = $(canvases | sed 's/?/0/'); print(min(6, max(2, math.ceil(c / $R) + 1)))")
 _wanted() { IFS='|' read -r w r <<< "$(replicas)"; [[ ${w:-0} -ge $want && ${r:-0} -ge $want ]]; }
 if wait_until 90 _wanted; then up4_s=$(t "$t4"); up4=true; else up4_s=90; up4=false; fi
 sleep 20 # the players keep playing a while: does a backlog form?
-check "more canvases scale the workers up ($want wanted by the formula)" "$up4" "canvases >= 10 at ${canvas_s} s, $want Ready at ${up4_s} s after the players joined"
+check "more canvases scale the workers up ($want wanted by the formula)" "$up4" "canvases >= $CANVASES at ${canvas_s} s, $want Ready at ${up4_s} s after the players joined"
 lag_max=$(max_in canvases-up 5)
 check "no backlog formed while scaling (lag < 5)" "$([[ $lag_max -lt 5 ]] && echo true || echo false)" "max lag $lag_max"
 kill -TERM "$probe" 2>/dev/null || true

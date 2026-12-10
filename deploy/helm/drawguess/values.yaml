@@ -107,8 +107,9 @@ aiInference:
     profile: play
     minReplicas: {play: 2, idle: 0}
     maxReplicas: 6
-    # R: canvases one replica serves at one snapshot per second each (ADR-008, measured in P2-6b).
-    canvasesPerReplica: 4
+    # R: canvases one replica is planned to serve (ADR-008). Measured in P2-6b: one worker served
+    # 64 canvases with p95 queue wait 179 ms, unsaturated; 32 keeps 2x headroom (p95 116 ms).
+    canvasesPerReplica: 32
     # L: stream lag per replica (the reactive safety net).
     lagPerReplica: 5
     # D4: both apply only in the idle profile (min 0).
