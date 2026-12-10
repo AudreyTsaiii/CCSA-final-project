@@ -34,6 +34,9 @@ class Config:
     claim_interval_s: float = 0.25
     max_deliveries: int = 2
     dead_stream: str = "ai:dead"
+    # Fault injection for the P2-5b acceptance only (never set in the chart's values): a worker
+    # that gets a snapshot of this room exits at once, before XACK, as if the snapshot crashed it.
+    fault_crash_room: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -49,4 +52,5 @@ class Config:
             version=e.get("VERSION", d.version),
             log_level=e.get("LOG_LEVEL", d.log_level).lower(),
             intra_op_threads=int(e.get("ORT_INTRA_OP_THREADS", d.intra_op_threads)),
+            fault_crash_room=e.get("FAULT_CRASH_ROOM", d.fault_crash_room),
         )

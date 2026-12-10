@@ -95,6 +95,10 @@ def test_an_abandoned_entry_is_taken_over(rcfg, metrics, logger, log_buf):
         assert await r.exists("ai:pending:room-1:a") == 0
         assert await r.xlen(rcfg.dead_stream) == 0
         assert '"claimed an abandoned snapshot"' in log_buf.getvalue()
+        # the guess line says it was a takeover and how long the snapshot waited in all
+        [pub] = [json.loads(x) for x in log_buf.getvalue().splitlines()
+                 if '"ai_guess published"' in x]
+        assert pub["deliveries"] == 2 and pub["queueMs"] >= rcfg.claim_idle_ms
 
     asyncio.run(go())
 
@@ -194,5 +198,61 @@ def test_a_failed_entry_is_retried_by_the_same_worker(rcfg, metrics, logger):
         await asyncio.sleep(IDLE_S)
         assert await w.reclaim() == [(eid, "guessed")]
         assert await pending(r, rcfg) == 0
+
+    asyncio.run(go())
+
+
+class Crashed(BaseException):
+    """Stands in for os._exit: nothing after it runs, and handle() does not catch it."""
+
+
+def test_fault_crash_room_exits_before_xack_and_ends_in_ai_dead(rcfg, metrics, logger, log_buf):
+    """FAULT_CRASH_ROOM, the switch used to check P2-5b on the cluster: every worker exits on
+    that room's snapshot without XACK, the third delivery is dead-lettered, other rooms are
+    answered. Off (empty) by default."""
+    async def go():
+        cfg = dataclasses.replace(rcfg, fault_crash_room="poison-1")
+        codes = []
+
+        def crash(code):
+            codes.append(code)
+            raise Crashed
+
+        r = fakeredis.FakeAsyncRedis(decode_responses=True)
+        w = Worker(cfg, r, Poisonable(), metrics, logger, crash=crash)
+        await w.ensure_group()
+        poison_id = await snapshot(r, "poison-1")
+        await snapshot(r, "room-1")
+        resp = await r.xreadgroup(cfg.group, cfg.pod, {cfg.stream: ">"}, count=2)
+        (_s, [(pid, pfields), (gid, gfields)]), = resp
+        assert pid == poison_id
+
+        with pytest.raises(Crashed):  # delivery 1
+            await w.handle(pid, pfields)
+        assert codes == [1]
+        assert await w.handle(gid, gfields) == "guessed"  # another room: answered
+        assert await pending(r, cfg) == 1  # only the poison entry, not acknowledged
+
+        await asyncio.sleep(IDLE_S)
+        with pytest.raises(Crashed):  # delivery 2: the next worker dies on it too
+            await w.reclaim()
+        await asyncio.sleep(IDLE_S)
+        assert await w.reclaim() == [(poison_id, "dead")]  # delivery 3: not run again
+        assert codes == [1, 1] and await pending(r, cfg) == 0
+        assert await r.xlen(cfg.dead_stream) == 1
+        assert log_buf.getvalue().count('"fault injection: exiting on this snapshot"') == 2
+
+    asyncio.run(go())
+
+
+def test_fault_crash_room_is_off_by_default(rcfg, metrics, logger):
+    async def go():
+        r = fakeredis.FakeAsyncRedis(decode_responses=True)
+        w = Worker(rcfg, r, Poisonable(), metrics, logger, crash=lambda code: pytest.fail("exit"))
+        await w.ensure_group()
+        await snapshot(r, "poison-1")
+        resp = await r.xreadgroup(rcfg.group, rcfg.pod, {rcfg.stream: ">"}, count=1)
+        (_s, [(eid, fields)]), = resp
+        assert await w.handle(eid, fields) == "guessed"
 
     asyncio.run(go())

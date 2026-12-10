@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -66,6 +67,7 @@ class Worker:
         metrics: Metrics,
         log: Logger,
         clock: Callable[[], float] = time.time,
+        crash: Callable[[int], Any] = os._exit,
     ):
         self.cfg = cfg
         self.r = redis
@@ -73,6 +75,7 @@ class Worker:
         self.metrics = metrics
         self.log = log
         self.clock = clock
+        self.crash = crash
         self.origin = f"ai-inference/{cfg.pod}"
         self.stopping = False
         self.redis_ok = False
@@ -94,9 +97,11 @@ class Worker:
             if "BUSYGROUP" not in str(e):
                 raise
 
-    async def process(self, entry_id: str, fields: dict[str, str]) -> str:
+    async def process(self, entry_id: str, fields: dict[str, str], deliveries: int = 1) -> str:
         """Handle one entry. Returns guessed, stale, empty or bad. Raises on Redis or model errors:
-        the entry then stays pending for recovery (P2-5b) and is not XACKed."""
+        the entry then stays pending for recovery (P2-5b) and is not XACKed. deliveries > 1 means
+        the entry was taken over from a worker that did not acknowledge it (logged with the
+        guess, so the takeover delay can be read from queueMs)."""
         room, team = fields.get("room"), fields.get("team")
         rnd, seq = _decimal(fields.get("round")), _decimal(fields.get("seq"))
         if not _room_ok(room) or team not in TEAMS or rnd is None or rnd < 1 or not seq:
@@ -104,6 +109,11 @@ class Worker:
             ok = _room_ok(room) and team in TEAMS and seq
             await self._done(entry_id, room if ok else None, team if ok else None, seq)
             return "bad"
+        if self.cfg.fault_crash_room and room == self.cfg.fault_crash_room:
+            # FAULT_CRASH_ROOM (P2-5b acceptance): die like a worker killed by this snapshot.
+            self.log.error("fault injection: exiting on this snapshot", id=entry_id, room=room,
+                           team=team, deliveries=deliveries)
+            self.crash(1)
         current = await self.r.hget(f"room:{room}:state", "round")
         if current != str(rnd):
             self.log.debug("stale snapshot, dropped", room=room, team=team, round=rnd,
@@ -145,17 +155,17 @@ class Worker:
         enq = _decimal(fields.get("enqueuedAt"))
         self.log.info(
             "ai_guess published", room=room, team=team, round=rnd, seq=seq, top=guesses[0]["label"],
-            confidence=guesses[0]["confidence"], strokes=len(strokes),
+            confidence=guesses[0]["confidence"], strokes=len(strokes), deliveries=deliveries,
             inferenceMs=round(took * 1000, 2),
             queueMs=None if enq is None else max(0, round(self.clock() * 1000) - enq),
         )
         return "guessed"
 
-    async def handle(self, entry_id: str, fields: dict[str, str]) -> str:
+    async def handle(self, entry_id: str, fields: dict[str, str], deliveries: int = 1) -> str:
         """process() with its failures contained: a Redis or model error leaves the entry
         pending (not XACKed), for recovery by reclaim(). Returns the outcome."""
         try:
-            return await self.process(entry_id, fields)
+            return await self.process(entry_id, fields, deliveries)
         except (RedisConnectionError, RedisTimeoutError, OSError) as e:
             self.redis_ok = False
             self.log.warn("redis lost mid-entry; left pending", id=entry_id, error=str(e))
@@ -186,7 +196,7 @@ class Worker:
                 await self.dead_letter(entry_id, fields, deliveries)
                 done.append((entry_id, "dead"))
             else:
-                done.append((entry_id, await self.handle(entry_id, fields)))
+                done.append((entry_id, await self.handle(entry_id, fields, deliveries)))
         return done
 
     async def dead_letter(self, entry_id: str, fields: dict[str, str], deliveries: int) -> None:

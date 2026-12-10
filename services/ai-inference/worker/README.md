@@ -47,6 +47,10 @@ Timing: the guess for the snapshot that was in the dead worker's hands arrives *
 
 Inspect dead letters: `XRANGE ai:dead - +` (or `XLEN ai:dead`).
 
+Measuring a takeover: every `ai_guess published` line carries `deliveries` (1 normally, 2 or more when the entry was taken over) and `queueMs` (from `enqueuedAt` to the publish). So the delay a dead worker causes is the `queueMs` of the lines with `deliveries` ≥ 2.
+
+Fault injection (P2-5b acceptance only): with `FAULT_CRASH_ROOM=<room>` a worker that gets a snapshot of that room logs `fault injection: exiting on this snapshot` and exits at once (`os._exit(1)`, before `XACK`), like a worker killed by that snapshot. The check runs before the round check, so an entry `XADD`ed by hand for a room that does not exist is enough. Unset (the default), it does nothing; never put it in a values file.
+
 ## Tests
 
 `uv run pytest` (also `make test`): classifier (dummy model built in the test, plus the trained model when present: the fixture cat, a QuickDraw drawing never used in training, must be the top guess), the worker against `fakeredis` (valid `ai_guess` envelope with `team`, only the team's canvas up to the snapshot's `seq`, stale, empty and bad entries, compare and delete of the pending key on every path, a model error leaves the entry pending, the consumer group, recovery (`tests/test_recovery.py`: an abandoned entry is taken over only after the idle time, a poison snapshot reaches `ai:dead` after two attempts while another room keeps getting guesses, the run loop reclaims by itself, a single worker retries its own failed entry), publish within 1 s, heartbeat, Redis down at start then back, SIGTERM), probes and metrics names, config, and log lines checked against `contracts/`. `tests/test_real_redis.py` repeats the P1-3 acceptance on a real Redis and measures the P2-5b takeover with the production timing (a pod reads a snapshot and dies; the survivor answers after 3 s): database `TEST_REDIS_DB` (default 13) of `REDIS_URL`; it skips when no Redis answers and refuses to run on a non-empty database (R3).
