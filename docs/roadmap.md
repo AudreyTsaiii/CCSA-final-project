@@ -130,14 +130,14 @@ Design (agreed 2026-11-30): `docs/phase-0.5-design.md`, the five interfaces I1�
 
 Every service project follows the lint/test convention in `AGENTS.md` §6 (npm `lint` + `test` scripts, or uv + ruff + pytest), so `make lint`, `make test` and CI pick it up automatically. Each service's tests include **contract tests**: its inputs and outputs validate against `contracts/`.
 
-- [ ] **P1-1 AI model training** (`services/ai-inference/training/`) · Owner: B · Needs: P0.5-1
+- [x] **P1-1 AI model training** (`services/ai-inference/training/`) · Owner: B · Needs: P0.5-1
   - Download QuickDraw simplified data for the categories in `categories.txt` (~50), train a small CNN on 28×28 rasters, export `model.onnx`.
   - Acceptance: top-1 validation accuracy ≥ 80 %; ONNX file < 5 MB; passes the `contracts/model.md` test; a script prints predictions for 5 sample drawings. The model file is published as a release asset or stored via Git LFS — not as a plain git blob.
-  - Progress (B, 2026-12-02; not ticked until the release asset exists):
+  - Progress (B, 2026-12-02):
     - `services/ai-inference/raster/` (`drawguess_raster.rasterize`): the shared strokes → 28×28 function (bounding box fitted into 24×24 keeping the aspect ratio, stroke width scaled and clamped to 1.5–3 px, anti-aliased). The worker (P1-3) must use it too.
     - `training/download.py`: first 12 000 `recognized` drawings per category from QuickDraw *simplified*, rasterized with that function (449 MB, < 1 min). `train.py`: PyTorch ResNet-style CNN after Escgot/Sketch-Classifier (722 k parameters), split 80/10/10 per category, export with opset 17. PyTorch is in the optional `train` dependency group, so CI never installs it.
     - Result (RTX 3080, 30 epochs × 23 s): **test top-1 95.5 %, top-3 99.2 %** (ONNX Runtime on the exported model), **2.89 MB**, 0.83 ms per drawing on one CPU thread; passes `check_model`. Hardest classes: moon 0.83, pizza 0.86, dog 0.88, bird 0.88, cat 0.91. `predict.py` prints 5 test drawings with their top 3 (all correct).
-    - Still to do: publish `model.onnx` as a GitHub release asset (needs the PR merged / repo access).
+    - Done (2026-12-10): `model.onnx` is the `model-v1` release asset of this repo, https://github.com/hokusai0603/CCSA-final-project/releases/download/model-v1/model.onnx , sha256 `16d86f5ac0d7ab95f070acca1c937d842bbed1f4e2b9bbca2c337d324b9e2bb0` (downloaded and checked); the ai-inference image takes it from there (P1-5).
     - Human note: accuracy is on QuickDraw test drawings. Drawings made in the game (several players, a mouse) may score lower; check at IC1.
 
 - [x] **P1-2 Game server core** · Owner: A · Needs: P0.5-1, P0.5-3
